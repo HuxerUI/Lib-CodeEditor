@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <string_view>
 
-#include <sweeteditor/utility.h>
 #include <sweetline/highlight.h>
 
 namespace demo {
@@ -191,7 +190,7 @@ ce::DecorationResult SweetLineDecorationProvider::Analysis::Analyze(const ce::De
   if (slice) {
     size_t line = slice->start_line;
     for (const sl::LineHighlight& line_highlight : slice->lines) {
-      std::vector<sweeteditor::StyleSpan> spans;
+      std::vector<ce::StyleSpan> spans;
       for (const sl::TokenSpan& token : line_highlight.spans) {
         if (token.style_id <= 0 || !IsSingleLine(token)) {
           continue;
@@ -250,7 +249,7 @@ ce::DecorationResult SweetLineDecorationProvider::Analysis::Analyze(const ce::De
     if (const sl::SharedPtr<sl::BracketPairResult> brackets = analyzer->analyzeBracketPairsInLineRange(viewport)) {
       size_t line = brackets->start_line;
       for (const sl::LineBracketPairs& line_pairs : brackets->lines) {
-        std::vector<sweeteditor::StyleSpan> rainbow;
+        std::vector<ce::StyleSpan> rainbow;
         for (const sl::BracketToken& token : line_pairs.tokens) {
           if (!IsSingleLine(token)) {
             continue;
@@ -297,7 +296,7 @@ ce::DecorationResult SweetLineDecorationProvider::Analysis::Analyze(const ce::De
     if (!word.empty() && slice) {
       size_t line = slice->start_line;
       for (const sl::LineHighlight& line_highlight : slice->lines) {
-        std::vector<sweeteditor::DocumentHighlight> highlights;
+        std::vector<ce::DocumentHighlight> highlights;
         for (const sl::TokenSpan& token : line_highlight.spans) {
           if (!IsSingleLine(token) || TokenLiteral(*document, token) != word) {
             continue;
@@ -305,7 +304,7 @@ ce::DecorationResult SweetLineDecorationProvider::Analysis::Analyze(const ce::De
           const uint32_t column = static_cast<uint32_t>(token.range.start.column);
           const uint32_t length = static_cast<uint32_t>(token.range.end.column - token.range.start.column);
           if (length > 0) {
-            highlights.push_back({column, length, sweeteditor::DocumentHighlightKind::TEXT});
+            highlights.push_back({column, length, ce::DocumentHighlightKind::TEXT});
           }
         }
         if (!highlights.empty()) {
@@ -320,11 +319,11 @@ ce::DecorationResult SweetLineDecorationProvider::Analysis::Analyze(const ce::De
     if (slice) {
       size_t line = slice->start_line;
       for (const sl::LineHighlight& line_highlight : slice->lines) {
-        std::vector<sweeteditor::InlayHint> inlays;
-        std::vector<sweeteditor::Diagnostic> diagnostics;
-        std::vector<sweeteditor::CodeLensItem> lenses;
-        std::vector<sweeteditor::LinkSpan> links;
-        std::vector<sweeteditor::GutterIcon> icons;
+        std::vector<ce::InlayHint> inlays;
+        std::vector<ce::Diagnostic> diagnostics;
+        std::vector<ce::CodeLensItem> lenses;
+        std::vector<ce::LinkSpan> links;
+        std::vector<ce::GutterIcon> icons;
         for (const sl::TokenSpan& token : line_highlight.spans) {
           if (!IsSingleLine(token)) {
             continue;
@@ -338,24 +337,24 @@ ce::DecorationResult SweetLineDecorationProvider::Analysis::Analyze(const ce::De
             const size_t todo = FindIgnoreCase(literal, "TODO");
             if (fixme != std::string::npos) {
               diagnostics.push_back(
-                  {column + static_cast<uint32_t>(fixme), 5, sweeteditor::DiagnosticSeverity::DIAG_ERROR}
+                  {column + static_cast<uint32_t>(fixme), 5, ce::DiagnosticSeverity::DIAG_ERROR}
               );
             } else if (todo != std::string::npos) {
               diagnostics.push_back(
-                  {column + static_cast<uint32_t>(todo), 4, sweeteditor::DiagnosticSeverity::DIAG_WARNING}
+                  {column + static_cast<uint32_t>(todo), 4, ce::DiagnosticSeverity::DIAG_WARNING}
               );
             }
           } else if (token.style_id == static_cast<int32_t>(ce::EditorStyle::String)) {
             int32_t color = 0;
             if (ParseHexColor(literal, color)) {
-              inlays.push_back({ce::InlayType::COLOR, column, color, {}});
+              inlays.push_back(ce::InlayHint::Color(column, color));
             }
           } else if (token.style_id == static_cast<int32_t>(ce::EditorStyle::Url)) {
             if (!literal.empty()) {
               links.push_back({column, length, std::string(literal)});
             }
           } else if (token.style_id == static_cast<int32_t>(ce::EditorStyle::Class) && length > 0) {
-            lenses.push_back({static_cast<int32_t>(column), 1, "Run"});
+            lenses.push_back({static_cast<int32_t>(column), "run", "Run"});
             icons.push_back({kTypeGutterIcon});
           } else if (token.style_id == static_cast<int32_t>(ce::EditorStyle::Annotation) && length > 0) {
             icons.push_back({kAnnotationGutterIcon});

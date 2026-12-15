@@ -14,102 +14,18 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
+#include <huxerui/codeeditor/types.h>
 #include <huxerui/file.h>
 #include <huxerui/geometry.h>
 #include <huxerui/resource.h>
 #include <huxerui/text.h>
-#include <sweeteditor/editor_core.h>
 
 namespace huxerui::codeeditor {
 
-/// Bit flags for active editor animation work.
-using sweeteditor::AnimationFlag;
-/// Controls indentation applied by the default newline action.
-using sweeteditor::AutoIndentMode;
-/// Parent, branch, and end positions of a bracket guide.
-using sweeteditor::BracketGuide;
-/// Opening and closing characters used for bracket rules.
-using sweeteditor::BracketPair;
-/// A line annotation with a label and command identifier.
-using sweeteditor::CodeLensItem;
-/// Controls how the line containing the caret is drawn.
-using sweeteditor::CurrentLineRenderMode;
-/// A line-local diagnostic span and severity.
-using sweeteditor::Diagnostic;
-/// A line-local occurrence highlight and its semantic kind.
-using sweeteditor::DocumentHighlight;
-/// Origin of a change, such as keyboard input, IME, or a controller command.
-using sweeteditor::EditorActionSource;
-/// Identifiers for built-in keyboard commands.
-using sweeteditor::EditorBuiltinCommand;
-/// Numeric key map command identifier.
-using sweeteditor::EditorCommandId;
-/// Source and target positions of a control-flow guide.
-using sweeteditor::FlowGuide;
-/// Controls when fold arrows appear in the gutter.
-using sweeteditor::FoldArrowMode;
-/// Inclusive logical line range with its collapsed state.
-using sweeteditor::FoldRegion;
-/// An icon identifier placed in a logical line's gutter.
-using sweeteditor::GutterIcon;
-/// Hit regions for selection handles relative to the caret anchors.
-using sweeteditor::HandleConfig;
-/// Kind and document position of the editor element under an input point.
-using sweeteditor::HitTarget;
-/// Start and end positions of an indentation guide.
-using sweeteditor::IndentGuide;
-/// Line-local text, icon, or color annotation displayed inline.
-using sweeteditor::InlayHint;
-/// Content kind and payload interpretation of an inlay hint.
-using sweeteditor::InlayType;
-/// Inclusive integer range used for logical line windows.
-using sweeteditor::IntRange;
-/// One or two key chords associated with a command ID.
-using sweeteditor::KeyBinding;
-/// A key code with its modifier flags.
-using sweeteditor::KeyChord;
-/// Key identifier accepted by the editor key map.
-using sweeteditor::KeyCode;
-/// Modifier flags used in editor key chords.
-using sweeteditor::KeyModifier;
-/// Line-local UTF-16 range and its link target.
-using sweeteditor::LinkSpan;
-/// Display-only text placed at a line-local UTF-16 column.
-using sweeteditor::PhantomText;
-/// Placement of a target line within the viewport.
-using sweeteditor::ScrollBehavior;
-/// Scrollbar visibility, geometry, input, and fade timing.
-using sweeteditor::ScrollbarConfig;
-/// Current viewport and content scroll metrics in logical layout units.
-using sweeteditor::ScrollMetrics;
-/// Document search query and match options.
-using sweeteditor::SearchRequest;
-/// Search status, match count, active match, and error information.
-using sweeteditor::SearchState;
-/// A horizontal separator attached to a logical line.
-using sweeteditor::SeparatorGuide;
-/// Highlight priority layer for style spans.
-using sweeteditor::SpanLayer;
-/// Line-local UTF-16 start and length with a registered style ID.
-using sweeteditor::StyleSpan;
-/// Document ranges edited together at a snippet tab stop.
-using sweeteditor::TabStopGroup;
-/// Replacement range with previous and new UTF-8 text.
-using sweeteditor::TextChange;
-/// Kind of text change reported for an editing action.
-using sweeteditor::TextChangeKind;
-/// A document range and its UTF-8 replacement text.
-using sweeteditor::TextEdit;
-/// Zero-based logical line and UTF-16 code-unit column.
-using sweeteditor::TextPosition;
-/// Pair of document positions with a half-open extent when ordered.
-using sweeteditor::TextRange;
-/// Controls which whitespace characters receive visible markers.
-using sweeteditor::WhitespaceRenderMode;
-/// Controls visual wrapping of logical lines.
-using sweeteditor::WrapMode;
+class DocumentStorage;
 
 /// @brief Decorations grouped by zero-based logical line.
 /// @tparam T Decoration type stored on each line.
@@ -118,9 +34,9 @@ using LineDecorations = std::map<std::size_t, std::vector<T>>;
 
 /// Application-defined data copied into decoration, completion, and newline requests.
 using EditorMetadata = std::any;
-/// Resolves an icon ID to a HuxerUI image on the UI thread. Return an empty value
+/// Resolves a string icon ID to a HuxerUI image on the UI thread. Return an empty value
 /// to use the editor's fallback presentation.
-using EditorIconProvider = std::function<std::optional<ImageAsset>(std::int32_t)>;
+using EditorIconProvider = std::function<std::optional<ImageAsset>(std::string_view)>;
 
 /// @brief Language identity and optional editing overrides.
 ///
@@ -169,8 +85,8 @@ class Document {
   bool operator==(const Document&) const = default;
 
  private:
-  explicit Document(std::shared_ptr<sweeteditor::Document> core);
-  std::shared_ptr<sweeteditor::Document> core_;
+  explicit Document(std::shared_ptr<DocumentStorage> core);
+  std::shared_ptr<DocumentStorage> core_;
   friend struct detail::DocumentAccess;
 };
 
@@ -291,7 +207,7 @@ class EditorKeyMap {
  private:
   std::vector<KeyBinding> bindings_;
   std::map<EditorCommandId, CommandHandler> commands_;
-  EditorCommandId next_custom_command_ = sweeteditor::EDITOR_BUILTIN_COMMAND_MAX + 1;
+  EditorCommandId next_custom_command_ = EDITOR_BUILTIN_COMMAND_MAX + 1;
 };
 
 }  // namespace huxerui::codeeditor

@@ -438,7 +438,7 @@ TEST_CASE("CodeEditor draws hover underlines for links and CodeLens") {
   });
   UiTest ui(app.app, {.viewport = {400, 240}});
   REQUIRE(editor.SetLineLinks(0, {{0, 4, "https://example.com"}}));
-  REQUIRE(editor.SetLineCodeLens(1, {{0, 1, "Run"}}));
+  REQUIRE(editor.SetLineCodeLens(1, {{0, "run_target", "Run"}}));
   ui.Pump();
   ui.TapAt({200, 100}, {.device_kind = PointerDeviceKind::Mouse});
 
@@ -543,4 +543,34 @@ TEST_CASE("Touch selection shows an editor-owned menu and delivers custom action
   REQUIRE(selected->item.id == "custom");
   ui.Pump();
   REQUIRE_FALSE(ui.Find(UiSelector::Text("Touch action")).Exists());
+}
+
+TEST_CASE("CodeEditor delivers string IDs for CodeLens clicks and updates inline diff rendering") {
+  const ce::EditorController editor;
+  std::optional<ce::CodeLensClickEvent> lens_clicked;
+  const TestApplication app([&] {
+    return ce::CodeEditor(editor, {.document = "alpha\nbeta\ngamma"})
+        .On<ce::EditorEvents::CodeLensClicked>([&](const auto& event) { lens_clicked = event; });
+  });
+  UiTest ui(app.app, {.viewport = {420, 250}});
+  REQUIRE(editor.SetLineCodeLens(1, {{0, "cmd.inspect", "Inspect"}}));
+  ui.Pump();
+
+  const auto line_rect = editor.GetPositionRect({1, 0});
+  REQUIRE(line_rect);
+  ui.TapAt({line_rect->x + 6.0F, line_rect->y - line_rect->height * 0.5F},
+           {.device_kind = PointerDeviceKind::Mouse});
+  ui.Pump();
+  REQUIRE(lens_clicked);
+  REQUIRE(lens_clicked->line == 1);
+  REQUIRE(lens_clicked->command_id == "cmd.inspect");
+
+  const auto without_diff = ui.CaptureSnapshot();
+  REQUIRE(editor.SetDiffOriginal("alpha\nold_beta\ngamma"));
+  ui.Pump();
+  REQUIRE(ui.CaptureSnapshot() != without_diff);
+
+  REQUIRE(editor.SetDiffOriginal(std::nullopt));
+  ui.Pump();
+  REQUIRE(ui.CaptureSnapshot() == without_diff);
 }

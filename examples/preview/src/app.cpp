@@ -13,7 +13,6 @@
 #include <vector>
 
 #include <huxerui/codeeditor.h>
-#include <sweeteditor/utility.h>
 
 #include <app_resources.h>
 
@@ -64,8 +63,37 @@ std::vector<CompletionItem> CollectDemoCompletions(const CompletionContext& cont
       {"size", "size_t", "size()", CompletionItemKind::Function, "e_size"},
   };
 
-  sweeteditor::U16String line;
-  sweeteditor::StrUtil::convertUTF8ToUTF16(context.line_text, line);
+  // Decode UTF-8 line text to UTF-16 code units for column indexing.
+  std::u16string line;
+  const auto& utf8 = context.line_text;
+  for (std::size_t i = 0; i < utf8.size();) {
+    const unsigned char b0 = static_cast<unsigned char>(utf8[i]);
+    char32_t cp = 0xFFFD;
+    if (b0 < 0x80) {
+      cp = b0;
+      ++i;
+    } else if ((b0 & 0xE0) == 0xC0 && i + 1 < utf8.size()) {
+      cp = ((b0 & 0x1F) << 6) | (static_cast<unsigned char>(utf8[i + 1]) & 0x3F);
+      i += 2;
+    } else if ((b0 & 0xF0) == 0xE0 && i + 2 < utf8.size()) {
+      cp = ((b0 & 0x0F) << 12) | ((static_cast<unsigned char>(utf8[i + 1]) & 0x3F) << 6) |
+           (static_cast<unsigned char>(utf8[i + 2]) & 0x3F);
+      i += 3;
+    } else if ((b0 & 0xF8) == 0xF0 && i + 3 < utf8.size()) {
+      cp = ((b0 & 0x07) << 18) | ((static_cast<unsigned char>(utf8[i + 1]) & 0x3F) << 12) |
+           ((static_cast<unsigned char>(utf8[i + 2]) & 0x3F) << 6) | (static_cast<unsigned char>(utf8[i + 3]) & 0x3F);
+      i += 4;
+    } else {
+      ++i;
+    }
+    if (cp <= 0xFFFF) {
+      line.push_back(static_cast<char16_t>(cp));
+    } else {
+      cp -= 0x10000;
+      line.push_back(static_cast<char16_t>(0xD800 + (cp >> 10)));
+      line.push_back(static_cast<char16_t>(0xDC00 + (cp & 0x3FF)));
+    }
+  }
   const auto caret = context.cursor_position;
   if (caret.column > line.size()) return {};
   ce::TextRange replacement = context.word_range;
@@ -77,7 +105,9 @@ std::vector<CompletionItem> CollectDemoCompletions(const CompletionContext& cont
 
   const bool member_access = start > 0 && line[start - 1] == '.';
   std::string prefix;
-  sweeteditor::StrUtil::convertUTF16ToUTF8(line.substr(start, caret.column - start), prefix);
+  for (std::size_t i = start; i < caret.column; ++i) {
+    if (line[i] < 0x80) prefix.push_back(static_cast<char>(line[i]));
+  }
   if (!member_access && prefix.empty() && context.trigger_kind != ce::CompletionTriggerKind::Invoked) return {};
 
   const auto candidates = member_access ? std::span<const Candidate>(kMemberCandidates)
@@ -722,7 +752,7 @@ ce::EditorOptions MakeEditorOptions(
         document.syntax,
         document.key,
         [breakpoints](size_t start_line, size_t end_line) {
-          std::vector<std::pair<size_t, int32_t>> icons;
+          std::vector<std::pair<size_t, std::string>> icons;
           const std::vector<std::size_t>& lines = breakpoints;
           for (std::size_t line : lines) {
             if (line >= start_line && line <= end_line) {
@@ -804,7 +834,7 @@ View EditorDemo(State<DemoSettings> settings, DemoSearch search) {
     ce::CodeEditor(editor, options)
         .On<ce::EditorEvents::DocumentLoaded>([documents, current_file, editor, cursor, selection, text_changed,
                                               type_icon, annotation_icon] {
-          editor.SetEditorIconProvider([type_icon, annotation_icon](std::int32_t icon) -> std::optional<ImageAsset> {
+          editor.SetEditorIconProvider([type_icon, annotation_icon](std::string_view icon) -> std::optional<ImageAsset> {
             if (icon == demo::kTypeGutterIcon) return type_icon;
             if (icon == demo::kAnnotationGutterIcon) return annotation_icon;
             return std::nullopt;
@@ -819,7 +849,7 @@ View EditorDemo(State<DemoSettings> settings, DemoSearch search) {
           status = "Link: " + event.target;
         })
         .On<ce::EditorEvents::CodeLensClicked>([status](const ce::CodeLensClickEvent& event) {
-          status = "CodeLens command at line " + std::to_string(event.line + 1);
+          status = "CodeLens '" + event.command_id + "' at line " + std::to_string(event.line + 1);
         })
         .On<ce::EditorEvents::GutterIconClicked>([status, breakpoints, editor](const ce::GutterIconClickEvent& event) {
           std::vector<std::size_t> lines = breakpoints;

@@ -1,6 +1,6 @@
 # CodeEditor
 
-CodeEditor is a HuxerUI View backed by the [SweetEditor](3dparty/SweetEditor) core. The component exposes a mounted editor session, document handles, typed settings and events, and providers for decorations, completion, and newline actions.
+CodeEditor is a self-contained HuxerUI View with a separated headless core (`src/core`) and HuxerUI presentation/session layer (`src/codeeditor`). The component exposes a mounted editor session, document handles, typed settings and events, and providers for decorations, completion, and newline actions.
 
 - Library ID is `org.huxerui.lib.codeeditor`.
 - Include `<huxerui/codeeditor.h>` and use the `huxerui::codeeditor` namespace.
@@ -47,7 +47,7 @@ huxerui_use_library(your_app
 
 Run `huxerui build <platform>` or `huxerui package <platform>` from `examples/preview`.
 
-Standalone desktop builds enable the Catch2 suite by default. Use an SDK with `HuxerUI::testing` and run `ctest --test-dir <build-dir> --output-on-failure` after building. The suite drives the mounted controller, editor events, IME batches, keymaps, and providers through a windowless HuxerUI session.
+Standalone desktop builds enable the Catch2 v3 test and benchmark suites by default (`codeeditor_core_tests`, `codeeditor_ui_tests`, and `codeeditor_benchmarks`). Use an SDK with `HuxerUI::testing`, run `ctest --test-dir <build-dir> --output-on-failure` for core and windowless UI tests, and run `<build-dir>/codeeditor_benchmarks` for performance benchmarks.
 
 ## Documentation
 
@@ -57,8 +57,8 @@ Standalone desktop builds enable the Catch2 suite by default. Use an SDK with `H
 
 ## Dependencies
 
-The library links SweetEditor. The preview links [SweetLine](3dparty/SweetLine) and registers its [decoration provider](examples/preview/src/sweetline_provider.cpp) alongside the demo completion provider.
+The `HuxerUI::CodeEditor` library is self-contained and has no external dependencies or submodules. The preview app fetches [SweetLine](https://github.com/FinalScave/SweetLine) via CMake `FetchContent` and registers its [decoration provider](examples/preview/src/sweetline_provider.cpp) alongside the demo completion provider.
 
 ## License
 
-Component code license is pending. SweetEditor and SweetLine follow their upstream licenses.
+Component code license is pending. SweetLine follows its upstream license.

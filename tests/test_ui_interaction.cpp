@@ -1,0 +1,343 @@
+#include <catch2/catch_amalgamated.hpp>
+
+#include <huxerui/codeeditor.h>
+#include <huxerui/huxerui.h>
+#include <huxerui/modifier.h>
+#include <huxerui/testing/ui_test.h>
+
+#include <chrono>
+
+namespace {
+
+using namespace huxerui;
+using namespace huxerui::testing;
+using namespace std::chrono_literals;
+namespace ce = huxerui::codeeditor;
+
+thread_local std::function<View()> ui_root;
+
+class UiTestApp {
+ public:
+  explicit UiTestApp(std::function<View()> view) { ui_root = std::move(view); }
+  ~UiTestApp() { ui_root = {}; }
+
+  const Application app{[] { return ui_root(); }, {.show_debug_overlay = false}};
+};
+
+}  // namespace
+
+TEST_CASE("UI pointer interactions place caret, double-tap selects words, and drag selects ranges", "[ui][pointer]") {
+  const ce::EditorController editor;
+  std::vector<ce::CursorChangedEvent> cursor_events;
+  std::optional<ce::DoubleTapEvent> double_tap;
+  const UiTestApp app([&] {
+    return ce::CodeEditor(editor, {.document = "hello world\nsecond line"})
+        .On<ce::EditorEvents::CursorChanged>([&](const auto& event) { cursor_events.push_back(event); })
+        .On<ce::EditorEvents::DoubleTapped>([&](const auto& event) { double_tap = event; });
+  });
+
+  UiTest ui(app.app, {.viewport = {480, 260}});
+  ui.UpdateWindowLifecycleState(WindowLifecycleState::Active);
+  ui.Pump();
+
+  const auto start_rect = editor.GetPositionRect({0, 1});
+  const auto end_rect = editor.GetPositionRect({0, 5});
+  const auto word_rect = editor.GetPositionRect({0, 8});
+  REQUIRE(start_rect);
+  REQUIRE(end_rect);
+  REQUIRE(word_rect);
+
+  // Single click places cursor and fires CursorChanged.
+  ui.TapAt({start_rect->x + 1.0F, start_rect->y + start_rect->height * 0.5F},
+           {.device_kind = PointerDeviceKind::Mouse});
+  ui.Pump();
+  REQUIRE(editor.GetCursorPosition() == ce::TextPosition{0, 1});
+  REQUIRE_FALSE(cursor_events.empty());
+
+  // Select a single character via Shift+Right, then Shift+Click extends the selection.
+  ui.PressKey(Key::ArrowRight, {.shift = true});
+  ui.Pump();
+  REQUIRE(editor.GetSelectedText() == "e");
+
+  const Point shift_target{end_rect->x + 1.0F, end_rect->y + end_rect->height * 0.5F};
+  ui.SendPointer({.type = PointerEventType::Down,
+                  .pointer_id = 1,
+                  .position = shift_target,
+                  .device_kind = PointerDeviceKind::Mouse,
+                  .changed_button = PointerButton::Primary,
+                  .pressed_buttons = PointerButton::Primary,
+                  .modifiers = {.shift = true}});
+  ui.SendPointer({.type = PointerEventType::Up,
+                  .pointer_id = 1,
+                  .position = shift_target,
+                  .device_kind = PointerDeviceKind::Mouse,
+                  .changed_button = PointerButton::Primary,
+                  .modifiers = {.shift = true}});
+  ui.Pump();
+  REQUIRE(editor.GetSelectedText() == "ello");
+
+  // Double-tap selects the word under pointer.
+  const Point word_pt{word_rect->x + 1.0F, word_rect->y + word_rect->height * 0.5F};
+  ui.TapAt(word_pt, {.device_kind = PointerDeviceKind::Mouse});
+  ui.TapAt(word_pt, {.device_kind = PointerDeviceKind::Mouse});
+  ui.Pump();
+  REQUIRE(double_tap);
+  REQUIRE(double_tap->has_selection);
+  REQUIRE(editor.GetSelectedText() == "world");
+
+  // Mouse drag across a range selects that range.
+  const auto line2_start = editor.GetPositionRect({1, 0});
+  const auto line2_end = editor.GetPositionRect({1, 6});
+  REQUIRE(line2_start);
+  REQUIRE(line2_end);
+  ui.Drag({line2_start->x + 1.0F, line2_start->y + line2_start->height * 0.5F},
+          {line2_end->x + 1.0F, line2_end->y + line2_end->height * 0.5F},
+          {.duration = 60ms, .segments = 6, .pointer = {.device_kind = PointerDeviceKind::Mouse}});
+  ui.Pump();
+  REQUIRE(editor.GetSelectedText() == "second");
+}
+
+TEST_CASE("UI keyboard editing handles auto-indent, line ops, undo/redo, and linked snippets", "[ui][keyboard]") {
+  const ce::EditorController editor;
+  const UiTestApp app([&] {
+    return ce::CodeEditor(editor, {
+        .document = "    indented\nsecond\nthird",
+        .settings = {.auto_indent_mode = ce::AutoIndentMode::KEEP_INDENT, .tab_size = 4, .insert_spaces = true},
+    });
+  });
+
+  UiTest ui(app.app, {.viewport = {480, 260}});
+  ui.UpdateWindowLifecycleState(WindowLifecycleState::Active);
+  ui.Pump();
+  ui.TapAt({120, 12}, {.device_kind = PointerDeviceKind::Mouse});
+
+  // Enter keeps leading 4-space indentation.
+  REQUIRE(editor.SetCursorPosition({0, 12}));
+  ui.PressKey(Key::Enter);
+  ui.Pump();
+  REQUIRE(editor.GetDocument()->GetLineText(1) == "    ");
+
+  // Backspace on an all-whitespace line merges it upward into line 0.
+  ui.PressKey(Key::Backspace);
+  ui.Pump();
+  REQUIRE(editor.GetDocument()->GetLineCount() == 3);
+
+  // Insert a new indented line again, then add text and unindent its leading spaces.
+  REQUIRE(editor.SetCursorPosition({0, 12}));
+  ui.PressKey(Key::Enter);
+  ui.Pump();
+  REQUIRE(editor.GetDocument()->GetLineText(1) == "    ");
+  REQUIRE(editor.InsertText("ok"));
+  REQUIRE(editor.SetCursorPosition({1, 4}));
+  ui.PressKey(Key::Backspace);
+  ui.Pump();
+  REQUIRE(editor.GetDocument()->GetLineText(1) == "ok");
+
+  // Tab inserts spaces according to EditorSettings.
+  ui.PressKey(Key::Tab);
+  ui.Pump();
+  REQUIRE(editor.GetDocument()->GetLineText(1) == "    ok");
+
+  // Line manipulation commands and Undo/Redo through controller & keyboard.
+  REQUIRE(editor.SetCursorPosition({2, 0}));
+  REQUIRE(editor.MoveLineDown());
+  REQUIRE(editor.GetDocument()->GetLineText(2) == "third");
+  REQUIRE(editor.GetDocument()->GetLineText(3) == "second");
+
+  REQUIRE(editor.DeleteLine());
+  REQUIRE(editor.GetDocument()->GetLineCount() == 3);
+
+  ui.PressKey(Key::Z, {.control = true});
+  ui.Pump();
+  REQUIRE(editor.GetDocument()->GetLineCount() == 4);
+
+  // Snippet expansion and Tab navigation in mounted UI session.
+  REQUIRE(editor.SetCursorPosition({1, 6}));
+  REQUIRE(editor.InsertSnippet(" fn ${1:name}(${2:arg}) { $0 }"));
+  REQUIRE(editor.IsInLinkedEditing());
+  REQUIRE(editor.InsertText("run"));
+  ui.PressKey(Key::Tab);
+  ui.Pump();
+  REQUIRE(editor.IsInLinkedEditing());
+  REQUIRE(editor.InsertText("x"));
+  ui.PressKey(Key::Tab);
+  ui.Pump();
+  // Now at $0; Enter finishes linked editing cleanly.
+  ui.PressKey(Key::Enter);
+  ui.Pump();
+  REQUIRE_FALSE(editor.IsInLinkedEditing());
+  REQUIRE(editor.GetDocument()->GetLineText(1) == "    ok fn run(x) {  }");
+}
+
+TEST_CASE("UI interactive decorations deliver string IDs for GutterIcon, InlayHint, Link, and Fold", "[ui][decorations]") {
+  const ce::EditorController editor;
+  std::optional<ce::GutterIconClickEvent> gutter_click;
+  std::optional<ce::InlayHintClickEvent> inlay_click;
+  std::optional<ce::LinkClickEvent> link_click;
+  std::optional<ce::FoldToggleEvent> fold_toggle;
+
+  const UiTestApp app([&] {
+    return ce::CodeEditor(editor, {
+        .document = "fn demo() {\n  visit docs\n}\n",
+        .settings = {.fold_arrow_mode = ce::FoldArrowMode::ALWAYS, .max_gutter_icons = 1},
+    })
+        .On<ce::EditorEvents::GutterIconClicked>([&](const auto& event) { gutter_click = event; })
+        .On<ce::EditorEvents::InlayHintClicked>([&](const auto& event) { inlay_click = event; })
+        .On<ce::EditorEvents::LinkClicked>([&](const auto& event) { link_click = event; })
+        .On<ce::EditorEvents::FoldToggled>([&](const auto& event) { fold_toggle = event; });
+  });
+
+  UiTest ui(app.app, {.viewport = {480, 260}});
+  ui.UpdateWindowLifecycleState(WindowLifecycleState::Active);
+  REQUIRE(editor.SetLineGutterIcons(0, {{"bp.main"}}));
+  REQUIRE(editor.SetLineInlayHints(0, {ce::InlayHint::Icon(9, "hint.return_type")}));
+  REQUIRE(editor.SetLineLinks(1, {{8, 4, "https://huxerui.dev/docs"}}));
+  REQUIRE(editor.SetFoldRegions({{0, 2}}));
+  ui.Pump();
+
+  // Ctrl+Click link on line 1 activates LinkClicked.
+  const auto link_rect = editor.GetPositionRect({1, 9});
+  REQUIRE(link_rect);
+  const Point link_pt{link_rect->x + 2.0F, link_rect->y + link_rect->height * 0.5F};
+  ui.SendPointer({.type = PointerEventType::Down,
+                  .pointer_id = 1,
+                  .position = link_pt,
+                  .device_kind = PointerDeviceKind::Mouse,
+                  .changed_button = PointerButton::Primary,
+                  .pressed_buttons = PointerButton::Primary,
+                  .modifiers = {.control = true}});
+  ui.SendPointer({.type = PointerEventType::Up,
+                  .pointer_id = 1,
+                  .position = link_pt,
+                  .device_kind = PointerDeviceKind::Mouse,
+                  .changed_button = PointerButton::Primary,
+                  .modifiers = {.control = true}});
+  ui.Pump();
+  REQUIRE(link_click);
+  REQUIRE(link_click->target == "https://huxerui.dev/docs");
+
+  // Click inlay icon on line 0 right after column 9.
+  const auto inlay_anchor = editor.GetPositionRect({0, 9});
+  REQUIRE(inlay_anchor);
+  ui.TapAt({inlay_anchor->x + 6.0F, inlay_anchor->y + inlay_anchor->height * 0.5F},
+           {.device_kind = PointerDeviceKind::Mouse});
+  ui.Pump();
+  REQUIRE(inlay_click);
+  REQUIRE(inlay_click->type == ce::InlayType::ICON);
+  REQUIRE(inlay_click->icon_id == "hint.return_type");
+
+  // Click gutter icon and fold arrow on line 0 (to the left of text start).
+  const auto line0_rect = editor.GetPositionRect({0, 0});
+  REQUIRE(line0_rect);
+  const float mid_y = line0_rect->y + line0_rect->height * 0.5F;
+  // Scan gutter x positions to exercise both gutter icon and fold toggle hit targets.
+  for (float x = 8.0F; x < line0_rect->x; x += 6.0F) {
+    ui.TapAt({x, mid_y}, {.device_kind = PointerDeviceKind::Mouse});
+    ui.Pump();
+    if (gutter_click && fold_toggle) break;
+  }
+  REQUIRE(gutter_click);
+  REQUIRE(gutter_click->line == 0);
+  REQUIRE(gutter_click->icon_id == "bp.main");
+  REQUIRE(fold_toggle);
+  REQUIRE(fold_toggle->line == 0);
+  REQUIRE(fold_toggle->is_gutter);
+}
+
+TEST_CASE("UI completion popup supports custom row renderer, arrow navigation, and click confirmation", "[ui][completion]") {
+  const ce::EditorController editor;
+  const UiTestApp app([&] {
+    return ce::CodeEditor(editor, {.document = "std::"});
+  });
+
+  UiTest ui(app.app, {.viewport = {480, 300}});
+  ui.UpdateWindowLifecycleState(WindowLifecycleState::Active);
+  ui.TapAt({100, 12}, {.device_kind = PointerDeviceKind::Mouse});
+  REQUIRE(editor.SetCursorPosition({0, 5}));
+  REQUIRE(editor.SetCompletionItemRenderer([](const ce::CompletionItem& item, bool selected) {
+    return Text((selected ? "> " : "  ") + item.label);
+  }));
+  REQUIRE(editor.ShowCompletionItems({
+      {.label = "string", .insert_text = "string", .sort_key = "a"},
+      {.label = "vector", .insert_text = "vector", .sort_key = "b"},
+  }));
+  ui.PumpUntil([&] { return ui.Find(UiSelector::Text("> string")).Exists(); });
+  REQUIRE(ui.Find(UiSelector::Text("  vector")).Exists());
+
+  // Move selection with ArrowDown and confirm via Enter.
+  ui.PressKey(Key::ArrowDown);
+  ui.PumpUntil([&] { return ui.Find(UiSelector::Text("> vector")).Exists(); });
+
+  ui.PressKey(Key::Enter);
+  ui.Pump();
+  REQUIRE(editor.GetDocument()->GetText() == "std::vector");
+  REQUIRE_FALSE(ui.Find(UiSelector::Text("> vector")).Exists());
+
+  // Re-open completion and confirm by clicking a row.
+  REQUIRE(editor.ShowCompletionItems({
+      {.label = "push_back", .insert_text = ".push_back()", .sort_key = "a"},
+  }));
+  ui.PumpUntil([&] { return ui.Find(UiSelector::Text("> push_back")).Exists(); });
+  ui.Find(UiSelector::Text("> push_back")).Tap();
+  ui.Pump();
+  REQUIRE(editor.GetDocument()->GetText() == "std::vector.push_back()");
+}
+
+TEST_CASE("UI layout responds to compact/wide viewports, word wrap, themes, scale, and semantics", "[ui][layout][semantics]") {
+  const ce::EditorController editor;
+  std::optional<ce::ScaleChangedEvent> last_scale;
+  const UiTestApp app([&] {
+    const auto dark = UseState(true);
+    const auto wrap = UseState(false);
+    const auto read_only = UseState(false);
+    return Column{
+        Row{
+            Button("Light").OnClick([dark] { dark = false; }),
+            Button("Wrap").OnClick([wrap] { wrap = true; }),
+            Button("ReadOnly").OnClick([read_only] { read_only = true; }),
+        },
+        ce::CodeEditor(editor, {
+            .document = "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen",
+            .settings = {.wrap_mode = wrap ? ce::WrapMode::WORD_BREAK : ce::WrapMode::NONE, .read_only = read_only},
+            .theme = dark ? ce::EditorTheme::Dark() : ce::EditorTheme::Light(),
+        })
+            .On<ce::EditorEvents::ScaleChanged>([&](const auto& event) { last_scale = event; })
+            .With(Grow{}),
+    }.With(CrossAlign(CrossAxisAlignment::Stretch));
+  });
+
+  // Start in wide viewport.
+  UiTest ui(app.app, {.viewport = {720, 420}});
+  ui.UpdateWindowLifecycleState(WindowLifecycleState::Active);
+  ui.Pump();
+
+  // Semantics publishes TextField role with document value.
+  REQUIRE(ui.FindSemantics(UiSemanticSelector::Role(SemanticRole::TextField)).Exists());
+  const auto dark_wide = ui.CaptureSnapshot();
+
+  // Switch theme to Light and verify render intent changes.
+  ui.Find(UiSelector::Text("Light")).Tap();
+  ui.Pump();
+  const auto light_wide = ui.CaptureSnapshot();
+  REQUIRE(light_wide != dark_wide);
+
+  // Switch to compact viewport and enable word wrap.
+  ui.SetWindowMetrics({.viewport = {260, 420}});
+  ui.Pump();
+  const auto compact_nowrap = ui.CaptureSnapshot();
+  ui.Find(UiSelector::Text("Wrap")).Tap();
+  ui.Pump();
+  const auto compact_wrap = ui.CaptureSnapshot();
+  REQUIRE(compact_wrap != compact_nowrap);
+
+  // Ctrl+Wheel up zooms in (delta_y < 0 increases scale > 1.0).
+  ui.SendScroll({.position = {120, 120}, .delta_y = -120.0F, .modifiers = {.control = true}});
+  ui.Pump();
+  REQUIRE(last_scale);
+  REQUIRE(last_scale->scale > 1.0F);
+
+  // Switching to read-only blocks edits and updates semantic state.
+  ui.Find(UiSelector::Text("ReadOnly")).Tap();
+  ui.Pump();
+  REQUIRE_FALSE(editor.InsertText("blocked"));
+}

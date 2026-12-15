@@ -173,7 +173,7 @@ void DecorationBatch::Accept(std::size_t provider, DecorationResult result) {
   apply(DecorationType::FoldRegion, &DecorationResult::fold_regions, [](const auto& fold) { return fold.start_line; });
 }
 
-void DecorationBatch::Apply(sweeteditor::EditorCore& core, const sweeteditor::Document& document, const Dispatch& dispatch) {
+void DecorationBatch::Apply(EditorCore& core, const DocumentStorage& document, const Dispatch& dispatch) {
   const auto& decorations = document.getDecorations();
   const auto count = document.getLineCount();
   for (const auto type : std::exchange(changed_, {})) {
@@ -272,7 +272,7 @@ void DecorationBatch::Apply(sweeteditor::EditorCore& core, const sweeteditor::Do
   }
 }
 
-void DecorationBatch::Clear(DecorationType type, sweeteditor::EditorCore& core, const Dispatch& dispatch) {
+void DecorationBatch::Clear(DecorationType type, EditorCore& core, const Dispatch& dispatch) {
   switch (type) {
   case DecorationType::SyntaxHighlight: dispatch(core.clearHighlights(SpanLayer::SYNTAX)); break;
   case DecorationType::SemanticHighlight: dispatch(core.clearHighlights(SpanLayer::SEMANTIC)); break;

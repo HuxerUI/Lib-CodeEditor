@@ -398,8 +398,8 @@ struct SelectionMenuItem {
   std::string label;
   /// Whether the item can be invoked.
   bool enabled = true;
-  /// Optional ID resolved by EditorIconProvider.
-  std::optional<std::int32_t> icon_id;
+  /// Optional string ID resolved by EditorIconProvider.
+  std::optional<std::string> icon_id;
 };
 
 /// Builds menu entries on the UI thread for the current selection.

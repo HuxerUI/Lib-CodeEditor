@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/editor_core.h"
 #include <huxerui/codeeditor/providers.h>
 
 namespace huxerui::codeeditor::detail {
@@ -11,13 +12,13 @@ struct DecorationReceiverAccess {
 
 class DecorationBatch {
  public:
-  using Dispatch = std::function<void(const sweeteditor::EditorActionResult&)>;
+  using Dispatch = std::function<void(const EditorActionResult&)>;
 
   DecorationBatch(IntRange visible, std::vector<std::set<DecorationType>> capabilities);
   void Accept(std::size_t provider, DecorationResult result);
-  void Apply(sweeteditor::EditorCore& core, const sweeteditor::Document& document, const Dispatch& dispatch);
+  void Apply(EditorCore& core, const DocumentStorage& document, const Dispatch& dispatch);
 
-  static void Clear(DecorationType type, sweeteditor::EditorCore& core, const Dispatch& dispatch);
+  static void Clear(DecorationType type, EditorCore& core, const Dispatch& dispatch);
 
  private:
   IntRange visible_;

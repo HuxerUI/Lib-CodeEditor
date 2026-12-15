@@ -18,11 +18,11 @@
 #include <huxerui/text.h>
 #include <huxerui/text_input.h>
 
-#include <sweeteditor/decoration.h>
-#include <sweeteditor/document.h>
-#include <sweeteditor/editor_core.h>
-#include <sweeteditor/utility.h>
-#include <sweeteditor/visual.h>
+#include "core/decoration.h"
+#include "core/document.h"
+#include "core/editor_core.h"
+#include "core/utility.h"
+#include "core/visual.h"
 
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
@@ -47,14 +47,14 @@ namespace huxerui::codeeditor {
 namespace detail {
 
 struct DocumentAccess {
-  static const std::shared_ptr<sweeteditor::Document>& Core(const Document& document) { return document.core_; }
+  static const std::shared_ptr<DocumentStorage>& Core(const Document& document) { return document.core_; }
 };
 
 }  // namespace detail
 
 namespace {
 
-namespace se = sweeteditor;
+namespace se = huxerui::codeeditor;
 using namespace huxerui;
 
 #if defined(_WIN32) || (defined(__APPLE__) && TARGET_OS_OSX) || (defined(__linux__) && !defined(__ANDROID__))
@@ -66,51 +66,7 @@ constexpr bool kSelectionHandlesEnabled = true;
 constexpr float kSelectionMenuHeight = 36.0F;
 constexpr float kSelectionMenuHandleClearance = 32.0F;
 
-std::string Utf16ToUtf8(std::u16string_view input) {
-  std::string out;
-  out.reserve(input.size());
-  for (std::size_t i = 0; i < input.size(); ++i) {
-    char32_t cp = input[i];
-    if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < input.size() && input[i + 1] >= 0xDC00 &&
-        input[i + 1] <= 0xDFFF) {
-      cp = 0x10000 + ((cp - 0xD800) << 10) + (input[i + 1] - 0xDC00);
-      ++i;
-    }
-    if (cp < 0x80) {
-      out.push_back(static_cast<char>(cp));
-    } else if (cp < 0x800) {
-      out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
-      out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-    } else if (cp < 0x10000) {
-      out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
-      out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-      out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-    } else {
-      out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
-      out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
-      out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-      out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-    }
-  }
-  return out;
-}
-
-// SweetEditor's UTF-16 string is std::basic_string<wchar_t> on Windows (where
-// wchar_t is a 16-bit UTF-16 code unit) and std::u16string elsewhere; view it
-// as UTF-16 code units for the UTF-8 conversion.
-std::string Utf16ToUtf8(const se::U16String& input) {
-  static_assert(sizeof(se::U16Char) == 2, "SweetEditor UTF-16 code units must be 16-bit");
-  return Utf16ToUtf8(std::u16string_view(reinterpret_cast<const char16_t*>(input.data()), input.size()));
-}
-
-
-
-
-
-
-
-
-// SweetEditor style objects carry 0xAARRGGBB integers.
+// Core style objects carry 0xAARRGGBB integers.
 int32_t ToArgb(const Color& color) {
   const auto channel = [](float value) {
     const int scaled = static_cast<int>(value * 255.0F + 0.5F);
@@ -119,12 +75,12 @@ int32_t ToArgb(const Color& color) {
   return (channel(color.alpha) << 24) | (channel(color.red) << 16) | (channel(color.green) << 8) | channel(color.blue);
 }
 
-se::TextStyle ToCoreStyle(const EditorTextStyle& style) {
+CoreTextStyle ToCoreStyle(const EditorTextStyle& style) {
   return {ToArgb(style.foreground), ToArgb(style.background), style.font_style};
 }
 
-std::vector<std::pair<std::uint32_t, se::TextStyle>> CoreTextStyles(const EditorTheme& theme) {
-  std::vector<std::pair<std::uint32_t, se::TextStyle>> styles;
+std::vector<std::pair<std::uint32_t, CoreTextStyle>> CoreTextStyles(const EditorTheme& theme) {
+  std::vector<std::pair<std::uint32_t, CoreTextStyle>> styles;
   styles.reserve(theme.text_styles.size());
   for (const auto& [id, style] : theme.text_styles) {
     styles.emplace_back(id, ToCoreStyle(style));
@@ -158,7 +114,7 @@ TextStyle MakeTextStyle(int32_t font_style, int32_t argb_color, Font font) {
 
 namespace detail {
 
-class HuxeruiTextMeasurer final : public se::TextMeasurer {
+class HuxeruiTextMeasurer final : public CoreTextMeasurer {
 public:
   explicit HuxeruiTextMeasurer(huxerui::TextMeasurer& measurer, float font_size, FontFamily font_family)
       : measurer_(&measurer), font_size_(font_size), font_family_(std::move(font_family)) {}
@@ -176,27 +132,25 @@ public:
     font_size_ = font_size;
   }
 
-  float measureWidth(const se::U16String& text, int32_t font_style) override {
+  float measureWidth(std::string_view utf8_text, int32_t font_style) override {
     if (!measurer_) {
       return 0.0F;
     }
-    return measurer_->MeasureRun(Utf16ToUtf8(text), MakeTextStyle(font_style, 0, ContentFont())).advance;
+    return measurer_->MeasureRun(utf8_text, MakeTextStyle(font_style, 0, ContentFont())).advance;
   }
 
-  float measureInlayHintWidth(const se::U16String& text) override {
+  float measureInlayHintWidth(std::string_view utf8_text) override {
     if (!measurer_) {
       return 0.0F;
     }
     return measurer_
-        ->MeasureRun(
-            Utf16ToUtf8(text), huxerui::TextStyle{InlayHintFont(), huxerui::Color::Black(), huxerui::TextDecoration::None}
-        )
+        ->MeasureRun(utf8_text, huxerui::TextStyle{InlayHintFont(), huxerui::Color::Black(), huxerui::TextDecoration::None})
         .advance;
   }
 
-  float measureIconWidth(int32_t) override { return font_size_; }
+  float measureIconWidth(std::string_view) override { return font_size_; }
 
-  se::FontMetrics getFontMetrics() override {
+  CoreFontMetrics getFontMetrics() override {
     if (!measurer_) {
       return {0.0F, 0.0F};
     }
@@ -269,7 +223,7 @@ se::KeyCode ToKeyCode(Key key) {
   }
 }
 
-se::KeyEvent ToKeyEvent(const KeyEvent& event) {
+CoreKeyEvent ToKeyEvent(const KeyEvent& event) {
   return {ToKeyCode(event.key), event.text, ToModifiers(event.modifiers)};
 }
 
@@ -412,7 +366,7 @@ CompletionText FitCompletionText(TextMeasurer& measurer, std::string_view text, 
   std::size_t last = boundaries.size();
   while (first < last) {
     const std::size_t middle = first + (last - first) / 2;
-    auto candidate = Utf16ToUtf8(source.substr(0, boundaries[middle]));
+    auto candidate = StrUtil::toUTF8(source.data(), boundaries[middle]);
     candidate += ellipsis;
     const float candidate_width = measure(candidate);
     if (candidate_width <= limit) {
@@ -922,7 +876,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
   }
 
   bool PrepareGeometry(Size size) {
-    const se::Size viewport{size.width, size.height};
+    const Size viewport{size.width, size.height};
     const bool resized = viewport_.width != viewport.width || viewport_.height != viewport.height;
     if (resized) {
       viewport_ = viewport;
@@ -1334,19 +1288,19 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
           LinkClickEvent{target.line, target.column, core_->getLinkTargetAt(target.line, target.column), location});
       break;
     case Type::CODELENS:
-      events_.Emit<EditorEvents::CodeLensClicked>(CodeLensClickEvent{target.line, target.column, target.icon_id, location});
+      events_.Emit<EditorEvents::CodeLensClicked>(CodeLensClickEvent{target.line, target.column, target.command_id, location});
       break;
     case Type::GUTTER_ICON:
       events_.Emit<EditorEvents::GutterIconClicked>(GutterIconClickEvent{target.line, target.icon_id, location});
       break;
     case Type::INLAY_HINT_TEXT:
-      events_.Emit<EditorEvents::InlayHintClicked>(InlayHintClickEvent{target.line, target.column, InlayType::TEXT, 0, location});
+      events_.Emit<EditorEvents::InlayHintClicked>(InlayHintClickEvent{target.line, target.column, InlayType::TEXT, {}, 0, location});
       break;
     case Type::INLAY_HINT_ICON:
-      events_.Emit<EditorEvents::InlayHintClicked>(InlayHintClickEvent{target.line, target.column, InlayType::ICON, target.icon_id, location});
+      events_.Emit<EditorEvents::InlayHintClicked>(InlayHintClickEvent{target.line, target.column, InlayType::ICON, target.icon_id, 0, location});
       break;
     case Type::INLAY_HINT_COLOR:
-      events_.Emit<EditorEvents::InlayHintClicked>(InlayHintClickEvent{target.line, target.column, InlayType::COLOR, target.color_value, location});
+      events_.Emit<EditorEvents::InlayHintClicked>(InlayHintClickEvent{target.line, target.column, InlayType::COLOR, {}, target.color_value, location});
       break;
     default: break;
     }
@@ -1384,7 +1338,6 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
   bool RebuildModel() {
     const bool changed = std::exchange(model_dirty_, false);
     if (changed) {
-      cached_model_ = {};
       core_->buildRenderModel(cached_model_);
       const auto visible = core_->getVisibleLineRange();
       if (visible.start != last_visible_range_.start || visible.end != last_visible_range_.end) {
@@ -1864,10 +1817,6 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     selection_menu_phase_ = SelectionMenuPhase::Visible;
   }
 
-  static Rect ToRect(const se::Rect& rect) {
-    return Rect{rect.origin.x, rect.origin.y, rect.width, rect.height};
-  }
-
   float LineHeight(const se::EditorRenderModel& model) const {
     return model.cursor.height > 0.0F ? model.cursor.height : font_metrics_.LineHeight();
   }
@@ -1924,7 +1873,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     if (split_x < width) {
       paint.PushClip(Rect{split_x, 0.0F, width - split_x, height});
       for (const auto& effect : model.range_effects) {
-        if (effect.style.background_color != 0) paint.DrawRect(ToRect(effect.rect), Argb(effect.style.background_color));
+        if (effect.style.background_color != 0) paint.DrawRect(effect.rect, Argb(effect.style.background_color));
       }
       for (const auto& line : model.lines) {
         for (const auto& run : line.runs) DrawRun(paint, run);
@@ -1933,7 +1882,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
       for (const auto& effect : model.range_effects) {
         if (effect.style.border_color != 0) {
           const float stroke_width = effect.kind == se::RangeEffectKind::LINKED_EDITING_ACTIVE ? 2.0F : 1.5F;
-          paint.DrawBorder(ToRect(effect.rect), Argb(effect.style.border_color), StrokeStyle{stroke_width});
+          paint.DrawBorder(effect.rect, Argb(effect.style.border_color), StrokeStyle{stroke_width});
         }
         if (effect.style.underline_color != 0 && effect.style.underline_style != se::RangeEffectUnderlineStyle::NONE) {
           DrawUnderline(paint, effect.rect, effect.style.underline_color, effect.style.underline_style);
@@ -1996,7 +1945,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
   }
 
   void DrawScrollbar(PaintContext& paint, const se::ScrollbarModel& bar) {
-    const Rect thumb = ToRect(bar.thumb);
+    const Rect& thumb = bar.thumb;
     if (thumb.width <= 0.0F || thumb.height <= 0.0F) {
       return;
     }
@@ -2004,7 +1953,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
       color.alpha *= alpha;
       return color;
     };
-    paint.DrawRect(ToRect(bar.track), fade(theme_.scrollbar_track_color));
+    paint.DrawRect(bar.track, fade(theme_.scrollbar_track_color));
     paint.DrawRect(thumb, fade(bar.thumb_active ? theme_.scrollbar_thumb_active_color : theme_.scrollbar_thumb_color),
                    CornerRadii(4.0F));
   }
@@ -2053,17 +2002,15 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     }
     if (run.type == se::VisualRunType::NEWLINE) {
       const TextStyle style{ContentFont(), theme_.invisible_character_color, TextDecoration::None};
-      paint.DrawTextRun({run.x, top, run.width, height}, {run.x, run.y}, Utf16ToUtf8(run.text), style);
+      paint.DrawTextRun({run.x, top, run.width, height}, {run.x, run.y}, run.utf8_text, style);
       return;
     }
 
     // HuxerUI text runs must not contain line breaks; strip any that slip
     // through (for example multi-line snippet expansion) defensively.
-    std::string text = Utf16ToUtf8(run.text);
-    const size_t line_break = text.find_first_of("\r\n");
-    if (line_break != std::string::npos) {
-      text.resize(line_break);
-    }
+    const size_t line_break = run.utf8_text.find_first_of("\r\n");
+    const std::string text_owned = line_break != std::string::npos ? run.utf8_text.substr(0, line_break) : std::string{};
+    const std::string& text = line_break != std::string::npos ? text_owned : run.utf8_text;
 
     if (run.type == se::VisualRunType::PHANTOM_TEXT) {
       TextStyle phantom{ContentFont().WithSlant(FontSlant::Italic), theme_.phantom_text_color,
@@ -2092,16 +2039,16 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
       return;
     }
     paint.DrawRect(background, theme_.inlay_hint_bg_color, CornerRadii(height * 0.2F));
-    if (run.icon_id != 0) {
+    if (!run.icon_id.empty()) {
       const float side = std::min(height, std::max(0.0F, background.width - run.padding * 2.0F));
       const Rect icon{background.x + (background.width - side) * 0.5F, top + (height - side) * 0.5F, side, side};
       if (const auto asset = icon_provider_ ? icon_provider_(run.icon_id) : std::nullopt) paint.DrawImage(*asset, icon);
       else paint.DrawCircle({icon.x + side * 0.5F, icon.y + side * 0.5F}, side * 0.25F, theme_.inlay_hint_icon_color);
-    } else if (!run.text.empty()) {
+    } else if (!run.utf8_text.empty()) {
       const float text_x = background.x + run.padding;
       const TextStyle style{text_measurer_->InlayHintFont(), theme_.inlay_hint_text_color, TextDecoration::None};
       paint.DrawTextRun(Rect{text_x, top, background.width - run.padding * 2.0F, height},
-                        Point{text_x, run.y}, Utf16ToUtf8(run.text), style);
+                        Point{text_x, run.y}, run.utf8_text, style);
     }
   }
 
@@ -2109,15 +2056,15 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     const float margin = run.margin;
     const Rect background{run.x + margin, top, run.width - margin * 2.0F, height};
     paint.DrawRect(background, theme_.fold_placeholder_bg_color, CornerRadii(height * 0.2F));
-    if (!run.text.empty()) {
+    if (!run.utf8_text.empty()) {
       const float text_x = run.x + margin + run.padding;
       const TextStyle style{ContentFont(), theme_.fold_placeholder_text_color, TextDecoration::None};
-      paint.DrawTextRun(Rect{text_x, top, run.width, height}, Point{text_x, run.y}, Utf16ToUtf8(run.text), style);
+      paint.DrawTextRun(Rect{text_x, top, run.width, height}, Point{text_x, run.y}, run.utf8_text, style);
     }
   }
 
   void DrawGutterIcon(PaintContext& paint, const se::GutterIconRenderItem& icon) {
-    const Rect rect = ToRect(icon.rect);
+    const Rect& rect = icon.rect;
     const Point center{rect.x + rect.width * 0.5F, rect.y + rect.height * 0.5F};
     if (icon_provider_) {
       if (const auto asset = icon_provider_(icon.icon_id)) {
@@ -2125,10 +2072,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
         return;
       }
     }
-    // icon_id drives the shape: 1 = type marker (diamond), 2 = execution point
-    // (filled circle), anything else = plain dot. The demo emits 1 for
-    // class/struct rows; hosts may reuse the ids for breakpoints/errors.
-    if (icon.icon_id == 1) {
+    if (icon.icon_id == "type") {
       Path diamond;
       diamond.MoveTo(Point{center.x, rect.y});
       diamond.LineTo(Point{rect.x + rect.width, center.y});
@@ -2138,7 +2082,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
       paint.StrokePath(diamond, theme_.gutter_icon_color, StrokeStyle{1.5F});
       return;
     }
-    if (icon.icon_id == 2) {
+    if (icon.icon_id == "breakpoint") {
       paint.DrawCircle(center, rect.width * 0.5F, theme_.gutter_icon_color);
       return;
     }
@@ -2146,7 +2090,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
   }
 
   void DrawFoldMarker(PaintContext& paint, const se::FoldMarkerRenderItem& marker, Color color) {
-    const Rect rect = ToRect(marker.rect);
+    const Rect& rect = marker.rect;
     if (marker.fold_state == se::FoldState::NONE || rect.width <= 0.0F || rect.height <= 0.0F) return;
 
     const Point center{rect.x + rect.width * 0.5F, rect.y + rect.height * 0.5F};
@@ -2166,11 +2110,11 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
   }
 
   void DrawUnderline(
-      PaintContext& paint, const se::Rect& rect, int32_t color, se::RangeEffectUnderlineStyle style
+      PaintContext& paint, const Rect& rect, int32_t color, se::RangeEffectUnderlineStyle style
   ) {
-    const float start = rect.origin.x;
+    const float start = rect.x;
     const float end = start + rect.width;
-    const float y = rect.origin.y + rect.height - 1.0F;
+    const float y = rect.y + rect.height - 1.0F;
     if (start >= end) return;
 
     StrokeStyle stroke{.width = 2.0F};
@@ -2333,7 +2277,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
   std::shared_ptr<HuxeruiTextMeasurer> text_measurer_;
   std::shared_ptr<se::EditorCore> core_;
   Document document_handle_;
-  std::shared_ptr<se::Document> document_;
+  std::shared_ptr<DocumentStorage> document_;
   TextMeasurer& measurer_;
   TaskScope tasks_;
   MenuHandle menu_;
@@ -2415,7 +2359,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
   bool last_pointer_touch_ = false;
   bool mouse_pointer_active_ = false;
   bool viewport_in_motion_ = false;
-  se::Size viewport_;
+  Size viewport_;
   se::EditorRenderModel cached_model_;
   bool model_dirty_ = true;
   FontMetrics font_metrics_;
@@ -2973,7 +2917,7 @@ bool EditorController::SetScroll(float x, float y) const {
 
 bool EditorController::RegisterBatchTextStyles(std::map<std::uint32_t, EditorTextStyle> styles) const {
   return state_->Invoke([&](EditorSession& editor) {
-    std::vector<std::pair<std::uint32_t, se::TextStyle>> entries;
+    std::vector<std::pair<std::uint32_t, CoreTextStyle>> entries;
     entries.reserve(styles.size());
     for (const auto& [id, style] : styles) entries.emplace_back(id, ToCoreStyle(style));
     return editor.Dispatch(editor.Core().registerBatchTextStyles(std::move(entries)));

@@ -6,7 +6,7 @@
 namespace huxerui::codeeditor::detail {
 namespace {
 
-namespace se = sweeteditor;
+namespace se = huxerui::codeeditor;
 
 TextAffinity Affinity(se::CaretAffinity affinity) {
   return affinity == se::CaretAffinity::UPSTREAM ? TextAffinity::Upstream : TextAffinity::Downstream;
@@ -87,7 +87,7 @@ std::optional<se::ImeCommand> ToCoreCommand(const TextInputCommand& command) {
 
 }  // namespace
 
-TextInputBridge::TextInputBridge(std::shared_ptr<se::EditorCore> core, std::shared_ptr<se::Document> document,
+TextInputBridge::TextInputBridge(std::shared_ptr<se::EditorCore> core, std::shared_ptr<se::DocumentStorage> document,
                                  Dispatch dispatch, TextKey key, HitTest hit_test, RangeRects range_rects)
     : core_(std::move(core)), document_(std::move(document)), dispatch_(std::move(dispatch)),
       key_(std::move(key)), hit_test_(std::move(hit_test)), range_rects_(std::move(range_rects)) {}

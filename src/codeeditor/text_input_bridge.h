@@ -1,22 +1,22 @@
 #pragma once
 
+#include "core/editor_core.h"
 #include <huxerui/text_input.h>
-#include <sweeteditor/editor_core.h>
 
 namespace huxerui::codeeditor::detail {
 
 class TextInputBridge final : public TextInputClient {
  public:
-  using Dispatch = std::function<void(const sweeteditor::EditorActionResult&)>;
+  using Dispatch = std::function<void(const EditorActionResult&)>;
   using TextKey = std::function<bool(const KeyEvent&)>;
-  using Hit = std::pair<sweeteditor::TextPosition, sweeteditor::CaretAffinity>;
+  using Hit = std::pair<TextPosition, CaretAffinity>;
   using HitTest = std::function<std::optional<Hit>(Point)>;
-  using RangeRects = std::function<std::vector<Rect>(const sweeteditor::TextRange&)>;
+  using RangeRects = std::function<std::vector<Rect>(const TextRange&)>;
 
-  TextInputBridge(std::shared_ptr<sweeteditor::EditorCore> core, std::shared_ptr<sweeteditor::Document> document,
+  TextInputBridge(std::shared_ptr<EditorCore> core, std::shared_ptr<DocumentStorage> document,
                   Dispatch dispatch, TextKey key, HitTest hit_test, RangeRects range_rects);
   void Detach();
-  void OnAction(const sweeteditor::EditorActionResult& result);
+  void OnAction(const EditorActionResult& result);
   void SetCaretWidth(float width);
   [[nodiscard]] bool IsActive() const noexcept { return dispatch_ && session_id_ != 0; }
 
@@ -35,8 +35,8 @@ class TextInputBridge final : public TextInputClient {
   void EndCoreSession();
   [[nodiscard]] bool Matches(TextInputSessionId session) const noexcept;
 
-  std::shared_ptr<sweeteditor::EditorCore> core_;
-  std::shared_ptr<sweeteditor::Document> document_;
+  std::shared_ptr<EditorCore> core_;
+  std::shared_ptr<DocumentStorage> document_;
   Dispatch dispatch_;
   TextKey key_;
   HitTest hit_test_;

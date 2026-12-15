@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <map>
 
+#include <huxerui/codeeditor/types.h>
 #include <huxerui/color.h>
 #include <huxerui/theme.h>
 
@@ -57,7 +58,7 @@ struct EditorTextStyle {
   Color foreground;
   /// Background behind the styled text.
   Color background = Color::Transparent();
-  /// Bitmask of SweetEditor font attributes such as bold, italic, and strikethrough.
+  /// Bitmask of FontStyle attributes such as bold, italic, and strikethrough.
   std::int32_t font_style = 0;
 
   /// Compares all text style values.

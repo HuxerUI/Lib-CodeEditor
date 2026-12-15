@@ -29,7 +29,7 @@ struct EditorOptions {
   /// Construction-time settings for gesture thresholds, fling behavior,
   /// undo history capacity, and key chord timeout.
   /// The default reveals the selection end after Select All on Android and iOS.
-  sweeteditor::EditorOptions core_options = DefaultCoreOptions();
+  CoreOptions core_options = DefaultCoreOptions();
 
   /// Layout, editing, and interaction settings.
   EditorSettings settings;
@@ -57,10 +57,10 @@ struct EditorOptions {
   std::vector<std::shared_ptr<NewLineActionProvider>> newline_action_providers;
 
  private:
-  static sweeteditor::EditorOptions DefaultCoreOptions();
+  static CoreOptions DefaultCoreOptions();
 };
 
-/// @brief Declares a focusable editor backed by a mounted SweetEditor session.
+/// @brief Declares a focusable editor backed by a mounted CodeEditor session.
 ///
 /// Place the View in a bounded viewport. EditorEvents::DocumentLoaded fires
 /// when the initial document becomes available and after document replacement.

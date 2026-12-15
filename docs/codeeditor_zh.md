@@ -20,7 +20,7 @@ Controller 和文档句柄在 UI 线程使用。行列从 0 开始，列和平�
 
 Android 和 iOS 默认让边栏跟随正文横向滚动，全选后将选区末端滚入视口。桌面和 Web 默认固定边栏，全选时保持当前视口。行号区两侧的边距各为 10 个逻辑单位，正文从边栏后 3 个逻辑单位开始，默认行高为字体高度的 1.2 倍。
 
-默认使用 `EditorTheme::Dark()`。`Dark()` 和 `Light()` 的配色参照 SweetEditor 的 Android 和 Swing 实现。可用 `Everforest()` 选用 Everforest 配色，或用 `EditorTheme::FromThemeSpec()` 根据 HuxerUI 主题生成配色。用 `DefineTextStyle` 定义主题内的语法样式，也可在会话中用 `RegisterTextStyle` 和 `RegisterBatchTextStyles` 注册。标准样式 ID 为 1 到 12，自定义样式从 100 起。`SetEditorIconProvider` 提供边栏、行内提示和选择菜单的图标。
+默认使用 `EditorTheme::Dark()`。可选用 `Light()`、`Everforest()`，或用 `EditorTheme::FromThemeSpec()` 根据 HuxerUI 主题生成配色。用 `DefineTextStyle` 定义主题内的语法样式，也可在会话中用 `RegisterTextStyle` 和 `RegisterBatchTextStyles` 注册。标准样式 ID 为 1 到 12，自定义样式从 100 起。`SetEditorIconProvider` 通过字符串 `icon_id` 解析边栏、行内提示和选择菜单的图标，CodeLens 同样使用字符串 `command_id`。
 
 `EditorKeyMap::DefaultKeyMap()` 使用 Core 的 VS Code 风格默认键位。`KeyBinding` 支持单键和双段组合键。`RegisterCommand` 注册自定义命令，处理函数接收键位及 Controller。`SetKeyMap` 应用到会话。
 

@@ -55,15 +55,36 @@ if (HUXERUI_LIBRARY_GRAPH_ONLY)
     return()
 endif ()
 
-# SweetLine provides optional syntax highlighting in the preview.
+# SweetLine provides optional syntax highlighting in the preview via FetchContent.
 set(SWEETLINE_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(SWEETLINE_BUILD_STATIC ON CACHE BOOL "" FORCE)
 set(SWEETLINE_BUILD_SHARED OFF CACHE BOOL "" FORCE)
 set(SWEETLINE_BUILD_ANDROID_JNI OFF CACHE BOOL "" FORCE)
 set(SWEETLINE_BUILD_WASM_EMBIND OFF CACHE BOOL "" FORCE)
 set(SWEETLINE_BUILD_APPLE_FRAMEWORK OFF CACHE BOOL "" FORCE)
-include(../../cmake/CodeEditorVendor.cmake)
-codeeditor_add_vendor("${CMAKE_CURRENT_SOURCE_DIR}/../../3dparty/SweetLine" "${CMAKE_BINARY_DIR}/sweetline")
+set(CODEEDITOR_SWEETLINE_GIT_REPOSITORY "https://github.com/FinalScave/SweetLine.git"
+        CACHE STRING "Git repository for SweetLine fetched by the preview app")
+set(CODEEDITOR_SWEETLINE_GIT_TAG "1.3.2"
+        CACHE STRING "Git tag or commit for SweetLine fetched by the preview app")
+
+include(FetchContent)
+set(_sweetline_fetch_args
+        GIT_REPOSITORY "${CODEEDITOR_SWEETLINE_GIT_REPOSITORY}"
+        GIT_TAG "${CODEEDITOR_SWEETLINE_GIT_TAG}"
+        GIT_SHALLOW TRUE
+)
+if (CMAKE_VERSION VERSION_GREATER_EQUAL "3.28")
+    list(APPEND _sweetline_fetch_args EXCLUDE_FROM_ALL)
+endif ()
+if (CMAKE_HOST_WIN32 AND NOT MSVC)
+    list(APPEND _sweetline_fetch_args
+            PATCH_COMMAND "${CMAKE_COMMAND}" -E copy
+            "${CMAKE_CURRENT_SOURCE_DIR}/cmake/SweetLineMergeStaticLibStub.cmake"
+            "cmake/MergeStaticLib.cmake"
+    )
+endif ()
+FetchContent_Declare(sweetline ${_sweetline_fetch_args})
+FetchContent_MakeAvailable(sweetline)
 target_link_libraries(example_codeeditor PRIVATE SweetLine::sweetline_static)
 
 if (WIN32)
@@ -72,7 +93,6 @@ endif ()
 if (IOS)
     # The SDK combines the app and its registered libraries into one Xcode archive.
     set_property(TARGET example_codeeditor APPEND PROPERTY HUXERUI_LIBRARIES
-            SweetEditor::sweeteditor_static
             SweetLine::sweetline_static
     )
 endif ()

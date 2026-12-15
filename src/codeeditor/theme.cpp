@@ -1,6 +1,5 @@
 #include <huxerui/codeeditor/theme.h>
 
-#include <sweeteditor/decoration.h>
 
 #include <utility>
 
@@ -11,12 +10,12 @@ void DefineMarkdownHeadingStyles(EditorTheme& theme) {
   const auto heading = theme.text_styles.at(static_cast<std::uint32_t>(EditorStyle::Annotation)).foreground;
   for (std::uint32_t index = 0; index < 6; ++index) {
     theme.DefineTextStyle(markdown_heading_style_base + index,
-                          {heading, Color::Transparent(), sweeteditor::FONT_STYLE_BOLD});
+                          {heading, Color::Transparent(), FONT_STYLE_BOLD});
   }
 }
 
 void DefineSyntaxStyle(EditorTheme& theme, EditorStyle style, std::uint32_t argb,
-                       std::int32_t font_style = sweeteditor::FONT_STYLE_NORMAL) {
+                       std::int32_t font_style = FONT_STYLE_NORMAL) {
   theme.DefineTextStyle(static_cast<std::uint32_t>(style), {Color::Argb32(argb), Color::Transparent(), font_style});
 }
 
@@ -119,13 +118,13 @@ EditorTheme EditorTheme::Dark() {
   theme.selection_menu_text_color = theme.completion_label_color;
   theme.selection_menu_divider_color = Color::Argb32(0x33D8DEE9);
 
-  DefineSyntaxStyle(theme, EditorStyle::Keyword, 0xFF7AA2F7, sweeteditor::FONT_STYLE_BOLD);
+  DefineSyntaxStyle(theme, EditorStyle::Keyword, 0xFF7AA2F7, FONT_STYLE_BOLD);
   DefineSyntaxStyle(theme, EditorStyle::String, 0xFF9ECE6A);
-  DefineSyntaxStyle(theme, EditorStyle::Comment, 0xFF7A8294, sweeteditor::FONT_STYLE_ITALIC);
+  DefineSyntaxStyle(theme, EditorStyle::Comment, 0xFF7A8294, FONT_STYLE_ITALIC);
   DefineSyntaxStyle(theme, EditorStyle::Number, 0xFFFF9E64);
   DefineSyntaxStyle(theme, EditorStyle::Builtin, 0xFF7DCFFF);
   DefineSyntaxStyle(theme, EditorStyle::Type, 0xFFBB9AF7);
-  DefineSyntaxStyle(theme, EditorStyle::Class, 0xFFE0AF68, sweeteditor::FONT_STYLE_BOLD);
+  DefineSyntaxStyle(theme, EditorStyle::Class, 0xFFE0AF68, FONT_STYLE_BOLD);
   DefineSyntaxStyle(theme, EditorStyle::Function, 0xFF73DACA);
   DefineSyntaxStyle(theme, EditorStyle::Variable, 0xFFD7DEE9);
   DefineSyntaxStyle(theme, EditorStyle::Punctuation, 0xFFB0BED3);
@@ -192,13 +191,13 @@ EditorTheme EditorTheme::Light() {
   theme.selection_menu_text_color = theme.completion_label_color;
   theme.selection_menu_divider_color = Color::Argb32(0x331F2937);
 
-  DefineSyntaxStyle(theme, EditorStyle::Keyword, 0xFF3559D6, sweeteditor::FONT_STYLE_BOLD);
+  DefineSyntaxStyle(theme, EditorStyle::Keyword, 0xFF3559D6, FONT_STYLE_BOLD);
   DefineSyntaxStyle(theme, EditorStyle::String, 0xFF0F7B6C);
-  DefineSyntaxStyle(theme, EditorStyle::Comment, 0xFF7B8798, sweeteditor::FONT_STYLE_ITALIC);
+  DefineSyntaxStyle(theme, EditorStyle::Comment, 0xFF7B8798, FONT_STYLE_ITALIC);
   DefineSyntaxStyle(theme, EditorStyle::Number, 0xFFB45309);
   DefineSyntaxStyle(theme, EditorStyle::Builtin, 0xFF006E7F);
   DefineSyntaxStyle(theme, EditorStyle::Type, 0xFF6D28D9);
-  DefineSyntaxStyle(theme, EditorStyle::Class, 0xFF9A3412, sweeteditor::FONT_STYLE_BOLD);
+  DefineSyntaxStyle(theme, EditorStyle::Class, 0xFF9A3412, FONT_STYLE_BOLD);
   DefineSyntaxStyle(theme, EditorStyle::Function, 0xFF0E7490);
   DefineSyntaxStyle(theme, EditorStyle::Variable, 0xFF1F2937);
   DefineSyntaxStyle(theme, EditorStyle::Punctuation, 0xFF6E82A0);

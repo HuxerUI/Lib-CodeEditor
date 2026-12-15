@@ -67,8 +67,8 @@ struct FoldToggleEvent {
 struct GutterIconClickEvent {
   /// Logical line carrying the icon.
   std::size_t line = 0;
-  /// ID supplied by the decoration.
-  std::int32_t icon_id = 0;
+  /// String ID supplied by the decoration.
+  std::string icon_id;
   /// Tap position relative to the editor.
   Point location_in_editor;
 };
@@ -81,8 +81,10 @@ struct InlayHintClickEvent {
   std::size_t column = 0;
   /// Hint content kind.
   InlayType type = InlayType::TEXT;
-  /// Icon ID or ARGB color depending on type. Text hints use zero.
-  std::int32_t int_value = 0;
+  /// Icon ID for icon hints. Empty for text and color hints.
+  std::string icon_id;
+  /// ARGB color for color hints. Zero for text and icon hints.
+  std::int32_t color_value = 0;
   /// Tap position relative to the editor.
   Point location_in_editor;
 };
@@ -94,7 +96,7 @@ struct CodeLensClickEvent {
   /// UTF-16 column associated with the item.
   std::size_t column = 0;
   /// Command ID supplied by the decoration.
-  std::int32_t command_id = 0;
+  std::string command_id;
   /// Tap position relative to the editor.
   Point location_in_editor;
 };

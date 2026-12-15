@@ -1,7 +1,6 @@
 #include <catch2/catch_amalgamated.hpp>
 
 #include <huxerui/codeeditor.h>
-#include <sweeteditor/decoration.h>
 
 namespace ce = huxerui::codeeditor;
 
@@ -33,8 +32,8 @@ TEST_CASE("CodeEditor presets follow the platform palette and syntax styles") {
   const auto comment = static_cast<std::uint32_t>(ce::EditorStyle::Comment);
   REQUIRE(dark.text_styles.at(keyword).foreground == Color::Argb32(0xFF7AA2F7));
   REQUIRE(light.text_styles.at(keyword).foreground == Color::Argb32(0xFF3559D6));
-  REQUIRE(dark.text_styles.at(keyword).font_style == sweeteditor::FONT_STYLE_BOLD);
-  REQUIRE(light.text_styles.at(comment).font_style == sweeteditor::FONT_STYLE_ITALIC);
+  REQUIRE(dark.text_styles.at(keyword).font_style == ce::FONT_STYLE_BOLD);
+  REQUIRE(light.text_styles.at(comment).font_style == ce::FONT_STYLE_ITALIC);
 }
 
 TEST_CASE("CodeEditor derives colors from the ambient HuxerUI theme") {
