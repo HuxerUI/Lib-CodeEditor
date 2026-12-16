@@ -549,10 +549,10 @@ enum class CharCategory : uint8_t {
   PUNCT = 2,
 };
 
-CharCategory classifyUtf16(char16_t ch) noexcept {
-  if (ch == u' ' || ch == u'\t') return CharCategory::SPACE;
-  if ((ch >= u'a' && ch <= u'z') || (ch >= u'A' && ch <= u'Z') || (ch >= u'0' && ch <= u'9') ||
-      ch == u'_' || ch >= 0x80) {
+CharCategory classifyUtf16(U16Char ch) noexcept {
+  if (ch == CHAR16(' ') || ch == CHAR16('\t')) return CharCategory::SPACE;
+  if ((ch >= CHAR16('a') && ch <= CHAR16('z')) || (ch >= CHAR16('A') && ch <= CHAR16('Z')) ||
+      (ch >= CHAR16('0') && ch <= CHAR16('9')) || ch == CHAR16('_') || static_cast<uint16_t>(ch) >= 0x80u) {
     return CharCategory::WORD;
   }
   return CharCategory::PUNCT;
@@ -611,7 +611,7 @@ Vector<InlineToken> tokenizeLineU16(const U16String& text, DiffInlineGranularity
 bool tokensEqual(const U16String& a_text, const InlineToken& a_tok,
                  const U16String& b_text, const InlineToken& b_tok) noexcept {
   if (a_tok.hash != b_tok.hash || a_tok.len != b_tok.len) return false;
-  return std::char_traits<char16_t>::compare(a_text.data() + a_tok.col, b_text.data() + b_tok.col, a_tok.len) == 0;
+  return std::char_traits<U16Char>::compare(a_text.data() + a_tok.col, b_text.data() + b_tok.col, a_tok.len) == 0;
 }
 
 void computePairInlineSpans(std::string_view old_utf8,

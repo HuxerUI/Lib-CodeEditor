@@ -114,6 +114,9 @@ if (HUXERUI_CODEEDITOR_BUILD_TESTS)
             tests/test_diff_engine.cpp
     )
     target_compile_features(codeeditor_core_tests PRIVATE cxx_std_20)
+    if (WIN32)
+        target_compile_definitions(codeeditor_core_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    endif ()
     target_include_directories(codeeditor_core_tests PRIVATE
             "${CMAKE_CURRENT_SOURCE_DIR}/src"
     )
@@ -134,6 +137,9 @@ if (HUXERUI_CODEEDITOR_BUILD_TESTS)
             tests/test_diff_ui.cpp
     )
     target_compile_features(codeeditor_ui_tests PRIVATE cxx_std_20)
+    if (WIN32)
+        target_compile_definitions(codeeditor_ui_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    endif ()
     target_link_libraries(codeeditor_ui_tests
             PRIVATE
                 codeeditor
@@ -150,6 +156,9 @@ if (HUXERUI_CODEEDITOR_BUILD_BENCHMARKS)
             tests/test_benchmarks.cpp
     )
     target_compile_features(codeeditor_benchmarks PRIVATE cxx_std_20)
+    if (WIN32)
+        target_compile_definitions(codeeditor_benchmarks PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    endif ()
     target_include_directories(codeeditor_benchmarks PRIVATE
             "${CMAKE_CURRENT_SOURCE_DIR}/src"
     )
