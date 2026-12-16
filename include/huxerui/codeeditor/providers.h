@@ -156,7 +156,7 @@ class DecorationReceiver {
   bool Accept(DecorationResult result) const;
 
   /// Reports whether the request has been retired or its session has ended.
-  [[nodiscard]] bool IsCancelled() const noexcept;
+  bool IsCancelled() const noexcept;
 
  private:
   explicit DecorationReceiver(std::shared_ptr<detail::DecorationDelivery> delivery);
@@ -174,7 +174,7 @@ class DecorationProvider {
   virtual ~DecorationProvider() = default;
 
   /// Returns the families this provider can publish. Read when registering the provider.
-  [[nodiscard]] virtual std::set<DecorationType> GetCapabilities() const = 0;
+  virtual std::set<DecorationType> GetCapabilities() const = 0;
 
   /// @brief Starts processing a viewport decoration request.
   /// @param context Owned request snapshot with document text and revision information.
@@ -283,7 +283,7 @@ class CompletionProvider {
   /// @brief Checks whether the supplied input should start completion.
   /// @param character UTF-8 text from the triggering edit.
   /// @return True to request completion automatically.
-  [[nodiscard]] virtual bool IsTriggerCharacter(std::string_view character) const = 0;
+  virtual bool IsTriggerCharacter(std::string_view character) const = 0;
 
   /// @brief Produces candidates for a document position.
   /// @param context Owned snapshot for the request.

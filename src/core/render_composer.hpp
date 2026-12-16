@@ -35,6 +35,7 @@ namespace huxerui::codeeditor {
 
     void finalizeTextRuns(EditorRenderModel& model, const RenderModelInput& input) const;
     void composeCursor(EditorRenderModel& model, const RenderModelInput& input, float line_height) const;
+    void composeDiffWordEffects(EditorRenderModel& model, const RenderModelInput& input, float line_height) const;
     void composeCompositionEffects(EditorRenderModel& model, const RenderModelInput& input, float line_height) const;
     void composeSelection(EditorRenderModel& model, const RenderModelInput& input, float line_height) const;
     void composeSearchEffects(EditorRenderModel& model, const RenderModelInput& input, float line_height) const;
@@ -44,7 +45,7 @@ namespace huxerui::codeeditor {
     void composeGuides(EditorRenderModel& model, const RenderModelInput& input, float line_height) const;
     void composeDiagnosticEffects(EditorRenderModel& model, const RenderModelInput& input, float line_height) const;
     void composeBracketMatchEffects(EditorRenderModel& model, const RenderModelInput& input, float line_height) const;
-    void composeScrollbars(EditorRenderModel& model) const;
+    void composeScrollbars(EditorRenderModel& model, const RenderModelInput& input) const;
     void appendRangeEffectsForRange(EditorRenderModel& model, size_t line, size_t col_start, size_t col_end,
                                     float rect_height, float y_offset, RangeEffectKind kind,
                                     const RangeEffectStyle& style) const;

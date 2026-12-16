@@ -61,21 +61,6 @@ struct CaretHit {
   CaretAffinity affinity{CaretAffinity::DOWNSTREAM};
 };
 
-struct EditorRenderColors {
-  int32_t text_foreground{0};
-  int32_t link_foreground{0};
-  int32_t active_link_foreground{0};
-  int32_t codelens_foreground{0};
-  int32_t active_codelens_foreground{0};
-  int32_t diff_added_line_background{0};
-  int32_t diff_removed_line_background{0};
-  int32_t diff_added_gutter_background{0};
-  int32_t diff_removed_gutter_background{0};
-
-  bool operator==(const EditorRenderColors& other) const;
-  bool operator!=(const EditorRenderColors& other) const;
-};
-
 enum class RangeEffectUnderlineStyle {
   NONE = 0,
   SOLID = 1,
@@ -90,11 +75,29 @@ struct RangeEffectStyle {
   int32_t underline_color{0};
   RangeEffectUnderlineStyle underline_style{RangeEffectUnderlineStyle::NONE};
 
-  bool operator==(const RangeEffectStyle& other) const;
-  bool operator!=(const RangeEffectStyle& other) const;
+  bool operator==(const RangeEffectStyle&) const = default;
 };
 
-struct EditorRangeEffectStyles {
+struct CoreRenderStyles {
+  // Base text and interactive run foreground colors.
+  int32_t text_foreground{0};
+  int32_t link_foreground{0};
+  int32_t active_link_foreground{0};
+  int32_t codelens_foreground{0};
+  int32_t active_codelens_foreground{0};
+
+  // Diff row, gutter, and scrollbar overview colors.
+  int32_t diff_added_line_background{0};
+  int32_t diff_removed_line_background{0};
+  int32_t diff_modified_line_background{0};
+  int32_t diff_added_gutter_background{0};
+  int32_t diff_removed_gutter_background{0};
+  int32_t diff_modified_gutter_background{0};
+  int32_t diff_added_overview_color{0};
+  int32_t diff_removed_overview_color{0};
+  int32_t diff_modified_overview_color{0};
+
+  // Range-effect styles resolved by RenderModelComposer.
   RangeEffectStyle selection;
   RangeEffectStyle search_match;
   RangeEffectStyle search_current;
@@ -109,9 +112,11 @@ struct EditorRangeEffectStyles {
   RangeEffectStyle diagnostic_warning;
   RangeEffectStyle diagnostic_info;
   RangeEffectStyle diagnostic_hint;
+  RangeEffectStyle diff_added_word;
+  RangeEffectStyle diff_removed_word;
+  RangeEffectStyle diff_modified_word;
 
-  bool operator==(const EditorRangeEffectStyles& other) const;
-  bool operator!=(const EditorRangeEffectStyles& other) const;
+  bool operator==(const CoreRenderStyles&) const = default;
 };
 
 struct CoreSettings {
@@ -131,8 +136,7 @@ struct CoreSettings {
   WrapMode wrap_mode{WrapMode::NONE};
   WhitespaceRenderMode render_whitespace{WhitespaceRenderMode::NONE};
   bool render_line_breaks{false};
-  EditorRenderColors render_colors;
-  EditorRangeEffectStyles range_effect_styles;
+  CoreRenderStyles render_styles;
 
   U8String dump() const;
 };

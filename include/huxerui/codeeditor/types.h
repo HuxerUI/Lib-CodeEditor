@@ -25,8 +25,8 @@ struct TextPosition {
   bool operator<=(const TextPosition& other) const;
   bool operator==(const TextPosition& other) const;
   bool operator!=(const TextPosition& other) const;
-  [[nodiscard]] TextPosition withLineDelta(std::int64_t delta) const;
-  [[nodiscard]] std::string dump() const;
+  TextPosition withLineDelta(std::int64_t delta) const;
+  std::string dump() const;
 };
 
 /// @brief Pair of document positions with a half-open extent when ordered.
@@ -35,13 +35,13 @@ struct TextRange {
   TextPosition end;
 
   bool operator==(const TextRange& other) const;
-  [[nodiscard]] bool contains(const TextPosition& pos) const;
-  [[nodiscard]] bool isCollapsed() const;
-  [[nodiscard]] bool overlaps(const TextRange& other) const;
-  [[nodiscard]] bool conflictsForBatchEdit(const TextRange& other) const;
-  [[nodiscard]] TextRange normalized() const;
-  [[nodiscard]] TextPosition transformPositionAfterEdit(TextPosition position, const TextPosition& new_end) const;
-  [[nodiscard]] std::string dump() const;
+  bool contains(const TextPosition& pos) const;
+  bool isCollapsed() const;
+  bool overlaps(const TextRange& other) const;
+  bool conflictsForBatchEdit(const TextRange& other) const;
+  TextRange normalized() const;
+  TextPosition transformPositionAfterEdit(TextPosition position, const TextPosition& new_end) const;
+  std::string dump() const;
 };
 
 /// @brief A document range and its UTF-8 replacement text.
@@ -57,10 +57,10 @@ struct IntRange {
   std::int32_t start = 0;
   std::int32_t end = -1;
 
-  [[nodiscard]] bool isEmpty() const;
-  [[nodiscard]] bool contains(std::int32_t value) const;
-  [[nodiscard]] std::int32_t length() const;
-  [[nodiscard]] std::string dump() const;
+  bool isEmpty() const;
+  bool contains(std::int32_t value) const;
+  std::int32_t length() const;
+  std::string dump() const;
   bool operator==(const IntRange&) const = default;
 };
 
@@ -299,7 +299,7 @@ struct KeyChord {
 
   bool operator==(const KeyChord& other) const;
   bool operator!=(const KeyChord& other) const;
-  [[nodiscard]] bool empty() const noexcept { return key_code == KeyCode::NONE; }
+  bool empty() const noexcept { return key_code == KeyCode::NONE; }
 };
 
 struct KeyChordHash {
@@ -471,7 +471,7 @@ struct HandleHitArea {
   float right = 0.0F;
   float bottom = 0.0F;
 
-  [[nodiscard]] bool contains(float dx, float dy) const;
+  bool contains(float dx, float dy) const;
   bool operator==(const HandleHitArea& other) const;
   bool operator!=(const HandleHitArea& other) const;
 };
@@ -600,6 +600,8 @@ enum class HitTargetType : std::uint8_t {
   GUTTER_ICON = 6,
   FOLD_GUTTER = 7,
   FOLD_PLACEHOLDER = 8,
+  DIFF_COLLAPSED_REGION = 9,
+  DIFF_REMOVED_LINE = 10,
 };
 
 /// @brief Kind and document position of the editor element under an input point.

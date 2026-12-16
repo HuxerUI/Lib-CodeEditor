@@ -90,21 +90,12 @@ namespace huxerui::codeeditor {
     return finishAction(before, EditorActionSource::SETUP, true, {}, true);
   }
 
-  EditorActionResult EditorCore::setEditorRenderColors(const EditorRenderColors& colors) {
+  EditorActionResult EditorCore::setRenderStyles(const CoreRenderStyles& styles) {
     const ActionSnapshot before = captureActionSnapshot();
-    if (m_settings_.render_colors == colors) {
+    if (m_settings_.render_styles == styles) {
       return finishAction(before, EditorActionSource::SETUP, true);
     }
-    m_settings_.render_colors = colors;
-    return finishAction(before, EditorActionSource::SETUP, true, {}, true);
-  }
-
-  EditorActionResult EditorCore::setEditorRangeEffectStyles(const EditorRangeEffectStyles& styles) {
-    const ActionSnapshot before = captureActionSnapshot();
-    if (m_settings_.range_effect_styles == styles) {
-      return finishAction(before, EditorActionSource::SETUP, true);
-    }
-    m_settings_.range_effect_styles = styles;
+    m_settings_.render_styles = styles;
     return finishAction(before, EditorActionSource::SETUP, true, {}, true);
   }
 
@@ -128,7 +119,7 @@ namespace huxerui::codeeditor {
     m_search_match_indices_by_line_.clear();
     clearPendingSearchResult();
     m_diff_state_.clear();
-    m_text_layout_->setDiffState(nullptr);
+    m_text_layout_->setDiffPresentation(nullptr);
     publishSearchState(m_search_state_);
 
     m_document_ = document;
@@ -1229,8 +1220,6 @@ namespace huxerui::codeeditor {
     m_search_matches_.clear();
     m_search_match_indices_by_line_.clear();
     clearPendingSearchResult();
-    m_diff_state_.clear();
-    m_text_layout_->setDiffState(nullptr);
     publishSearchState(m_search_state_);
     return finishAction(before, EditorActionSource::SEARCH, true, {}, true, true);
   }
@@ -1599,14 +1588,28 @@ namespace huxerui::codeeditor {
     return finishAction(before, EditorActionSource::LINKED_EDITING, true, std::move(resolution));
   }
 
-  EditorActionResult EditorCore::computeDiff(const U8String& original_text) {
+  EditorActionResult EditorCore::computeDiff(const U8String& original_text, const InlineDiffOptions& options) {
     const ActionSnapshot before = captureActionSnapshot();
     if (m_document_ == nullptr) {
       return finishAction(before, EditorActionSource::DECORATION, false);
     }
-    m_diff_state_ = computeInlineDiff(original_text, *m_document_);
-    m_text_layout_->setDiffState(m_diff_state_.empty() ? nullptr : &m_diff_state_);
-    markAllLinesDirty();
+    const DiffResult diff = computeDocumentDiff(original_text, *m_document_, options.compare);
+    const Vector<U8String> original_lines = splitDiffLinesUtf8(original_text);
+    m_diff_state_ = buildUnifiedDiffPresentation(diff, original_lines, m_document_->getLineCount(), options);
+    m_text_layout_->setDiffPresentation(m_diff_state_.empty() ? nullptr : &m_diff_state_);
+    markAllLinesDirty(true);
+    normalizeScrollState();
+    return finishAction(before, EditorActionSource::DECORATION, true, {}, true, true);
+  }
+
+  EditorActionResult EditorCore::setDiffPresentation(EditorDiffPresentation presentation) {
+    const ActionSnapshot before = captureActionSnapshot();
+    if (m_document_ == nullptr) {
+      return finishAction(before, EditorActionSource::DECORATION, false);
+    }
+    m_diff_state_ = std::move(presentation);
+    m_text_layout_->setDiffPresentation(m_diff_state_.empty() ? nullptr : &m_diff_state_);
+    markAllLinesDirty(true);
     normalizeScrollState();
     return finishAction(before, EditorActionSource::DECORATION, true, {}, true, true);
   }
@@ -1615,12 +1618,31 @@ namespace huxerui::codeeditor {
     const ActionSnapshot before = captureActionSnapshot();
     const bool had_diff = !m_diff_state_.empty();
     m_diff_state_.clear();
-    m_text_layout_->setDiffState(nullptr);
+    m_text_layout_->setDiffPresentation(nullptr);
     if (had_diff) {
-      markAllLinesDirty();
+      markAllLinesDirty(true);
       normalizeScrollState();
     }
     return finishAction(before, EditorActionSource::DECORATION, true, {}, had_diff, had_diff);
+  }
+
+  const EditorDiffPresentation* EditorCore::getDiffPresentation() const {
+    return m_diff_state_.empty() ? nullptr : &m_diff_state_;
+  }
+
+  LineVerticalRange EditorCore::getLineBandRange(size_t start_line, size_t line_count, bool viewport_space) {
+    if (m_document_ == nullptr || m_text_layout_ == nullptr) {
+      return {};
+    }
+    return m_text_layout_->getLineBandRange(start_line, line_count, viewport_space);
+  }
+
+  std::optional<TextEdit> EditorCore::buildHunkEdit(const DiffLineRange& target_range,
+                                                    const Vector<U8String>& replacement_lines) {
+    if (m_document_ == nullptr) {
+      return std::nullopt;
+    }
+    return buildHunkReplacementEdit(*m_document_, target_range, replacement_lines);
   }
 
 #pragma endregion
@@ -2219,6 +2241,7 @@ namespace huxerui::codeeditor {
 
     const HitTarget target = m_text_layout_->hitTestDecoration(point);
     if (target.type == HitTargetType::CODELENS
+        || target.type == HitTargetType::DIFF_COLLAPSED_REGION
         || (target.type == HitTargetType::LINK && hasAnyModifier(modifiers, KeyModifier::CTRL | KeyModifier::META))) {
       result.hot_target = target;
     }

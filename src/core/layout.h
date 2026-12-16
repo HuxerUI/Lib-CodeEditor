@@ -60,8 +60,8 @@ namespace huxerui::codeeditor {
     HitTarget active_hit_target;
     /// Current logical text selection range
     std::optional<TextRange> selection_range;
-    /// Render-time editor colors applied to visual runs
-    EditorRenderColors colors;
+    /// Render-time editor styles applied to visual runs (non-owning, zero-copy)
+    const CoreRenderStyles* styles{nullptr};
     /// Whitespace marker rendering mode for the emitted render model
     WhitespaceRenderMode whitespace_mode{WhitespaceRenderMode::NONE};
     /// Concrete text style overrides grouped by logical source line
@@ -103,6 +103,8 @@ namespace huxerui::codeeditor {
       return phantom;
     case VisualLineKind::CODELENS:
     case VisualLineKind::DIFF_REMOVED:
+    case VisualLineKind::DIFF_SPACER:
+    case VisualLineKind::DIFF_COLLAPSED:
       return codelens;
     case VisualLineKind::CONTENT:
     default:
@@ -128,6 +130,12 @@ namespace huxerui::codeeditor {
     virtual CoreFontMetrics getFontMetrics() = 0;
   };
 
+  /// Vertical span of a logical line or line band in document or viewport coordinates.
+  struct LineVerticalRange {
+    float top_y{0};
+    float bottom_y{0};
+  };
+
   /// Text layout engine
   class TextLayout {
   public:
@@ -135,7 +143,8 @@ namespace huxerui::codeeditor {
 
     void loadDocument(const SharedPtr<DocumentStorage>& document);
 
-    void setDiffState(const struct InlineDiffState* diff_state) { m_diff_state_ = diff_state; }
+    void setDiffPresentation(const struct EditorDiffPresentation* diff_state) { m_diff_state_ = diff_state; }
+    const struct EditorDiffPresentation* getDiffPresentation() const { return m_diff_state_; }
 
     void setViewport(const Size& viewport);
 
@@ -224,6 +233,10 @@ namespace huxerui::codeeditor {
     /// Get start y of a logical line via prefix index
     /// @param line Logical line index
     float getLineStartY(size_t line);
+
+    /// Get vertical band [top_y, bottom_y] for logical line range [start_line, start_line + line_count).
+    /// For empty ranges (line_count == 0), returns a zero-height anchor at the line boundary.
+    LineVerticalRange getLineBandRange(size_t start_line, size_t line_count, bool viewport_space = false);
 
     /// Mark content-size cache as dirty (call after external edits/folding changes)
     /// @param from_line Prefix index becomes dirty starting from this line, default 0 = rebuild all
@@ -359,7 +372,11 @@ namespace huxerui::codeeditor {
 
     /// Reusable scratch buffer to avoid heap allocations when measuring UTF-16 slices.
     mutable U8String m_measure_utf8_buf_;
-    const struct InlineDiffState* m_diff_state_{nullptr};
+    const struct EditorDiffPresentation* m_diff_state_{nullptr};
+
+    float estimateLogicalLineHeight(size_t index) const;
+    void buildRemovedDiffVisualLine(size_t owner_line, size_t wrap_index, float y,
+                                    const struct DiffRemovedLineEntry& entry, VisualLine& out_vl);
   };
 }
 

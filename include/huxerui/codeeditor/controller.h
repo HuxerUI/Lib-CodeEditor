@@ -36,7 +36,7 @@ class EditorController {
 
   /// @brief Reads the active document handle.
   /// @return The shared document, or an empty value outside the mounted session.
-  [[nodiscard]] std::optional<Document> GetDocument() const;
+  std::optional<Document> GetDocument() const;
 
   /// @brief Applies a palette and registers its text styles for the mounted session.
   /// @param theme Colors, caret width, and syntax styles.
@@ -44,18 +44,18 @@ class EditorController {
   bool ApplyTheme(EditorTheme theme) const;
 
   /// @brief Returns a copy of the active palette, or an empty value outside the mounted session.
-  [[nodiscard]] std::optional<EditorTheme> GetTheme() const;
+  std::optional<EditorTheme> GetTheme() const;
 
   /// @brief Obtains the settings handle for the active session.
   /// @return An empty value outside the mounted session.
-  [[nodiscard]] std::optional<EditorSettingsHandle> GetSettings() const;
+  std::optional<EditorSettingsHandle> GetSettings() const;
 
   /// @brief Replaces keyboard bindings and custom command handlers.
   /// @param key_map Bindings to install for subsequent key input.
   bool SetKeyMap(EditorKeyMap key_map) const;
 
   /// @brief Returns a copy of the active key map, or an empty value outside the mounted session.
-  [[nodiscard]] std::optional<EditorKeyMap> GetKeyMap() const;
+  std::optional<EditorKeyMap> GetKeyMap() const;
 
   /// @brief Configures icon lookup for gutter decorations, inlay hints, and selection menus.
   /// @param provider Resolver on the UI thread. An empty resolver restores built-in presentation.
@@ -113,10 +113,10 @@ class EditorController {
   bool Redo() const;
 
   /// @brief Reports whether the session has an undo history entry.
-  [[nodiscard]] bool CanUndo() const;
+  bool CanUndo() const;
 
   /// @brief Reports whether the session has a redo history entry.
-  [[nodiscard]] bool CanRedo() const;
+  bool CanRedo() const;
 
   /// @brief Writes the selected text to the platform clipboard.
   /// @return True if the platform clipboard accepted the selection.
@@ -134,7 +134,7 @@ class EditorController {
   bool SelectAll() const;
 
   /// @brief Returns the selected text as UTF-8, or an empty string when no selection is available.
-  [[nodiscard]] std::string GetSelectedText() const;
+  std::string GetSelectedText() const;
 
   /// @brief Sets the selection and makes its end the active caret.
   /// @param range Anchor and active end in document coordinates. A collapsed range sets the caret.
@@ -142,21 +142,21 @@ class EditorController {
 
   /// @brief Reads the current noncollapsed selection.
   /// @return Anchor and active end, or an empty value when there is no selection.
-  [[nodiscard]] std::optional<TextRange> GetSelection() const;
+  std::optional<TextRange> GetSelection() const;
 
   /// @brief Moves the caret and clears the selection.
   /// @param position Zero-based logical line and UTF-16 column.
   bool SetCursorPosition(TextPosition position) const;
 
   /// @brief Returns the active caret position, or an empty value outside the mounted session.
-  [[nodiscard]] std::optional<TextPosition> GetCursorPosition() const;
+  std::optional<TextPosition> GetCursorPosition() const;
 
   /// @brief Returns the word boundary range at the active caret.
   /// @return A half-open range that may be collapsed, or an empty value outside the mounted session.
-  [[nodiscard]] std::optional<TextRange> GetWordRangeAtCursor() const;
+  std::optional<TextRange> GetWordRangeAtCursor() const;
 
   /// @brief Returns the word at the caret as UTF-8, or an empty string when unavailable.
-  [[nodiscard]] std::string GetWordAtCursor() const;
+  std::string GetWordAtCursor() const;
 
   /// @brief Moves the caret, clears selection, and scrolls to reveal the target.
   /// @param position Zero-based logical line and UTF-16 column.
@@ -174,16 +174,16 @@ class EditorController {
   bool SetScroll(float x, float y) const;
 
   /// @brief Returns a snapshot of scroll offsets and bounds, or an empty value outside the mounted session.
-  [[nodiscard]] std::optional<ScrollMetrics> GetScrollMetrics() const;
+  std::optional<ScrollMetrics> GetScrollMetrics() const;
 
   /// @brief Resolves a document position to an editor-local caret rectangle in logical layout units.
   /// @param position Zero-based logical line and UTF-16 column.
   /// @return The rectangle, or an empty value when the line or session is unavailable.
-  [[nodiscard]] std::optional<Rect> GetPositionRect(TextPosition position) const;
+  std::optional<Rect> GetPositionRect(TextPosition position) const;
 
   /// @brief Returns the active caret rectangle in editor-local logical layout units.
   /// @return An empty value outside the mounted session.
-  [[nodiscard]] std::optional<Rect> GetCursorRect() const;
+  std::optional<Rect> GetCursorRect() const;
 
   /// @brief Toggles the fold anchored at a logical line.
   /// @param line Zero-based start line of the fold.
@@ -199,7 +199,7 @@ class EditorController {
 
   /// @brief Reports whether a valid logical line is visible with the current folds.
   /// @param line Zero-based line to query.
-  [[nodiscard]] bool IsLineVisible(std::size_t line) const;
+  bool IsLineVisible(std::size_t line) const;
 
   /// @brief Collapses all configured folds.
   bool FoldAll() const;
@@ -230,7 +230,7 @@ class EditorController {
 
   /// @brief Returns the active search status, match information, and any error.
   /// @return A snapshot, or an empty value outside the mounted session.
-  [[nodiscard]] std::optional<SearchState> GetSearchState() const;
+  std::optional<SearchState> GetSearchState() const;
 
   /// @brief Updates language rules and requests fresh decorations.
   /// @param configuration Language information and supplied bracket and indentation overrides.
@@ -238,14 +238,14 @@ class EditorController {
   bool SetLanguageConfiguration(std::optional<LanguageConfiguration> configuration) const;
 
   /// @brief Returns the configured language information, or an empty value when absent.
-  [[nodiscard]] std::optional<LanguageConfiguration> GetLanguageConfiguration() const;
+  std::optional<LanguageConfiguration> GetLanguageConfiguration() const;
 
   /// @brief Updates the application data sent to providers and requests fresh decorations.
   /// @param metadata Owned data. An empty std::any clears the metadata.
   bool SetMetadata(EditorMetadata metadata) const;
 
   /// @brief Returns a copy of the provider metadata, or an empty std::any when absent.
-  [[nodiscard]] EditorMetadata GetMetadata() const;
+  EditorMetadata GetMetadata() const;
 
   /// @brief Registers a provider and schedules a decoration refresh.
   /// @param provider Shared provider instance with declared decoration capabilities.
@@ -310,7 +310,7 @@ class EditorController {
   bool DismissInlineSuggestion() const;
 
   /// @brief Reports whether an inline suggestion is active.
-  [[nodiscard]] bool IsInlineSuggestionShowing() const;
+  bool IsInlineSuggestionShowing() const;
 
   /// @brief Registers a text style for use by decoration spans.
   /// @param id Style identifier referenced by StyleSpan.
@@ -449,15 +449,15 @@ class EditorController {
 
   /// @brief Returns the inclusive range of logical lines in the viewport.
   /// @return An empty range when the viewport or session is unavailable.
-  [[nodiscard]] IntRange GetVisibleLineRange() const;
+  IntRange GetVisibleLineRange() const;
 
   /// @brief Returns the document's logical line count, or zero outside the mounted session.
-  [[nodiscard]] std::size_t GetTotalLineCount() const;
+  std::size_t GetTotalLineCount() const;
 
   /// @brief Reads the link target at a document position.
   /// @param position Zero-based logical line and UTF-16 column.
   /// @return The target text, or an empty string when the position has no link.
-  [[nodiscard]] std::string GetLinkTargetAt(TextPosition position) const;
+  std::string GetLinkTargetAt(TextPosition position) const;
 
   /// @brief Expands a snippet at the caret or selection and activates its tab stops.
   /// @param snippet UTF-8 snippet source containing any linked placeholders.
@@ -468,7 +468,7 @@ class EditorController {
   bool StartLinkedEditing(std::vector<TabStopGroup> groups) const;
 
   /// @brief Reports whether the session has active linked editing.
-  [[nodiscard]] bool IsInLinkedEditing() const;
+  bool IsInLinkedEditing() const;
 
   /// @brief Moves to the next linked-editing tab stop.
   bool LinkedEditingNext() const;
@@ -479,12 +479,56 @@ class EditorController {
   /// @brief Ends linked editing and leaves the document edits in place.
   bool CancelLinkedEditing() const;
 
-  /// @brief Sets the comparison text for inline diff rendering.
-  /// @param original UTF-8 baseline. An empty optional clears the diff.
-  /// An empty string compares against an empty document.
+  /// @brief Sets the comparison baseline for inline diff rendering using default InlineDiffOptions.
+  /// @param original UTF-8 baseline text. An empty optional clears the inline diff.
+  /// An empty string compares against an empty baseline document.
+  /// @return True if the mounted session accepted the update, otherwise false.
   bool SetDiffOriginal(std::optional<std::string> original) const;
 
-  /// Compares controller identity. Copies of one handle compare equal.
+  /// @brief Sets the comparison baseline and presentation options for inline diff rendering.
+  /// @param original UTF-8 baseline text. An empty optional clears the inline diff.
+  /// @param options Comparison, gutter, collapse, and debounce settings.
+  /// @return True if the mounted session accepted the update, otherwise false.
+  /// @throws std::invalid_argument If options.recompute_debounce_ms is negative.
+  bool SetDiffOriginal(std::optional<std::string> original, InlineDiffOptions options) const;
+
+  /// @brief Returns the latest computed inline diff result for the mounted session.
+  /// @return Current diff result, or std::nullopt when inline diff is inactive or unmounted.
+  std::optional<DiffResult> GetDiffResult() const;
+
+  /// @brief Scrolls to and activates a specific inline diff hunk.
+  /// @param hunk_index Zero-based index into GetDiffResult()->hunks.
+  /// @return True if the hunk exists and was focused, otherwise false.
+  bool GoToDiffHunk(std::size_t hunk_index) const;
+
+  /// @brief Navigates to the next inline diff hunk relative to the current caret line.
+  /// @param wrap True to wrap from the last hunk back to the first hunk.
+  /// @return True if a target hunk was navigated to, otherwise false.
+  bool GoToNextDiffHunk(bool wrap = true) const;
+
+  /// @brief Navigates to the previous inline diff hunk relative to the current caret line.
+  /// @param wrap True to wrap from the first hunk back to the last hunk.
+  /// @return True if a target hunk was navigated to, otherwise false.
+  bool GoToPreviousDiffHunk(bool wrap = true) const;
+
+  /// @brief Restores one inline diff hunk in the active document back to its baseline text as a single undoable edit.
+  /// @param hunk_index Zero-based index into GetDiffResult()->hunks.
+  /// @return True if the edit was applied; false if read-only, unmounted, or hunk_index is out of range.
+  bool RevertDiffHunk(std::size_t hunk_index) const;
+
+  /// @brief Expands one collapsed unchanged region in inline diff mode.
+  /// @param region_id Identifier of the collapsed unchanged region to reveal.
+  /// @return True if the region was expanded, otherwise false.
+  bool ExpandDiffUnchangedRegion(std::size_t region_id) const;
+
+  /// @brief Collapses all eligible unchanged regions according to the active InlineDiffOptions.
+  /// @return True if handled while inline diff is active, otherwise false.
+  bool CollapseAllDiffUnchangedRegions() const;
+
+  /// @brief Expands every collapsed unchanged region in inline diff mode.
+  /// @return True if handled while inline diff is active, otherwise false.
+  bool ExpandAllDiffUnchangedRegions() const;
+
   bool operator==(const EditorController&) const = default;
 
  private:

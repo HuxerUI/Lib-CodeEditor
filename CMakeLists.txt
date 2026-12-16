@@ -109,6 +109,7 @@ if (HUXERUI_CODEEDITOR_BUILD_TESTS)
     add_executable(codeeditor_core_tests
             tests/test_main.cpp
             tests/test_core.cpp
+            tests/test_diff_engine.cpp
     )
     target_compile_features(codeeditor_core_tests PRIVATE cxx_std_20)
     target_include_directories(codeeditor_core_tests PRIVATE
@@ -128,6 +129,7 @@ if (HUXERUI_CODEEDITOR_BUILD_TESTS)
             tests/test_editor_theme.cpp
             tests/test_editor_controller.cpp
             tests/test_ui_interaction.cpp
+            tests/test_diff_ui.cpp
     )
     target_compile_features(codeeditor_ui_tests PRIVATE cxx_std_20)
     target_link_libraries(codeeditor_ui_tests

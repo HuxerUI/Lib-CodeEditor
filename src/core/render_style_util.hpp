@@ -24,7 +24,7 @@ namespace huxerui::codeeditor {
       }
     }
 
-    inline const RangeEffectStyle& diagnosticRangeEffectStyle(const EditorRangeEffectStyles& styles,
+    inline const RangeEffectStyle& diagnosticRangeEffectStyle(const CoreRenderStyles& styles,
                                                               DiagnosticSeverity severity) {
       switch (severity) {
       case DiagnosticSeverity::DIAG_WARNING:
@@ -51,7 +51,7 @@ namespace huxerui::codeeditor {
       }
     }
 
-    inline const RangeEffectStyle& documentHighlightRangeEffectStyle(const EditorRangeEffectStyles& styles,
+    inline const RangeEffectStyle& documentHighlightRangeEffectStyle(const CoreRenderStyles& styles,
                                                                      DocumentHighlightKind kind) {
       switch (kind) {
       case DocumentHighlightKind::READ:

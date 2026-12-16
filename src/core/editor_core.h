@@ -111,13 +111,9 @@ namespace huxerui::codeeditor {
     /// @param config Scrollbar geometry/behavior parameters
     EditorActionResult setScrollbarConfig(const ScrollbarConfig& config);
 
-    /// Set editor colors resolved by the core when building visual runs
-    /// @param colors Editor render colors
-    EditorActionResult setEditorRenderColors(const EditorRenderColors& colors);
-
-    /// Set range-effect styles resolved by the core when building the render model
-    /// @param styles Range-effect styles
-    EditorActionResult setEditorRangeEffectStyles(const EditorRangeEffectStyles& styles);
+    /// Set unified render colors and range-effect styles resolved by the core
+    /// @param styles Core render styles
+    EditorActionResult setRenderStyles(const CoreRenderStyles& styles);
 
     /// Load text content
     /// @param document Document instance
@@ -434,11 +430,24 @@ namespace huxerui::codeeditor {
     /// Finish linked editing mode and place cursor at $0 position (called after Enter/Tab flow)
     EditorActionResult finishLinkedEditing();
 
-    /// Compute line-level inline diff against original UTF-8 text.
-    EditorActionResult computeDiff(const U8String& original_text);
+    /// Compute unified/inline diff against original UTF-8 text.
+    EditorActionResult computeDiff(const U8String& original_text, const InlineDiffOptions& options = {});
 
-    /// Clear any active inline diff highlights and removed-line rows.
+    /// Install a precomputed diff presentation (used for async recomputation and SideBySide panes).
+    EditorActionResult setDiffPresentation(EditorDiffPresentation presentation);
+
+    /// Clear any active diff highlights, removed-line rows, spacers, and collapsed regions.
     EditorActionResult clearDiff();
+
+    /// Read the active internal diff presentation, or nullptr when inactive.
+    const EditorDiffPresentation* getDiffPresentation() const;
+
+    /// Query the vertical band [top_y, bottom_y] of a logical line range in document or viewport coordinates.
+    LineVerticalRange getLineBandRange(size_t start_line, size_t line_count, bool viewport_space = false);
+
+    /// Build a replacement TextEdit for a target line range on the active document.
+    std::optional<TextEdit> buildHunkEdit(const DiffLineRange& target_range,
+                                          const Vector<U8String>& replacement_lines);
 
 #pragma endregion
 
@@ -750,7 +759,7 @@ namespace huxerui::codeeditor {
     Vector<SearchMatch> m_search_matches_;
     Vector<Vector<uint32_t>> m_search_match_indices_by_line_;
     SharedPtr<SearchResult> m_pending_search_result_;
-    InlineDiffState m_diff_state_;
+    EditorDiffPresentation m_diff_state_;
     SharedPtr<const SearchState> m_published_search_state_{makeShared<const SearchState>(SearchState{})};
 
     /// Hovered clickable hit target for interactive runs such as CodeLens and Link.

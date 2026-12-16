@@ -124,46 +124,6 @@ U8String dumpCoreOptions(const CoreOptions& options) {
          "}";
 }
 
-bool EditorRenderColors::operator==(const EditorRenderColors& other) const {
-  return text_foreground == other.text_foreground && link_foreground == other.link_foreground &&
-         active_link_foreground == other.active_link_foreground && codelens_foreground == other.codelens_foreground &&
-         active_codelens_foreground == other.active_codelens_foreground &&
-         diff_added_line_background == other.diff_added_line_background &&
-         diff_removed_line_background == other.diff_removed_line_background &&
-         diff_added_gutter_background == other.diff_added_gutter_background &&
-         diff_removed_gutter_background == other.diff_removed_gutter_background;
-}
-
-bool EditorRenderColors::operator!=(const EditorRenderColors& other) const {
-  return !(*this == other);
-}
-
-bool RangeEffectStyle::operator==(const RangeEffectStyle& other) const {
-  return foreground_color == other.foreground_color && background_color == other.background_color &&
-         border_color == other.border_color && underline_color == other.underline_color &&
-         underline_style == other.underline_style;
-}
-
-bool RangeEffectStyle::operator!=(const RangeEffectStyle& other) const {
-  return !(*this == other);
-}
-
-bool EditorRangeEffectStyles::operator==(const EditorRangeEffectStyles& other) const {
-  return selection == other.selection && search_match == other.search_match && search_current == other.search_current &&
-         document_highlight_text == other.document_highlight_text &&
-         document_highlight_read == other.document_highlight_read &&
-         document_highlight_write == other.document_highlight_write &&
-         linked_editing_active == other.linked_editing_active &&
-         linked_editing_inactive == other.linked_editing_inactive && ime_composition == other.ime_composition &&
-         bracket_match == other.bracket_match && diagnostic_error == other.diagnostic_error &&
-         diagnostic_warning == other.diagnostic_warning && diagnostic_info == other.diagnostic_info &&
-         diagnostic_hint == other.diagnostic_hint;
-}
-
-bool EditorRangeEffectStyles::operator!=(const EditorRangeEffectStyles& other) const {
-  return !(*this == other);
-}
-
 U8String CoreSettings::dump() const {
   return "CoreSettings {min_scale = " + std::to_string(min_scale) + ", max_scale = " + std::to_string(max_scale) +
          ", read_only = " + (read_only ? "true" : "false") +

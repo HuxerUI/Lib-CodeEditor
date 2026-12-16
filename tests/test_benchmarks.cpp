@@ -158,16 +158,24 @@ TEST_CASE("Benchmark search and inline diff", "[benchmark][search][diff]") {
     return editor.getSearchState().match_count;
   };
 
-  const std::string original_1k = MakeCodeDocument(1000);
-  std::string modified_1k = original_1k;
-  const auto pos = modified_1k.find("value_500");
-  modified_1k.replace(pos, 9, "renamed_500");
-  modified_1k.insert(pos, "// inserted comment line\n");
-  ce::LineArrayDocument diff_doc(modified_1k);
+  const std::string original_10k = MakeCodeDocument(10000);
+  std::string modified_10k = original_10k;
+  for (std::size_t line = 250; line < 9750; line += 500) {
+    const std::string needle = "value_" + std::to_string(line);
+    const auto pos = modified_10k.find(needle);
+    if (pos != std::string::npos) {
+      modified_10k.replace(pos, needle.size(), "renamed_" + std::to_string(line));
+    }
+  }
 
-  BENCHMARK("Inline diff on 1k-line localized edit") {
-    auto diff = ce::computeInlineDiff(original_1k, diff_doc);
-    return diff.added_lines.size() + diff.removed_before_line.size();
+  BENCHMARK("ComputeDiff Histogram + word diff (10k lines, 19 hunks)") {
+    auto diff = ce::ComputeDiff(original_10k, modified_10k, {.algorithm = ce::DiffAlgorithm::Histogram});
+    return diff.hunks.size();
+  };
+
+  BENCHMARK("ComputeDiff Myers + word diff (10k lines, 19 hunks)") {
+    auto diff = ce::ComputeDiff(original_10k, modified_10k, {.algorithm = ce::DiffAlgorithm::Myers});
+    return diff.hunks.size();
   };
 }
 

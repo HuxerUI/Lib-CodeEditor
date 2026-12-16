@@ -61,7 +61,6 @@ struct EditorTextStyle {
   /// Bitmask of FontStyle attributes such as bold, italic, and strikethrough.
   std::int32_t font_style = 0;
 
-  /// Compares all text style values.
   bool operator==(const EditorTextStyle&) const = default;
 };
 
@@ -127,10 +126,42 @@ struct EditorTheme {
   Color diff_added_background;
   /// Text-area background for removed lines in a diff.
   Color diff_removed_background;
+  /// Text-area background for modified lines in a diff.
+  Color diff_modified_background = Color::Argb32(0xFF1E2D40);
   /// Gutter background for added lines in a diff.
   Color diff_added_gutter;
   /// Gutter background for removed lines in a diff.
   Color diff_removed_gutter;
+  /// Gutter background for modified lines in a diff.
+  Color diff_modified_gutter = Color::Argb32(0xFF233852);
+  /// Stronger intra-line highlight background for changed words or characters inside added lines.
+  Color diff_added_word_background = Color::Argb32(0xFF2A543C);
+  /// Stronger intra-line highlight background for changed words or characters inside removed lines.
+  Color diff_removed_word_background = Color::Argb32(0xFF5D2D36);
+  /// Stronger intra-line highlight background for changed words or characters inside modified lines.
+  Color diff_modified_word_background = Color::Argb32(0xFF2D4F7A);
+  /// Background surface of the center connector divider in SideBySide diff mode.
+  Color diff_divider_background = Color::Argb32(0xFF171A20);
+  /// Border color for the center divider rails and Bezier connector outlines in SideBySide diff mode.
+  Color diff_divider_border_color = Color::Argb32(0x556B7A94);
+  /// Accent border color emphasizing the currently focused diff hunk.
+  Color diff_hunk_active_border_color = Color::Argb32(0xCC7AA2F7);
+  /// Background fill for virtual spacer rows inserted in AlignedSpacers side-by-side mode.
+  Color diff_spacer_background = Color::Argb32(0x16808FA8);
+  /// Diagonal hatch stroke color drawn across virtual spacer rows in AlignedSpacers mode.
+  Color diff_spacer_hatch_color = Color::Argb32(0x2A808FA8);
+  /// Background fill for clickable collapsed unchanged-region banners.
+  Color diff_collapsed_background = Color::Argb32(0x283B4F72);
+  /// Label foreground color for collapsed unchanged-region banners.
+  Color diff_collapsed_text_color = Color::Argb32(0xFF9CB3D6);
+  /// Top and bottom border color for collapsed unchanged-region banners.
+  Color diff_collapsed_border_color = Color::Argb32(0x5556617A);
+  /// Scrollbar overview marker color for added hunks.
+  Color diff_added_overview_color = Color::Argb32(0xCC4ADE80);
+  /// Scrollbar overview marker color for removed hunks.
+  Color diff_removed_overview_color = Color::Argb32(0xCCF87171);
+  /// Scrollbar overview marker color for modified hunks.
+  Color diff_modified_overview_color = Color::Argb32(0xCC60A5FA);
 
   /// Color of indent, bracket, and control-flow guides.
   Color guide_color;
@@ -195,18 +226,24 @@ struct EditorTheme {
   /// @param id Style identifier used by StyleSpan.
   /// @param style Colors and font attributes for that identifier.
   void DefineTextStyle(std::uint32_t id, EditorTextStyle style);
-  /// Returns the built-in light palette based on SweetEditor platform colors.
+
+  /// @brief Returns the built-in light palette.
+  /// @return Light editor theme preset.
   static EditorTheme Light();
-  /// Returns the default dark palette based on SweetEditor platform colors.
+
+  /// @brief Returns the default dark palette.
+  /// @return Dark editor theme preset.
   static EditorTheme Dark();
+
   /// @brief Builds a palette from a HuxerUI theme.
   /// @param spec Theme specification supplying the ambient color roles.
   /// @return An editor palette derived from those roles.
   static EditorTheme FromThemeSpec(const ThemeSpec& spec);
-  /// Returns the built-in Everforest dark palette.
+
+  /// @brief Returns the built-in Everforest dark palette.
+  /// @return Everforest editor theme preset.
   static EditorTheme Everforest();
 
-  /// Compares palette values and the registered style map.
   bool operator==(const EditorTheme&) const = default;
 };
 

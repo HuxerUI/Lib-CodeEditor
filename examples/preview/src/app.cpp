@@ -461,7 +461,7 @@ struct SearchFilters {
 };
 
 struct DemoSearch {
-  ce::EditorController editor;
+  State<ce::EditorController> editor;
   ViewHandle find_button;
   ViewHandle field_focus;
   State<SearchMode> mode;
@@ -470,6 +470,8 @@ struct DemoSearch {
   State<SearchFilters> filters;
   State<std::optional<ce::SearchState>> result;
   State<std::string> status;
+
+  ce::EditorController Editor() const { return editor.Get(); }
 
   SearchMode Mode() const { return mode; }
 
@@ -481,43 +483,46 @@ struct DemoSearch {
 
   void Close() const {
     mode = SearchMode::Closed;
-    editor.ClearSearch();
+    Editor().ClearSearch();
     result = std::nullopt;
     find_button.RequestFocus();
   }
 
   void Refresh() const {
     if (Mode() == SearchMode::Closed || query->composition) return;
+    const auto ed = Editor();
     if (query->text.empty()) {
-      editor.ClearSearch();
+      ed.ClearSearch();
     } else {
-      editor.Search({.pattern = query->text,
-                     .options = {.case_sensitive = filters->match_case, .whole_word = filters->whole_word,
-                                 .use_regex = filters->regex}});
+      ed.Search({.pattern = query->text,
+                 .options = {.case_sensitive = filters->match_case, .whole_word = filters->whole_word,
+                             .use_regex = filters->regex}});
     }
-    result = editor.GetSearchState();
+    result = ed.GetSearchState();
   }
 
   void Navigate(bool forward) const {
     if (query->composition) return;
+    const auto ed = Editor();
     if (forward) {
-      editor.FindNextSearchMatch();
+      ed.FindNextSearchMatch();
     } else {
-      editor.FindPreviousSearchMatch();
+      ed.FindPreviousSearchMatch();
     }
-    result = editor.GetSearchState();
+    result = ed.GetSearchState();
   }
 
   void Replace(bool all) const {
     if (query->composition || replacement->composition) return;
-    const auto matches = editor.GetSearchState();
+    const auto ed = Editor();
+    const auto matches = ed.GetSearchState();
     if (!matches || matches->pattern != query->text || matches->match_count == 0) return;
     if (all) {
-      if (editor.ReplaceAllSearchMatches(replacement->text)) {
+      if (ed.ReplaceAllSearchMatches(replacement->text)) {
         status = "Replaced " + std::to_string(matches->match_count) +
             (matches->match_count == 1 ? " match" : " matches");
       }
-    } else if (editor.ReplaceCurrentSearchMatch(replacement->text)) {
+    } else if (ed.ReplaceCurrentSearchMatch(replacement->text)) {
       status = "Replaced current match";
     }
   }
@@ -669,7 +674,7 @@ View DemoToolbar(
   const auto actions_anchor = UseViewHandle();
   const auto settings_anchor = UseViewHandle();
   const bool compact = UseViewportClass() == ViewportClass::Compact;
-  const auto editor = search.editor;
+  const auto editor = search.Editor();
   const auto undo = [editor] { editor.Undo(); };
   const auto redo = [editor] { editor.Redo(); };
   const auto show_actions = [menu, actions_anchor, search, editor, tasks, history, compact, undo, redo] {
@@ -784,6 +789,13 @@ FontFamily LoadMapleFamily(bool ligature) {
 View EditorDemo(State<DemoSettings> settings, DemoSearch search) {
   const auto current_file = UseState<std::size_t>(0);
   const auto current_document = UseState(std::optional<ce::Document>{});
+  const auto diff_controller_state = UseState(ce::DiffController{});
+  const auto diff_mount_id = UseState<std::size_t>(0);
+  const auto editor_mount_id = UseState<std::size_t>(0);
+  const auto diff_view_mode = UseState(ce::DiffViewMode::SideBySide);
+  const auto diff_alignment = UseState(ce::DiffAlignmentMode::JetBrains);
+  const auto diff_collapse = UseState(false);
+  const auto diff_summary = UseState(std::string("Diff ready"));
   const auto breakpoints = UseState(std::vector<std::size_t>{});
   using ProvidersByDocument = std::map<std::string, std::shared_ptr<demo::SweetLineDecorationProvider>>;
   const std::shared_ptr<ProvidersByDocument> providers = UseState(std::make_shared<ProvidersByDocument>());
@@ -794,7 +806,8 @@ View EditorDemo(State<DemoSettings> settings, DemoSearch search) {
   const auto cursor = UseState(ce::TextPosition{});
   const auto selection = UseState(std::optional<ce::TextRange>{});
   const auto document_revision = UseState<std::size_t>(0);
-  const auto editor = search.editor;
+  const auto editor = search.Editor();
+  const auto diff_controller = diff_controller_state.Get();
 
   const auto resources = UseService<Resources>();
   const auto type_icon = UseImage(app::images::ic_gutter_down);
@@ -813,10 +826,20 @@ View EditorDemo(State<DemoSettings> settings, DemoSearch search) {
             settings->custom_completion_rows, settings->dark);
   const bool search_open = search.Mode() != SearchMode::Closed;
 
-  const auto select = [current_file, current_document, documents, status, editor](std::size_t index) {
+  const auto select = [current_file, current_document, documents, status, search,
+                       diff_controller_state, diff_mount_id, editor_mount_id](std::size_t index) {
     if (index == current_file) return;
+    const bool was_diff = documents->value()[current_file].diff_original.has_value();
+    const bool next_diff = documents->value()[index].diff_original.has_value();
     ce::Document document(documents->value()[index].text);
-    editor.SetDiffOriginal(std::nullopt);
+    if (!was_diff) search.Editor().SetDiffOriginal(std::nullopt);
+    if (next_diff) {
+      diff_controller_state = ce::DiffController{};
+      ++diff_mount_id;
+    } else if (was_diff) {
+      search.editor = ce::EditorController{};
+      ++editor_mount_id;
+    }
     current_document = std::move(document);
     current_file = index;
     status = "Opened " + std::string(kDemoFiles[index].label);
@@ -826,12 +849,90 @@ View EditorDemo(State<DemoSettings> settings, DemoSearch search) {
     ++document_revision;
   };
 
-  return Column {
-    DemoToolbar(search, settings, history, current_file, select),
-    Divider(),
-    search_open ? Column {SearchPanel(search, document_revision), Divider()}
-        .With(CrossAlign(CrossAxisAlignment::Stretch)) : View{},
-    ce::CodeEditor(editor, options)
+  const bool is_diff_demo = file.diff_original.has_value();
+
+  View content_view;
+  if (is_diff_demo) {
+    ce::DiffOptions diff_options;
+    diff_options.original.document = *file.diff_original;
+    diff_options.original.read_only = true;
+    diff_options.modified.document = current_document->value();
+    diff_options.modified.read_only = false;
+    diff_options.editor_settings = options.settings;
+    diff_options.theme = options.theme;
+    diff_options.language_configuration = options.language_configuration;
+    diff_options.diff_settings.view_mode = diff_view_mode.Get();
+    diff_options.diff_settings.alignment_mode = diff_alignment.Get();
+    diff_options.diff_settings.collapse_unchanged_regions = diff_collapse.Get();
+    diff_options.decoration_provider_factory = [syntax = std::string(file.syntax), key = std::string(file.key),
+                                                providers](ce::DiffSide side) {
+      const std::string side_key = key + (side == ce::DiffSide::Original ? ":orig" : ":mod");
+      auto it = providers->find(side_key);
+      if (it == providers->end()) {
+        auto created = std::make_shared<demo::SweetLineDecorationProvider>(
+            syntax, side_key, [](size_t, size_t) { return std::vector<std::pair<size_t, std::string>>{}; });
+        it = providers->emplace(side_key, std::move(created)).first;
+      }
+      return std::vector<std::shared_ptr<ce::DecorationProvider>>{it->second};
+    };
+
+    const auto& colors = UseTheme().colors;
+    const ce::DiffViewMode mode = diff_view_mode.Get();
+    const ce::DiffAlignmentMode align = diff_alignment.Get();
+    const bool collapsed = diff_collapse.Get();
+
+    View diff_bar = Row {
+      Button(mode == ce::DiffViewMode::SideBySide ? "Side-by-Side" : "Unified").OnClick([diff_view_mode, diff_controller] {
+        const auto next = diff_view_mode.Get() == ce::DiffViewMode::SideBySide
+            ? ce::DiffViewMode::Unified : ce::DiffViewMode::SideBySide;
+        diff_view_mode = next;
+        diff_controller.SetViewMode(next);
+      }),
+      mode == ce::DiffViewMode::SideBySide
+          ? Button(align == ce::DiffAlignmentMode::JetBrains ? "JetBrains Bezier" : "Aligned Spacers")
+                .OnClick([diff_alignment, diff_controller] {
+                  const auto next = diff_alignment.Get() == ce::DiffAlignmentMode::JetBrains
+                      ? ce::DiffAlignmentMode::AlignedSpacers : ce::DiffAlignmentMode::JetBrains;
+                  diff_alignment = next;
+                  if (auto cur = diff_controller.GetDiffSettings()) {
+                    cur->alignment_mode = next;
+                    diff_controller.ApplyDiffSettings(*cur);
+                  }
+                })
+          : View{},
+      Button(collapsed ? "Expand Unchanged" : "Collapse Unchanged").OnClick([diff_collapse, diff_controller] {
+        const bool next = !diff_collapse.Get();
+        diff_collapse = next;
+        if (next) diff_controller.CollapseAllUnchangedRegions();
+        else diff_controller.ExpandAllUnchangedRegions();
+      }),
+      Button("Prev Hunk").OnClick([diff_controller] { diff_controller.GoToPreviousHunk(); }),
+      Button("Next Hunk").OnClick([diff_controller] { diff_controller.GoToNextHunk(); }),
+      Button("Revert All").OnClick([diff_controller] { diff_controller.RevertAllHunks(); }),
+      Spacer().With(Grow()),
+      Text(diff_summary).With(FontSize(12.0F), Foreground(colors.on_surface_variant)),
+    }.With(Spacing(6.0F), Padding(EdgeInsets::Symmetric(10.0F, 5.0F)),
+           CrossAlign(CrossAxisAlignment::Center), Background(colors.surface_container));
+
+    content_view = Column {
+      std::move(diff_bar),
+      Divider(),
+      ce::DiffEditor(diff_controller, std::move(diff_options))
+          .On<ce::DiffEvents::DiffUpdated>([diff_summary, status](const ce::DiffUpdatedEvent& event) {
+            const auto& stats = event.result.stats;
+            const std::string summary = std::to_string(stats.hunk_count) + " hunks (+" +
+                std::to_string(stats.added_lines) + " -" + std::to_string(stats.deleted_lines) +
+                " ~" + std::to_string(stats.modified_lines) + ")";
+            diff_summary = summary;
+            status = "Diff: " + summary;
+          })
+          .On<ce::DiffEvents::HunkActionApplied>([status](const ce::HunkActionEvent& event) {
+            status = "Applied hunk #" + std::to_string(event.hunk_index + 1);
+          })
+          .With(Grow()).Key("preview-diff-" + std::to_string(diff_mount_id.Get())),
+    }.With(Grow(), CrossAlign(CrossAxisAlignment::Stretch));
+  } else {
+    content_view = ce::CodeEditor(editor, options)
         .On<ce::EditorEvents::DocumentLoaded>([documents, current_file, editor, cursor, selection, text_changed,
                                               type_icon, annotation_icon] {
           editor.SetEditorIconProvider([type_icon, annotation_icon](std::string_view icon) -> std::optional<ImageAsset> {
@@ -873,7 +974,15 @@ View EditorDemo(State<DemoSettings> settings, DemoSearch search) {
         .On<ce::EditorEvents::SelectionChanged>([selection](const ce::SelectionChangedEvent& event) {
           selection = event.selection;
         })
-        .With(Grow()).Key("preview-editor"),
+        .With(Grow()).Key("preview-editor-" + std::to_string(editor_mount_id.Get()));
+  }
+
+  return Column {
+    DemoToolbar(search, settings, history, current_file, select),
+    Divider(),
+    !is_diff_demo && search_open ? Column {SearchPanel(search, document_revision), Divider()}
+        .With(CrossAlign(CrossAxisAlignment::Stretch)) : View{},
+    std::move(content_view),
     Divider(),
     EditorStatusBar(kDemoFiles[current_file].language, status, cursor, selection),
   }.With(CrossAlign(CrossAxisAlignment::Stretch));
@@ -882,7 +991,7 @@ View EditorDemo(State<DemoSettings> settings, DemoSearch search) {
 View App() {
   const auto settings = UseState(DemoSettings{});
   const DemoSearch search{
-      ce::UseCodeEditor(), UseViewHandle(), UseViewHandle(), UseState(SearchMode::Closed), UseState(TextEditingValue{}),
+      UseState(ce::EditorController{}), UseViewHandle(), UseViewHandle(), UseState(SearchMode::Closed), UseState(TextEditingValue{}),
       UseState(TextEditingValue{}), UseState(SearchFilters{}), UseState(std::optional<ce::SearchState>{}),
       UseState(std::string("Ready")),
   };

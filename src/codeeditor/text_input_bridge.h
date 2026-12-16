@@ -18,7 +18,7 @@ class TextInputBridge final : public TextInputClient {
   void Detach();
   void OnAction(const EditorActionResult& result);
   void SetCaretWidth(float width);
-  [[nodiscard]] bool IsActive() const noexcept { return dispatch_ && session_id_ != 0; }
+  bool IsActive() const noexcept { return dispatch_ && session_id_ != 0; }
 
   TextInputConfiguration Configuration() const override;
   TextInputState State() const override;
@@ -33,7 +33,7 @@ class TextInputBridge final : public TextInputClient {
  private:
   bool BeginCoreSession();
   void EndCoreSession();
-  [[nodiscard]] bool Matches(TextInputSessionId session) const noexcept;
+  bool Matches(TextInputSessionId session) const noexcept;
 
   std::shared_ptr<EditorCore> core_;
   std::shared_ptr<DocumentStorage> document_;

@@ -8,6 +8,7 @@
 /// coordinates use zero-based logical lines and UTF-16 code-unit columns.
 /// Gesture positions and scroll offsets use editor-local logical layout units.
 
+#include <huxerui/codeeditor/diff.h>
 #include <huxerui/codeeditor/providers.h>
 #include <huxerui/event.h>
 
@@ -155,6 +156,14 @@ struct SelectionMenuItemClickEvent {
   SelectionMenuItem item;
 };
 
+/// @brief Updated diff summary emitted after an inline or side-by-side comparison completes.
+struct DiffUpdatedEvent {
+  /// Latest structured diff result.
+  DiffResult result;
+  /// Currently focused hunk index when available.
+  std::optional<std::size_t> active_hunk_index;
+};
+
 /// @brief Event keys accepted by the View returned from CodeEditor().
 struct EditorEvents {
   /// The document text changed.
@@ -194,6 +203,8 @@ struct EditorEvents {
   struct InlineSuggestionAccepted : Event<void(const InlineSuggestion&)> {};
   /// An active suggestion was dismissed.
   struct InlineSuggestionDismissed : Event<void(const InlineSuggestion&)> {};
+  /// The active inline diff result was recomputed or cleared.
+  struct DiffUpdated : Event<void(const DiffUpdatedEvent&)> {};
 };
 
 }  // namespace huxerui::codeeditor

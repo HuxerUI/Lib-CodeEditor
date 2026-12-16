@@ -302,10 +302,10 @@ TEST_CASE("Core inline diff highlights added lines and inserts removed virtual r
   auto measurer = std::make_shared<FixedWidthMeasurer>();
   ce::EditorCore editor(measurer, ce::CoreOptions{});
   editor.setViewport({400.0F, 240.0F});
-  ce::EditorRenderColors colors;
+  ce::CoreRenderStyles colors;
   colors.diff_added_line_background = static_cast<int32_t>(0xFF1B3025);
   colors.diff_removed_line_background = static_cast<int32_t>(0xFF342126);
-  editor.setEditorRenderColors(colors);
+  editor.setRenderStyles(colors);
   editor.loadDocument(std::make_shared<ce::LineArrayDocument>("keep\nadded\nend\n"));
   editor.computeDiff("keep\nremoved\nend\n");
 

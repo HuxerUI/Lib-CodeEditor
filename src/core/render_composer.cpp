@@ -1,4 +1,5 @@
 #include <algorithm>
+#include "core/diff.h"
 #include "core/interaction.h"
 #include "render_composer.hpp"
 #include "render_style_util.hpp"
@@ -44,6 +45,7 @@ namespace huxerui::codeeditor {
 
     finalizeTextRuns(model, input);
     composeCursor(model, input, line_height);
+    composeDiffWordEffects(model, input, line_height);
     composeDocumentHighlightEffects(model, input, line_height);
     composeSearchEffects(model, input, line_height);
     composeCompositionEffects(model, input, line_height);
@@ -52,7 +54,7 @@ namespace huxerui::codeeditor {
     composeDiagnosticEffects(model, input, line_height);
     composeLinkedEditingEffects(model, input, line_height);
     composeBracketMatchEffects(model, input, line_height);
-    composeScrollbars(model);
+    composeScrollbars(model, input);
   }
 
   void RenderModelComposer::finalizeTextRuns(EditorRenderModel& model, const RenderModelInput& input) const {
@@ -68,7 +70,7 @@ namespace huxerui::codeeditor {
       if (match_index >= matches.size()) return;
       const bool is_current = current_index >= 0 && match_index == static_cast<uint32_t>(current_index);
       const RangeEffectStyle& style =
-          is_current ? m_settings_.range_effect_styles.search_current : m_settings_.range_effect_styles.search_match;
+          is_current ? m_settings_.render_styles.search_current : m_settings_.render_styles.search_match;
       if (style.foreground_color == 0 && style.background_color == 0) return;
 
       TextRunStyleOverride override;
@@ -82,7 +84,7 @@ namespace huxerui::codeeditor {
     for (size_t line : visible_lines) {
       if (input.caret.hasSelection()) {
         const TextRange selection = input.caret.normalizedSelection();
-        const RangeEffectStyle& style = m_settings_.range_effect_styles.selection;
+        const RangeEffectStyle& style = m_settings_.render_styles.selection;
         if (!selection.isCollapsed() && line >= selection.start.line && line <= selection.end.line
             && (style.foreground_color != 0 || style.background_color != 0)) {
           TextRunStyleOverride override;
@@ -97,7 +99,7 @@ namespace huxerui::codeeditor {
       for (const DocumentHighlight& highlight : decorations.getLineDocumentHighlights(line)) {
         if (highlight.length == 0) continue;
         const RangeEffectStyle& style =
-            RenderStyleUtil::documentHighlightRangeEffectStyle(m_settings_.range_effect_styles, highlight.kind);
+            RenderStyleUtil::documentHighlightRangeEffectStyle(m_settings_.render_styles, highlight.kind);
         if (style.foreground_color == 0 && style.background_color == 0) continue;
 
         TextRunStyleOverride override;
@@ -120,7 +122,7 @@ namespace huxerui::codeeditor {
     if (input.caret.hasSelection()) {
       run_input.selection_range = input.caret.normalizedSelection();
     }
-    run_input.colors = m_settings_.render_colors;
+    run_input.styles = &m_settings_.render_styles;
     run_input.whitespace_mode = m_settings_.render_whitespace;
     m_text_layout_.finalizeVisualRuns(model, run_input);
   }
@@ -150,6 +152,49 @@ namespace huxerui::codeeditor {
     model.current_line = {0, cursor_screen.y};
   }
 
+  void RenderModelComposer::composeDiffWordEffects(EditorRenderModel& model, const RenderModelInput& input,
+                                                   float line_height) const {
+    const EditorDiffPresentation* diff = m_text_layout_.getDiffPresentation();
+    if (diff == nullptr || diff->inline_word_spans.empty()) return;
+
+    const CoreRenderStyles& styles = m_settings_.render_styles;
+    HashSet<size_t> visible_lines;
+    for (const VisualLine& vl : model.lines) {
+      if (vl.kind == VisualLineKind::CONTENT) {
+        visible_lines.insert(vl.logical_line);
+      }
+    }
+
+    for (size_t line : visible_lines) {
+      const auto it = diff->inline_word_spans.find(line);
+      if (it == diff->inline_word_spans.end()) continue;
+      for (const DiffWordSpan& span : it->second) {
+        if (span.length == 0) continue;
+        RangeEffectKind kind = RangeEffectKind::DIFF_MODIFIED_WORD;
+        const RangeEffectStyle* style = &styles.diff_modified_word;
+        switch (span.status) {
+        case DiffLineStatus::ADDED:
+          kind = RangeEffectKind::DIFF_ADDED_WORD;
+          style = &styles.diff_added_word;
+          break;
+        case DiffLineStatus::REMOVED:
+          kind = RangeEffectKind::DIFF_REMOVED_WORD;
+          style = &styles.diff_removed_word;
+          break;
+        case DiffLineStatus::MODIFIED:
+        case DiffLineStatus::UNCHANGED:
+          kind = RangeEffectKind::DIFF_MODIFIED_WORD;
+          style = RenderStyleUtil::hasRangeEffectPaint(styles.diff_modified_word)
+              ? &styles.diff_modified_word
+              : &styles.diff_added_word;
+          break;
+        }
+        if (!RenderStyleUtil::hasRangeEffectPaint(*style)) continue;
+        appendRangeEffectsForRange(model, line, span.column, span.column + span.length, line_height, 0.0f, kind, *style);
+      }
+    }
+  }
+
   void RenderModelComposer::composeCompositionEffects(EditorRenderModel& model, const RenderModelInput& input,
                                                       float line_height) const {
     if (!input.composition.has_value()) return;
@@ -163,7 +208,7 @@ namespace huxerui::codeeditor {
       const size_t start_column = line == range.start.line ? range.start.column : 0;
       const size_t end_column = line == range.end.line ? range.end.column : input.document.getLineColumns(line);
       appendRangeEffectsForRange(model, line, start_column, end_column, font_height, top_padding,
-                                 RangeEffectKind::IME_COMPOSITION, m_settings_.range_effect_styles.ime_composition);
+                                 RangeEffectKind::IME_COMPOSITION, m_settings_.render_styles.ime_composition);
     }
   }
 
@@ -180,7 +225,7 @@ namespace huxerui::codeeditor {
       std::swap(sel_start, sel_end);
     }
 
-    const RangeEffectStyle& selection_style = m_settings_.range_effect_styles.selection;
+    const RangeEffectStyle& selection_style = m_settings_.render_styles.selection;
     auto appendSelectionRect = [&](const Rect& rect) {
       appendRangeEffect(model, rect, RangeEffectKind::SELECTION, selection_style);
     };
@@ -284,7 +329,7 @@ namespace huxerui::codeeditor {
             input.current_search_match >= 0 && match_index == static_cast<uint32_t>(input.current_search_match);
         const RangeEffectKind kind = is_current ? RangeEffectKind::SEARCH_CURRENT : RangeEffectKind::SEARCH_MATCH;
         const RangeEffectStyle& style =
-            is_current ? m_settings_.range_effect_styles.search_current : m_settings_.range_effect_styles.search_match;
+            is_current ? m_settings_.render_styles.search_current : m_settings_.render_styles.search_match;
 
         for (size_t line = range.start.line; line <= range.end.line && line < input.document.getLineCount(); ++line) {
           if (source_lines.find(line) == source_lines.end()) continue;
@@ -309,7 +354,7 @@ namespace huxerui::codeeditor {
         appendRangeEffectsForRange(
             model, editing_line, highlight.column, static_cast<size_t>(highlight.column) + highlight.length,
             line_height, 0.0f, RenderStyleUtil::documentHighlightRangeEffectKind(highlight.kind),
-            RenderStyleUtil::documentHighlightRangeEffectStyle(m_settings_.range_effect_styles, highlight.kind));
+            RenderStyleUtil::documentHighlightRangeEffectStyle(m_settings_.render_styles, highlight.kind));
       }
     }
   }
@@ -325,8 +370,8 @@ namespace huxerui::codeeditor {
         uint32_t line_cols = input.document.getLineColumns(line);
         size_t col_end = line == highlight.range.end.line ? highlight.range.end.column : line_cols;
         if (col_begin >= col_end) continue;
-        const RangeEffectStyle& style = highlight.is_active ? m_settings_.range_effect_styles.linked_editing_active
-                                                            : m_settings_.range_effect_styles.linked_editing_inactive;
+        const RangeEffectStyle& style = highlight.is_active ? m_settings_.render_styles.linked_editing_active
+                                                            : m_settings_.render_styles.linked_editing_inactive;
         RangeEffectKind kind =
             highlight.is_active ? RangeEffectKind::LINKED_EDITING_ACTIVE : RangeEffectKind::LINKED_EDITING_INACTIVE;
         appendRangeEffectsForRange(model, line, col_begin, col_end, line_height, 0.0f, kind, style);
@@ -481,7 +526,7 @@ namespace huxerui::codeeditor {
         appendRangeEffectsForRange(
             model, editing_line, diagnostic.column, static_cast<size_t>(diagnostic.column) + diagnostic.length,
             font_height, top_padding, RenderStyleUtil::diagnosticRangeEffectKind(diagnostic.severity),
-            RenderStyleUtil::diagnosticRangeEffectStyle(m_settings_.range_effect_styles, diagnostic.severity));
+            RenderStyleUtil::diagnosticRangeEffectStyle(m_settings_.render_styles, diagnostic.severity));
       }
     }
   }
@@ -583,14 +628,46 @@ namespace huxerui::codeeditor {
     auto addRect = [&](const TextPosition& pos) {
       if (pos.line >= input.document.getLineCount()) return;
       appendRangeEffectsForRange(model, pos.line, pos.column, pos.column + 1, line_height, 0.0f,
-                                 RangeEffectKind::BRACKET_MATCH, m_settings_.range_effect_styles.bracket_match);
+                                 RangeEffectKind::BRACKET_MATCH, m_settings_.render_styles.bracket_match);
     };
 
     addRect(open_pos);
     addRect(close_pos);
   }
 
-  void RenderModelComposer::composeScrollbars(EditorRenderModel& model) const {
+  void RenderModelComposer::composeScrollbars(EditorRenderModel& model, const RenderModelInput& input) const {
     m_interaction_.computeScrollbarModels(model.vertical_scrollbar, model.horizontal_scrollbar);
+    model.vertical_scrollbar_markers.clear();
+    const EditorDiffPresentation* diff = m_text_layout_.getDiffPresentation();
+    if (diff == nullptr || !diff->show_overview_markers || diff->overview_entries.empty()) {
+      return;
+    }
+    const size_t total_lines = std::max<size_t>(1, input.document.getLineCount());
+    const float denom = static_cast<float>(total_lines);
+    const CoreRenderStyles& colors = m_settings_.render_styles;
+    model.vertical_scrollbar_markers.reserve(diff->overview_entries.size());
+    for (const DiffOverviewEntry& entry : diff->overview_entries) {
+      int32_t color = 0;
+      switch (entry.type) {
+      case DiffChangeType::Insert:
+        color = colors.diff_added_overview_color != 0 ? colors.diff_added_overview_color
+                                                      : colors.diff_added_gutter_background;
+        break;
+      case DiffChangeType::Delete:
+        color = colors.diff_removed_overview_color != 0 ? colors.diff_removed_overview_color
+                                                        : colors.diff_removed_gutter_background;
+        break;
+      case DiffChangeType::Modify:
+        color = colors.diff_modified_overview_color != 0 ? colors.diff_modified_overview_color
+                                                         : colors.diff_modified_gutter_background;
+        break;
+      }
+      if (color == 0) continue;
+      ScrollbarMarker marker;
+      marker.normalized_start = std::clamp(static_cast<float>(entry.start_line) / denom, 0.0f, 1.0f);
+      marker.normalized_height = std::clamp(static_cast<float>(entry.line_count) / denom, 0.004f, 1.0f);
+      marker.color = color;
+      model.vertical_scrollbar_markers.push_back(marker);
+    }
   }
 }

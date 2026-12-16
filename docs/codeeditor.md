@@ -1,6 +1,6 @@
 # CodeEditor API
 
-The component returns a HuxerUI View. The mounted node owns the Core, platform text-input bridge, providers, and presentation. Use the public [controller](../include/huxerui/codeeditor/controller.h), [models](../include/huxerui/codeeditor/model.h), [providers](../include/huxerui/codeeditor/providers.h), and [events](../include/huxerui/codeeditor/events.h) from the UI thread. Lines and columns are zero-based. Columns and platform text offsets count UTF-16 code units. Strings are UTF-8. Text ranges are half-open. Decoration viewport line ranges are inclusive.
+The component returns a HuxerUI View. The mounted node owns the Core, platform text-input bridge, providers, and presentation. Use the public [controller](../include/huxerui/codeeditor/controller.h), [diff engine](../include/huxerui/codeeditor/diff.h), [diff editor](../include/huxerui/codeeditor/diff_editor.h), [models](../include/huxerui/codeeditor/model.h), [providers](../include/huxerui/codeeditor/providers.h), and [events](../include/huxerui/codeeditor/events.h) from the UI thread. Lines and columns are zero-based. Columns and platform text offsets count UTF-16 code units. Strings are UTF-8. Text ranges are half-open. Decoration viewport line ranges are inclusive.
 
 ## Mounting and documents
 
@@ -32,9 +32,16 @@ CodeEditor defaults to `EditorTheme::Dark()`. Use `Light()`, `Everforest()`, or 
 | Folding | `SetFoldRegions`, `FoldAt`, `UnfoldAt`, `ToggleFold`, `FoldAll`, `UnfoldAll`, `IsLineVisible` |
 | Search | `Search(SearchRequest)`, `GetSearchState`, `FindNextSearchMatch`, `FindPreviousSearchMatch`, `ReplaceCurrentSearchMatch`, `ReplaceAllSearchMatches`, `ClearSearch` |
 | Clipboard | `CopyToClipboard`, `CutToClipboard`, `PasteFromClipboard` use the HuxerUI platform clipboard |
-| Snippets and diff | `InsertSnippet`, linked-editing tab stops, `SetDiffOriginal` |
+| Snippets and diff | `InsertSnippet`, linked-editing tab stops, `SetDiffOriginal`, `GetDiffResult`, `GoToDiffHunk`, `GoToNextDiffHunk`, `GoToPreviousDiffHunk`, `RevertDiffHunk`, unchanged-region expand/collapse |
 
-Pass original document coordinates to `ApplyTextEdits`. The Core checks for conflicting edits and applies the batch as one history operation. Build search UI around the search methods and inspect `SearchState` for matches, errors, and result status. Clipboard operations report the platform service's availability and result. Use `SetDiffOriginal` to set the UTF-8 comparison text. Pass `std::nullopt` to clear the diff or an empty string to compare against an empty document.
+Pass original document coordinates to `ApplyTextEdits`. The Core checks for conflicting edits and applies the batch as one history operation. Build search UI around the search methods and inspect `SearchState` for matches, errors, and result status. Clipboard operations report the platform service's availability and result.
+
+## Diff engine, inline diff, and side-by-side DiffEditor
+
+`ComputeDiff()` provides a thread-safe headless diff engine combining Histogram anchoring, linear-space Myers `O((N+M)D)`, indent-boundary smoothing, whitespace/EOL normalization, and UTF-16 word/character intra-line diff spans.
+
+- **Single-pane inline diff (`CodeEditor`)**: Call `SetDiffOriginal(original, InlineDiffOptions{})` to enable added/removed/modified line tinting, intra-line word highlights, dual line numbers, `+/-` gutter markers, scrollbar overview markers, collapsible unchanged regions, hunk navigation (`GoToNextDiffHunk` / `GoToPreviousDiffHunk`), single-undo hunk revert (`RevertDiffHunk`), context-menu copy on removed lines, and debounced worker recomputation. Pass `std::nullopt` to clear.
+- **Side-by-side and unified `DiffEditor`**: Create a handle with `UseDiffEditor()` and mount `DiffEditor(controller, DiffOptions{})`. `DiffViewMode::SideBySide` pairs left (default read-only) and right (default editable) `CodeEditor` panes with a JetBrains-style center Bezier connector divider (`>>` / `<<` hunk apply/revert actions) and piecewise-linear bidirectional synchronized scrolling, plus an optional `DiffAlignmentMode::AlignedSpacers` layout. Switch seamlessly to `DiffViewMode::Unified` via `SetViewMode()` while retaining modified document edits and undo history. Supply isolated stateful syntax highlighters per side via `DiffPaneOptions::decoration_providers` or `DiffOptions::decoration_provider_factory`.
 
 ## Providers
 

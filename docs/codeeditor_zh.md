@@ -1,6 +1,6 @@
 # CodeEditor API 参考
 
-CodeEditor 是 HuxerUI 的声明式 View，挂载后的节点持有编辑器 Core、平台文本输入、Provider 和交互状态。公开接口见 [Controller](../include/huxerui/codeeditor/controller.h)、[数据模型](../include/huxerui/codeeditor/model.h)、[Provider](../include/huxerui/codeeditor/providers.h) 和[事件](../include/huxerui/codeeditor/events.h)。
+CodeEditor 是 HuxerUI 的声明式 View，挂载后的节点持有编辑器 Core、平台文本输入、Provider 和交互状态。公开接口见 [Controller](../include/huxerui/codeeditor/controller.h)、[Diff 引擎](../include/huxerui/codeeditor/diff.h)、[双栏/统一 DiffEditor](../include/huxerui/codeeditor/diff_editor.h)、[数据模型](../include/huxerui/codeeditor/model.h)、[Provider](../include/huxerui/codeeditor/providers.h) 和[事件](../include/huxerui/codeeditor/events.h)。
 
 Controller 和文档句柄在 UI 线程使用。行列从 0 开始，列和平台文本偏移按 UTF-16 代码单元计数，字符串使用 UTF-8。文本范围是左闭右开区间，Provider 的行范围包含起止行。
 
@@ -34,9 +34,16 @@ Android 和 iOS 默认让边栏跟随正文横向滚动，全选后将选区末�
 | 折叠 | `SetFoldRegions`、`FoldAt`、`UnfoldAt`、`ToggleFold`、`FoldAll`、`UnfoldAll`、`IsLineVisible` |
 | 搜索和替换 | `Search`、`GetSearchState`、`FindNextSearchMatch`、`FindPreviousSearchMatch`、`ReplaceCurrentSearchMatch`、`ReplaceAllSearchMatches`、`ClearSearch` |
 | 剪贴板 | `CopyToClipboard`、`CutToClipboard`、`PasteFromClipboard` |
-| 片段和 Diff | `InsertSnippet`、联动编辑 Tab 停靠点、`SetDiffOriginal` |
+| 片段和 Diff | `InsertSnippet`、联动编辑 Tab 停靠点、`SetDiffOriginal`、`GetDiffResult`、`GoToDiffHunk`、`GoToNextDiffHunk`、`GoToPreviousDiffHunk`、`RevertDiffHunk`、未改区折叠展开 |
 
-`ApplyTextEdits` 的所有位置按编辑前的文档填写。Core 校验范围冲突，并以单次撤销记录应用整批编辑。应用可以通过 `SearchState` 展示搜索状态、结果数量及错误。剪贴板能力取决于 HuxerUI 平台服务。用 `SetDiffOriginal` 设置 UTF-8 比较基线。传 `std::nullopt` 清除 Diff，传空字符串则与空文档比较。
+`ApplyTextEdits` 的所有位置按编辑前的文档填写。Core 校验范围冲突，并以单次撤销记录应用整批编辑。应用可以通过 `SearchState` 展示搜索状态、结果数量及错误。剪贴板能力取决于 HuxerUI 平台服务。
+
+## Diff 引擎、单栏内联 Diff 与 JetBrains 双栏 DiffEditor
+
+`ComputeDiff()` 提供无头、线程安全的 Diff 计算能力，内置 Histogram 低频行锚定 + 线性空间 Myers `O((N+M)D)` + 缩进边界启发式、空白与换行符策略以及 UTF-16 词级/字符级行内变更区间。
+
+- **单栏内联 Diff（`CodeEditor`）**：通过 `SetDiffOriginal(original, InlineDiffOptions{})` 开启，支持新增/删除/修改三态配色、行内词级高亮、双列行号、`+/-` 边栏标记、滚动条变更刻度、未改动上下文折叠点击展开、Hunk 上下导航与单步可撤销还原（`RevertDiffHunk`）、删除行右键复制以及后台防抖重算。传 `std::nullopt` 清除。
+- **双栏与统一视图（`DiffEditor`）**：在 composition 中调用 `UseDiffEditor()` 并挂载 `DiffEditor(controller, DiffOptions{})`。`DiffViewMode::SideBySide` 默认左只读、右可编辑，中间通道用平滑贝塞尔曲线带连接对应 Hunk 并提供 `>>` / `<<` 双向应用还原按钮与分段线性双向同步滚动，也支持通过 `DiffAlignmentMode::AlignedSpacers` 切换为占位行齐平布局。调用 `SetViewMode()` 可在 `SideBySide` 与 `Unified` 之间无缝切换并保留右栏文档与撤销栈；有状态高亮器可通过 `DiffPaneOptions::decoration_providers` 或 `DiffOptions::decoration_provider_factory` 按侧隔离创建。
 
 ## Provider
 

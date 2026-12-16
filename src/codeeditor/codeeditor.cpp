@@ -1,7 +1,7 @@
 #include <huxerui/codeeditor.h>
 
-
 #include "decoration_pipeline.h"
+#include "diff_bridge.h"
 #include "text_input_bridge.h"
 
 #include <huxerui/app.h>
@@ -29,6 +29,7 @@
 #endif
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -119,11 +120,11 @@ public:
   explicit HuxeruiTextMeasurer(huxerui::TextMeasurer& measurer, float font_size, FontFamily font_family)
       : measurer_(&measurer), font_size_(font_size), font_family_(std::move(font_family)) {}
 
-  [[nodiscard]] huxerui::Font ContentFont() const {
+  huxerui::Font ContentFont() const {
     return Font::FromFamily(font_family_, font_size_);
   }
 
-  [[nodiscard]] huxerui::Font InlayHintFont() const {
+  huxerui::Font InlayHintFont() const {
     return Font::System(font_size_ * 0.86F);
   }
 
@@ -475,34 +476,34 @@ std::vector<se::BracketPair> MakeBracketPairs(const std::vector<std::pair<char32
   return result;
 }
 
-se::EditorRenderColors MakeRenderColors(const EditorTheme& theme) {
-  se::EditorRenderColors colors;
-  colors.text_foreground = ToArgb(theme.text_color);
-  colors.link_foreground = ToArgb(theme.link_color);
-  colors.active_link_foreground = ToArgb(theme.link_active_color);
-  colors.codelens_foreground = ToArgb(theme.code_lens_color);
-  colors.active_codelens_foreground = ToArgb(theme.code_lens_active_color);
-  colors.diff_added_line_background = ToArgb(theme.diff_added_background);
-  colors.diff_removed_line_background = ToArgb(theme.diff_removed_background);
-  colors.diff_added_gutter_background = ToArgb(theme.diff_added_gutter);
-  colors.diff_removed_gutter_background = ToArgb(theme.diff_removed_gutter);
-  return colors;
-}
+se::CoreRenderStyles MakeRenderStyles(const EditorTheme& theme) {
+  se::CoreRenderStyles styles;
+  styles.text_foreground = ToArgb(theme.text_color);
+  styles.link_foreground = ToArgb(theme.link_color);
+  styles.active_link_foreground = ToArgb(theme.link_active_color);
+  styles.codelens_foreground = ToArgb(theme.code_lens_color);
+  styles.active_codelens_foreground = ToArgb(theme.code_lens_active_color);
+  styles.diff_added_line_background = ToArgb(theme.diff_added_background);
+  styles.diff_removed_line_background = ToArgb(theme.diff_removed_background);
+  styles.diff_modified_line_background = ToArgb(theme.diff_modified_background);
+  styles.diff_added_gutter_background = ToArgb(theme.diff_added_gutter);
+  styles.diff_removed_gutter_background = ToArgb(theme.diff_removed_gutter);
+  styles.diff_modified_gutter_background = ToArgb(theme.diff_modified_gutter);
+  styles.diff_added_overview_color = ToArgb(theme.diff_added_overview_color);
+  styles.diff_removed_overview_color = ToArgb(theme.diff_removed_overview_color);
+  styles.diff_modified_overview_color = ToArgb(theme.diff_modified_overview_color);
 
-se::EditorRangeEffectStyles MakeRangeEffectStyles(const EditorTheme& theme) {
-  se::EditorRangeEffectStyles styles;
   styles.selection.foreground_color = ToArgb(theme.selection_text_color);
   styles.selection.background_color = ToArgb(theme.selection_color);
   styles.search_match.background_color = ToArgb(theme.search_match_bg_color);
   styles.search_current.border_color = ToArgb(theme.search_current_border_color);
   styles.search_current.background_color = ToArgb(theme.search_current_bg_color);
   styles.bracket_match.border_color = ToArgb(theme.bracket_highlight_border_color);
+  styles.bracket_match.background_color = ToArgb(theme.bracket_highlight_bg_color);
   styles.linked_editing_active.border_color = ToArgb(theme.linked_editing_active_color);
   styles.linked_editing_inactive.border_color = ToArgb(theme.linked_editing_inactive_color);
-  styles.bracket_match.background_color = ToArgb(theme.bracket_highlight_bg_color);
   styles.ime_composition.underline_color = ToArgb(theme.composition_underline_color);
   styles.ime_composition.underline_style = se::RangeEffectUnderlineStyle::SOLID;
-
   styles.document_highlight_text.background_color = ToArgb(theme.document_highlight_text_bg_color);
   styles.document_highlight_read.background_color = ToArgb(theme.document_highlight_read_bg_color);
   styles.document_highlight_write.background_color = ToArgb(theme.document_highlight_write_bg_color);
@@ -514,6 +515,9 @@ se::EditorRangeEffectStyles MakeRangeEffectStyles(const EditorTheme& theme) {
   styles.diagnostic_info.underline_style = se::RangeEffectUnderlineStyle::WAVY;
   styles.diagnostic_hint.underline_color = ToArgb(theme.diagnostic_hint_color);
   styles.diagnostic_hint.underline_style = se::RangeEffectUnderlineStyle::DASHED;
+  styles.diff_added_word.background_color = ToArgb(theme.diff_added_word_background);
+  styles.diff_removed_word.background_color = ToArgb(theme.diff_removed_word_background);
+  styles.diff_modified_word.background_color = ToArgb(theme.diff_modified_word_background);
   return styles;
 }
 
@@ -623,8 +627,11 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     active_ = false;
     text_input_->Detach();
     CancelDecorations();
+    CancelPendingDiff();
     DismissCompletion();
     HideMenus();
+    collapsed_region_click_handler_ = {};
+    geometry_change_handler_ = {};
     invalidate_ = {};
     invalidate_semantics_ = {};
     set_cursor_ = {};
@@ -659,7 +666,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     text_input_ = CreateTextInput();
     Dispatch(core_->loadDocument(document_));
     if (invalidate_semantics_) invalidate_semantics_();
-    if (diff_original_) Dispatch(core_->computeDiff(*diff_original_));
+    if (diff_original_) RecomputeInlineDiffNow();
     RequestDecorations();
     document_event_pending_ = true;
     if (active_ && !defer_events_) PublishPendingEvents();
@@ -672,8 +679,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     }
     theme_ = std::move(theme);
     text_input_->SetCaretWidth(theme_.caret_width);
-    Dispatch(core_->setEditorRenderColors(MakeRenderColors(theme_)));
-    Dispatch(core_->setEditorRangeEffectStyles(MakeRangeEffectStyles(theme_)));
+    Dispatch(core_->setRenderStyles(MakeRenderStyles(theme_)));
     Dispatch(core_->registerBatchTextStyles(CoreTextStyles(theme_)));
     if (completion_.items) InvalidateCompletionPopup();
     return true;
@@ -766,11 +772,265 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     return RequestDecorations();
   }
 
-  bool SetDiffOriginal(std::optional<std::string> original) {
-    if (original == diff_original_) return true;
+  void CancelPendingDiff() {
+    ++diff_generation_;
+    if (diff_task_) {
+      diff_task_->Cancel();
+      diff_task_.reset();
+    }
+  }
+
+  void ApplyInlineDiffResult(DiffResult result) {
+    if (!diff_original_ || !document_) return;
+    EditorDiffPresentation pres = buildUnifiedDiffPresentation(
+        result, diff_original_lines_, document_->getLineCount(), diff_options_, diff_expanded_regions_);
+    Dispatch(core_->setDiffPresentation(std::move(pres)));
+    if (result.hunks.empty()) {
+      diff_active_hunk_.reset();
+    } else if (diff_active_hunk_ && *diff_active_hunk_ >= result.hunks.size()) {
+      diff_active_hunk_ = result.hunks.size() - 1;
+    }
+    if (active_ && !defer_events_) {
+      events_.Emit<EditorEvents::DiffUpdated>(DiffUpdatedEvent{std::move(result), diff_active_hunk_});
+    }
+  }
+
+  void RecomputeInlineDiffNow() {
+    CancelPendingDiff();
+    if (!diff_original_ || !document_) return;
+    const DiffResult result = ComputeDiff(*diff_original_, document_->getU8Text(), diff_options_.compare);
+    ApplyInlineDiffResult(result);
+  }
+
+  static Task<void> ComputeInlineDiffAsync(std::weak_ptr<EditorSession> weak,
+                                           std::string original,
+                                           std::string modified,
+                                           DiffCompareOptions options,
+                                           std::int32_t debounce_ms,
+                                           std::uint64_t diff_generation,
+                                           std::uint64_t document_generation,
+                                           std::uint64_t edit_generation) {
+    if (debounce_ms > 0) {
+      co_await Delay(std::chrono::milliseconds(debounce_ms));
+    }
+    const auto alive = weak.lock();
+    if (!alive || !alive->active_ || alive->diff_generation_ != diff_generation ||
+        alive->document_generation_ != document_generation || alive->edit_generation_ != edit_generation) {
+      co_return;
+    }
+    DiffResult computed = co_await RunWorker(
+        [orig = std::move(original), mod = std::move(modified), opts = options]() {
+          return ComputeDiff(orig, mod, opts);
+        });
+    const auto editor = weak.lock();
+    if (!editor || !editor->active_ || editor->diff_generation_ != diff_generation ||
+        editor->document_generation_ != document_generation || editor->edit_generation_ != edit_generation) {
+      co_return;
+    }
+    editor->diff_task_.reset();
+    editor->ApplyInlineDiffResult(std::move(computed));
+  }
+
+  void ScheduleInlineDiffRecompute() {
+    if (!diff_original_ || !document_) return;
+    if (diff_options_.recompute_debounce_ms <= 0 || !active_) {
+      RecomputeInlineDiffNow();
+      return;
+    }
+    CancelPendingDiff();
+    const std::uint64_t generation = diff_generation_;
+    diff_task_ = tasks_.Launch([weak = weak_from_this(), original = *diff_original_,
+                                modified = document_->getU8Text(), options = diff_options_.compare,
+                                debounce_ms = diff_options_.recompute_debounce_ms, generation,
+                                doc_gen = document_generation_, edit_gen = edit_generation_]() {
+      return ComputeInlineDiffAsync(weak, std::move(original), std::move(modified), options, debounce_ms,
+                                    generation, doc_gen, edit_gen);
+    });
+  }
+
+  bool SetDiffOriginal(std::optional<std::string> original, InlineDiffOptions options = {}) {
+    if (options.recompute_debounce_ms < 0) {
+      throw std::invalid_argument("CodeEditor inline diff recompute_debounce_ms must be nonnegative");
+    }
+    if (original == diff_original_ && options == diff_options_) return true;
+    CancelPendingDiff();
     diff_original_ = std::move(original);
-    Dispatch(diff_original_ ? core_->computeDiff(*diff_original_) : core_->clearDiff());
+    diff_options_ = options;
+    diff_expanded_regions_.clear();
+    diff_active_hunk_.reset();
+    if (!diff_original_) {
+      diff_original_lines_.clear();
+      Dispatch(core_->clearDiff());
+      if (active_ && !defer_events_) {
+        events_.Emit<EditorEvents::DiffUpdated>(DiffUpdatedEvent{{}, std::nullopt});
+      }
+      return true;
+    }
+    diff_original_lines_ = splitDiffLinesUtf8(*diff_original_);
+    RecomputeInlineDiffNow();
     return true;
+  }
+
+  std::optional<DiffResult> GetDiffResult() const {
+    const EditorDiffPresentation* pres = core_->getDiffPresentation();
+    if (!pres) return std::nullopt;
+    return pres->diff_result;
+  }
+
+  bool GoToDiffHunk(std::size_t hunk_index) {
+    const EditorDiffPresentation* pres = core_->getDiffPresentation();
+    if (!pres || hunk_index >= pres->diff_result.hunks.size()) return false;
+    const DiffHunk& hunk = pres->diff_result.hunks[hunk_index];
+    const std::size_t total = document_ ? document_->getLineCount() : 0;
+    const std::size_t target_line = total > 0 ? std::min(hunk.modified_range.start_line, total - 1) : 0;
+    diff_active_hunk_ = hunk_index;
+    Dispatch(core_->setCursorPosition({target_line, 0}));
+    Dispatch(core_->scrollToLine(target_line, ScrollBehavior::GOTO_CENTER));
+    return true;
+  }
+
+  bool GoToNextDiffHunk(bool wrap) {
+    const EditorDiffPresentation* pres = core_->getDiffPresentation();
+    if (!pres || pres->diff_result.hunks.empty()) return false;
+    const std::size_t caret_line = core_->getCursorPosition().line;
+    std::optional<std::size_t> next;
+    if (diff_active_hunk_) {
+      if (*diff_active_hunk_ + 1 < pres->diff_result.hunks.size()) {
+        next = *diff_active_hunk_ + 1;
+      } else if (wrap) {
+        next = 0;
+      }
+    } else {
+      next = pres->diff_result.NextHunkIndex(caret_line, wrap);
+    }
+    return next ? GoToDiffHunk(*next) : false;
+  }
+
+  bool GoToPreviousDiffHunk(bool wrap) {
+    const EditorDiffPresentation* pres = core_->getDiffPresentation();
+    if (!pres || pres->diff_result.hunks.empty()) return false;
+    const std::size_t caret_line = core_->getCursorPosition().line;
+    std::optional<std::size_t> prev;
+    if (diff_active_hunk_) {
+      if (*diff_active_hunk_ > 0) {
+        prev = *diff_active_hunk_ - 1;
+      } else if (wrap) {
+        prev = pres->diff_result.hunks.size() - 1;
+      }
+    } else {
+      prev = pres->diff_result.PreviousHunkIndex(caret_line, wrap);
+    }
+    return prev ? GoToDiffHunk(*prev) : false;
+  }
+
+  bool RevertDiffHunk(std::size_t hunk_index) {
+    if (settings_.read_only || !document_) return false;
+    const EditorDiffPresentation* pres = core_->getDiffPresentation();
+    if (!pres || hunk_index >= pres->diff_result.hunks.size()) return false;
+    const DiffHunk hunk = pres->diff_result.hunks[hunk_index];
+    Vector<U8String> replacement;
+    replacement.reserve(hunk.original_range.line_count);
+    for (std::size_t offset = 0; offset < hunk.original_range.line_count; ++offset) {
+      const std::size_t orig_line = hunk.original_range.start_line + offset;
+      if (orig_line < pres->original_lines.size()) {
+        replacement.push_back(pres->original_lines[orig_line]);
+      }
+    }
+    const auto edit = core_->buildHunkEdit(hunk.modified_range, replacement);
+    if (!edit) return false;
+    const bool applied = Dispatch(core_->replaceText(edit->range, edit->new_text));
+    if (applied && diff_original_) {
+      RecomputeInlineDiffNow();
+    }
+    return applied;
+  }
+
+  bool ExpandDiffUnchangedRegion(std::size_t region_id) {
+    if (!diff_original_) return false;
+    if (!diff_expanded_regions_.insert(region_id).second) return false;
+    const EditorDiffPresentation* pres = core_->getDiffPresentation();
+    if (!pres) return false;
+    ApplyInlineDiffResult(pres->diff_result);
+    return true;
+  }
+
+  bool CollapseAllDiffUnchangedRegions() {
+    if (!diff_original_) return false;
+    diff_options_.collapse_unchanged_regions = true;
+    diff_expanded_regions_.clear();
+    const EditorDiffPresentation* pres = core_->getDiffPresentation();
+    if (!pres) return false;
+    ApplyInlineDiffResult(pres->diff_result);
+    return true;
+  }
+
+  bool ExpandAllDiffUnchangedRegions() {
+    if (!diff_original_) return false;
+    const EditorDiffPresentation* pres = core_->getDiffPresentation();
+    if (!pres) return false;
+    const auto regions = pres->diff_result.ComputeUnchangedRegions(
+        diff_options_.unchanged_context_lines, diff_options_.min_collapse_lines);
+    for (const auto& region : regions) {
+      diff_expanded_regions_.insert(region.id);
+    }
+    ApplyInlineDiffResult(pres->diff_result);
+    return true;
+  }
+
+  bool SetExternalDiffPresentation(EditorDiffPresentation presentation) {
+    CancelPendingDiff();
+    diff_original_.reset();
+    diff_original_lines_.clear();
+    return Dispatch(core_->setDiffPresentation(std::move(presentation)));
+  }
+
+  bool ClearExternalDiffPresentation() {
+    CancelPendingDiff();
+    diff_original_.reset();
+    diff_original_lines_.clear();
+    return Dispatch(core_->clearDiff());
+  }
+
+  LineVerticalRange GetLineBandRange(std::size_t start_line, std::size_t line_count, bool viewport_space) {
+    return core_->getLineBandRange(start_line, line_count, viewport_space);
+  }
+
+  bool SetScrollSilent(float scroll_x, float scroll_y) {
+    if (!std::isfinite(scroll_x) || !std::isfinite(scroll_y)) return false;
+    const bool prev = std::exchange(suppress_scroll_event_, true);
+    const bool ok = Dispatch(core_->setScroll(scroll_x, scroll_y));
+    suppress_scroll_event_ = prev;
+    return ok;
+  }
+
+  std::optional<TextEdit> BuildHunkEdit(const DiffLineRange& target_range, const Vector<U8String>& replacement_lines) {
+    return core_->buildHunkEdit(target_range, replacement_lines);
+  }
+
+  void SetCollapsedRegionClickHandler(std::function<void(std::size_t)> handler) {
+    collapsed_region_click_handler_ = std::move(handler);
+  }
+
+  void SetGeometryChangeHandler(std::function<void()> handler) {
+    geometry_change_handler_ = std::move(handler);
+  }
+
+  Vector<U8String> ExtractLines() const {
+    return document_ ? extractDocumentLinesUtf8(*document_) : Vector<U8String>{};
+  }
+
+  HashMap<size_t, Vector<StyleSpan>> ExtractSyntaxSpans() const {
+    HashMap<size_t, Vector<StyleSpan>> out;
+    if (!document_) return out;
+    const auto& decorations = document_->getDecorations();
+    const size_t count = document_->getLineCount();
+    for (size_t line = 0; line < count; ++line) {
+      const auto& spans = decorations.getLineSpans(line, SpanLayer::SYNTAX);
+      if (!spans.empty()) {
+        out.emplace(line, spans);
+      }
+    }
+    return out;
   }
 
   bool Dispatch(const se::EditorActionResult& result) {
@@ -814,11 +1074,14 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     }
     if (edited) {
       HideContextMenu();
-      if (diff_original_) Dispatch(core_->computeDiff(*diff_original_));
+      if (diff_original_) ScheduleInlineDiffRecompute();
     }
     if (result.scale_changed) {
       settings_.scale = result.scale_after;
       UpdateFontMetrics();
+    }
+    if (geometry_change_handler_ && (result.scroll_changed || result.scale_changed || result.needs_redraw)) {
+      geometry_change_handler_();
     }
     UpdateSelectionMenu(result);
     if (active_ && edited) {
@@ -884,6 +1147,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
       Dispatch(core_->setViewport(viewport_));
       defer_events_ = false;
       decorations_pending_ = true;
+      if (geometry_change_handler_) geometry_change_handler_();
     }
     return RebuildModel();
   }
@@ -1252,7 +1516,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     if (result.selection_changed) {
       events_.Emit<EditorEvents::SelectionChanged>(SelectionChangedEvent{result.has_selection_after, selection, result.cursor_after});
     }
-    if (result.scroll_changed) {
+    if (result.scroll_changed && !suppress_scroll_event_) {
       events_.Emit<EditorEvents::ScrollChanged>(ScrollChangedEvent{result.scroll_x_after, result.scroll_y_after});
     }
     if (result.scale_changed) events_.Emit<EditorEvents::ScaleChanged>(ScaleChangedEvent{result.scale_after});
@@ -1301,6 +1565,10 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
       break;
     case Type::INLAY_HINT_COLOR:
       events_.Emit<EditorEvents::InlayHintClicked>(InlayHintClickEvent{target.line, target.column, InlayType::COLOR, {}, target.color_value, location});
+      break;
+    case Type::DIFF_COLLAPSED_REGION:
+      if (collapsed_region_click_handler_) collapsed_region_click_handler_(target.column);
+      else ExpandDiffUnchangedRegion(target.column);
       break;
     default: break;
     }
@@ -1670,6 +1938,13 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
 
   std::vector<ContextMenuSection> DefaultContextItems(const ContextMenuRequest& request) const {
     std::vector<ContextMenuSection> sections;
+    if (request.hit_target.type == HitTargetType::DIFF_REMOVED_LINE) {
+      sections.push_back({{
+          {"diff_copy_removed_line", "Copy Removed Line"},
+          {"diff_copy_removed_block", "Copy Removed Block"},
+          {"diff_revert_hunk", "Revert Hunk", {}, !settings_.read_only},
+      }});
+    }
     if (!request.link_target.empty()) sections.push_back({{{"open_link", "Open Link"}, {"copy_link", "Copy Link"}}});
     if (request.has_selection) sections.push_back({{{"cut", "Cut", {}, !settings_.read_only}, {"copy", "Copy"}}});
     sections.push_back({{{"paste", "Paste", {}, !settings_.read_only}, {"select_all", "Select All"}}});
@@ -1708,6 +1983,26 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
             editor->PublishTap(request.hit_target, request.location_in_editor);
           } else if (item.id == "copy_link" && editor->clipboard_ && !request.link_target.empty()) {
             editor->clipboard_->WriteText(request.link_target);
+          } else if (item.id == "diff_copy_removed_line" && editor->clipboard_) {
+            const EditorDiffPresentation* pres = editor->core_->getDiffPresentation();
+            if (pres && request.hit_target.line < pres->original_lines.size()) {
+              editor->clipboard_->WriteText(pres->original_lines[request.hit_target.line]);
+            }
+          } else if (item.id == "diff_copy_removed_block" && editor->clipboard_) {
+            const EditorDiffPresentation* pres = editor->core_->getDiffPresentation();
+            if (pres && request.hit_target.column < pres->diff_result.hunks.size()) {
+              const auto& range = pres->diff_result.hunks[request.hit_target.column].original_range;
+              std::string block;
+              for (std::size_t off = 0; off < range.line_count; ++off) {
+                const std::size_t idx = range.start_line + off;
+                if (idx >= pres->original_lines.size()) break;
+                if (off > 0) block.push_back('\n');
+                block.append(pres->original_lines[idx]);
+              }
+              editor->clipboard_->WriteText(block);
+            }
+          } else if (item.id == "diff_revert_hunk") {
+            editor->RevertDiffHunk(request.hit_target.column);
           } else {
             editor->events_.Emit<EditorEvents::ContextMenuItemClicked>(ContextMenuItemClickEvent{item, request});
           }
@@ -1836,6 +2131,26 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     }
     for (const auto& line : model.lines) {
       const float row_top = line.line_number_position.y - row_baseline;
+      if (line.kind == se::VisualLineKind::DIFF_SPACER) {
+        paint.DrawRect(Rect{0.0F, row_top, width, row_height}, theme_.diff_spacer_background);
+        if (theme_.diff_spacer_hatch_color.alpha > 0.0F) {
+          paint.PushClip(Rect{split_x, row_top, std::max(0.0F, width - split_x), row_height});
+          constexpr float kHatchStep = 12.0F;
+          for (float hx = split_x - row_height; hx < width + row_height; hx += kHatchStep) {
+            paint.DrawLine({hx, row_top + row_height}, {hx + row_height, row_top},
+                           theme_.diff_spacer_hatch_color, StrokeStyle{1.0F});
+          }
+          paint.PopClip();
+        }
+        continue;
+      }
+      if (line.kind == se::VisualLineKind::DIFF_COLLAPSED) {
+        paint.DrawRect(Rect{0.0F, row_top, width, row_height}, theme_.diff_collapsed_background);
+        paint.DrawLine({0.0F, row_top}, {width, row_top}, theme_.diff_collapsed_border_color, StrokeStyle{1.0F});
+        paint.DrawLine({0.0F, row_top + row_height}, {width, row_top + row_height},
+                       theme_.diff_collapsed_border_color, StrokeStyle{1.0F});
+        continue;
+      }
       if (line.line_background_color != 0 && split_x < width) {
         paint.DrawRect(Rect{split_x, row_top, width - split_x, row_height}, Argb(line.line_background_color));
       }
@@ -1858,16 +2173,52 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
 
     const Font content_font = ContentFont();
     for (const se::VisualLine& line : model.lines) {
-      if (line.owns_gutter_semantics && line.line_number >= 0) {
+      if (line.kind == se::VisualLineKind::DIFF_SPACER || line.kind == se::VisualLineKind::DIFF_COLLAPSED) {
+        continue;
+      }
+      const Color number_color = (line.owns_gutter_semantics && line.logical_line == model.cursor.text_position.line)
+          ? theme_.current_line_number_color : theme_.line_number_color;
+      if (model.dual_line_numbers) {
+        if (line.secondary_line_number >= 0) {
+          const std::string sec = std::to_string(line.secondary_line_number);
+          const float sec_width = char_width_ * static_cast<float>(sec.size());
+          paint.DrawTextRun(
+              Rect{line.line_number_position.x, line.line_number_position.y - ascent, sec_width, font_height},
+              Point{line.line_number_position.x, line.line_number_position.y},
+              sec,
+              TextStyle{content_font, number_color, TextDecoration::None});
+        }
+        if (line.owns_gutter_semantics && line.line_number >= 0) {
+          const float primary_x = line.line_number_position.x + model.secondary_line_number_width;
+          const std::string number = std::to_string(line.line_number);
+          const float number_width = char_width_ * static_cast<float>(number.size());
+          paint.DrawTextRun(
+              Rect{primary_x, line.line_number_position.y - ascent, number_width, font_height},
+              Point{primary_x, line.line_number_position.y},
+              number,
+              TextStyle{content_font, number_color, TextDecoration::None});
+        }
+      } else if (line.owns_gutter_semantics && line.line_number >= 0) {
         const std::string number = std::to_string(line.line_number);
         const float number_width = char_width_ * static_cast<float>(number.size());
-        const Color color = line.logical_line == model.cursor.text_position.line
-            ? theme_.current_line_number_color : theme_.line_number_color;
         paint.DrawTextRun(
             Rect{line.line_number_position.x, line.line_number_position.y - ascent, number_width, font_height},
             Point{line.line_number_position.x, line.line_number_position.y},
             number,
-            TextStyle{content_font, color, TextDecoration::None});
+            TextStyle{content_font, number_color, TextDecoration::None});
+      }
+      if (model.diff_marker_width > 0.0F && line.diff_gutter_marker != '\0') {
+        const float marker_x = line.line_number_position.x + model.secondary_line_number_width +
+                               model.line_number_column_width + char_width_ * 0.35F;
+        const Color marker_color =
+            line.diff_gutter_marker == '+' ? theme_.diff_added_overview_color :
+            line.diff_gutter_marker == '-' ? theme_.diff_removed_overview_color :
+                                             theme_.diff_modified_overview_color;
+        paint.DrawTextRun(
+            Rect{marker_x, line.line_number_position.y - ascent, char_width_, font_height},
+            Point{marker_x, line.line_number_position.y},
+            std::string(1, line.diff_gutter_marker),
+            TextStyle{content_font, marker_color, TextDecoration::None});
       }
     }
     if (split_x < width) {
@@ -1876,6 +2227,18 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
         if (effect.style.background_color != 0) paint.DrawRect(effect.rect, Argb(effect.style.background_color));
       }
       for (const auto& line : model.lines) {
+        if (line.kind == se::VisualLineKind::DIFF_COLLAPSED) {
+          if (!line.runs.empty() && !line.runs.front().utf8_text.empty()) {
+            const auto& run = line.runs.front();
+            const float label_x = split_x + std::max(8.0F, (width - split_x - run.width) * 0.5F);
+            paint.DrawTextRun(
+                Rect{label_x, run.y - ascent, std::max(1.0F, run.width + 4.0F), font_height},
+                Point{label_x, run.y},
+                run.utf8_text,
+                TextStyle{content_font, theme_.diff_collapsed_text_color, TextDecoration::None});
+          }
+          continue;
+        }
         for (const auto& run : line.runs) DrawRun(paint, run);
       }
       for (const auto& segment : model.guide_segments) DrawGuideSegment(paint, segment);
@@ -1917,10 +2280,10 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     }
 
     if (model.vertical_scrollbar.visible) {
-      DrawScrollbar(paint, model.vertical_scrollbar);
+      DrawScrollbar(paint, model.vertical_scrollbar, &model.vertical_scrollbar_markers);
     }
     if (model.horizontal_scrollbar.visible) {
-      DrawScrollbar(paint, model.horizontal_scrollbar);
+      DrawScrollbar(paint, model.horizontal_scrollbar, nullptr);
     }
   }
 
@@ -1944,7 +2307,8 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     paint.DrawCircle(Point{cx, bulb_y}, radius, fill);
   }
 
-  void DrawScrollbar(PaintContext& paint, const se::ScrollbarModel& bar) {
+  void DrawScrollbar(PaintContext& paint, const se::ScrollbarModel& bar,
+                     const Vector<se::ScrollbarMarker>* markers) {
     const Rect& thumb = bar.thumb;
     if (thumb.width <= 0.0F || thumb.height <= 0.0F) {
       return;
@@ -1954,6 +2318,16 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
       return color;
     };
     paint.DrawRect(bar.track, fade(theme_.scrollbar_track_color));
+    if (markers != nullptr && bar.track.height > 0.0F && bar.track.width > 0.0F) {
+      for (const auto& marker : *markers) {
+        const float my = bar.track.y + marker.normalized_start * bar.track.height;
+        const float mh = std::max(2.5F, marker.normalized_height * bar.track.height);
+        const float clamped_h = std::min(mh, std::max(0.0F, bar.track.y + bar.track.height - my));
+        if (clamped_h > 0.0F) {
+          paint.DrawRect(Rect{bar.track.x, my, bar.track.width, clamped_h}, fade(Argb(marker.color)));
+        }
+      }
+    }
     paint.DrawRect(thumb, fade(bar.thumb_active ? theme_.scrollbar_thumb_active_color : theme_.scrollbar_thumb_color),
                    CornerRadii(4.0F));
   }
@@ -2301,6 +2675,15 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
   EditorMetadata metadata_;
   EditorIconProvider icon_provider_;
   std::optional<std::string> diff_original_;
+  Vector<U8String> diff_original_lines_;
+  InlineDiffOptions diff_options_;
+  HashSet<size_t> diff_expanded_regions_;
+  std::optional<std::size_t> diff_active_hunk_;
+  std::optional<TaskHandle> diff_task_;
+  std::uint64_t diff_generation_ = 0;
+  bool suppress_scroll_event_ = false;
+  std::function<void(std::size_t)> collapsed_region_click_handler_;
+  std::function<void()> geometry_change_handler_;
   std::uint64_t document_generation_ = 1;
   std::uint64_t edit_generation_ = 0;
   std::uint64_t previous_requested_revision_ = 0;
@@ -2559,6 +2942,110 @@ bool EditorController::IsInlineSuggestionShowing() const {
 bool EditorController::SetDiffOriginal(std::optional<std::string> original) const {
   return state_->Invoke([&](EditorSession& editor) { return editor.SetDiffOriginal(std::move(original)); });
 }
+
+bool EditorController::SetDiffOriginal(std::optional<std::string> original, InlineDiffOptions options) const {
+  if (options.recompute_debounce_ms < 0) {
+    throw std::invalid_argument("CodeEditor inline diff recompute_debounce_ms must be nonnegative");
+  }
+  return state_->Invoke([&](EditorSession& editor) {
+    return editor.SetDiffOriginal(std::move(original), std::move(options));
+  });
+}
+
+std::optional<DiffResult> EditorController::GetDiffResult() const {
+  return state_->Invoke([](EditorSession& editor) { return editor.GetDiffResult(); });
+}
+
+bool EditorController::GoToDiffHunk(std::size_t hunk_index) const {
+  return state_->Invoke([&](EditorSession& editor) { return editor.GoToDiffHunk(hunk_index); });
+}
+
+bool EditorController::GoToNextDiffHunk(bool wrap) const {
+  return state_->Invoke([&](EditorSession& editor) { return editor.GoToNextDiffHunk(wrap); });
+}
+
+bool EditorController::GoToPreviousDiffHunk(bool wrap) const {
+  return state_->Invoke([&](EditorSession& editor) { return editor.GoToPreviousDiffHunk(wrap); });
+}
+
+bool EditorController::RevertDiffHunk(std::size_t hunk_index) const {
+  return state_->Invoke([&](EditorSession& editor) { return editor.RevertDiffHunk(hunk_index); });
+}
+
+bool EditorController::ExpandDiffUnchangedRegion(std::size_t region_id) const {
+  return state_->Invoke([&](EditorSession& editor) { return editor.ExpandDiffUnchangedRegion(region_id); });
+}
+
+bool EditorController::CollapseAllDiffUnchangedRegions() const {
+  return state_->Invoke([](EditorSession& editor) { return editor.CollapseAllDiffUnchangedRegions(); });
+}
+
+bool EditorController::ExpandAllDiffUnchangedRegions() const {
+  return state_->Invoke([](EditorSession& editor) { return editor.ExpandAllDiffUnchangedRegions(); });
+}
+
+namespace detail {
+
+bool EditorDiffBridge::SetDiffPresentation(const EditorController& controller, EditorDiffPresentation presentation) {
+  return EditorControllerAccess::State(controller)->Invoke([&](EditorSession& editor) {
+    return editor.SetExternalDiffPresentation(std::move(presentation));
+  });
+}
+
+bool EditorDiffBridge::ClearDiffPresentation(const EditorController& controller) {
+  return EditorControllerAccess::State(controller)->Invoke([](EditorSession& editor) {
+    return editor.ClearExternalDiffPresentation();
+  });
+}
+
+std::optional<LineVerticalRange> EditorDiffBridge::GetLineBandRange(
+    const EditorController& controller, std::size_t start_line, std::size_t line_count, bool viewport_space) {
+  return EditorControllerAccess::State(controller)->Invoke([&](EditorSession& editor) {
+    return std::optional<LineVerticalRange>(editor.GetLineBandRange(start_line, line_count, viewport_space));
+  });
+}
+
+bool EditorDiffBridge::SetScrollSilent(const EditorController& controller, float scroll_x, float scroll_y) {
+  return EditorControllerAccess::State(controller)->Invoke([&](EditorSession& editor) {
+    return editor.SetScrollSilent(scroll_x, scroll_y);
+  });
+}
+
+std::optional<TextEdit> EditorDiffBridge::BuildHunkEdit(
+    const EditorController& controller, const DiffLineRange& target_range, const Vector<U8String>& replacement_lines) {
+  return EditorControllerAccess::State(controller)->Invoke([&](EditorSession& editor) {
+    return editor.BuildHunkEdit(target_range, replacement_lines);
+  });
+}
+
+bool EditorDiffBridge::SetCollapsedRegionClickHandler(
+    const EditorController& controller, std::function<void(std::size_t)> handler) {
+  return EditorControllerAccess::State(controller)->Invoke([&](EditorSession& editor) {
+    editor.SetCollapsedRegionClickHandler(std::move(handler));
+    return true;
+  });
+}
+
+bool EditorDiffBridge::SetGeometryChangeHandler(const EditorController& controller, std::function<void()> handler) {
+  return EditorControllerAccess::State(controller)->Invoke([&](EditorSession& editor) {
+    editor.SetGeometryChangeHandler(std::move(handler));
+    return true;
+  });
+}
+
+Vector<U8String> EditorDiffBridge::ExtractLines(const EditorController& controller) {
+  return EditorControllerAccess::State(controller)->Invoke([](EditorSession& editor) {
+    return editor.ExtractLines();
+  });
+}
+
+HashMap<size_t, Vector<StyleSpan>> EditorDiffBridge::ExtractSyntaxSpans(const EditorController& controller) {
+  return EditorControllerAccess::State(controller)->Invoke([](EditorSession& editor) {
+    return editor.ExtractSyntaxSpans();
+  });
+}
+
+}  // namespace detail
 
 bool EditorController::InsertText(std::string text) const {
   return state_->Invoke([&](EditorSession& editor) { return editor.Dispatch(editor.Core().insertText(text)); });

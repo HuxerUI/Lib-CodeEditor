@@ -12,6 +12,7 @@
 #include <variant>
 
 #include <huxerui/codeeditor/controller.h>
+#include <huxerui/codeeditor/diff_editor.h>
 #include <huxerui/view.h>
 
 namespace huxerui::codeeditor {

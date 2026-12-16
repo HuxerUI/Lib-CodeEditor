@@ -75,13 +75,13 @@ class Document {
   static Document FromFile(const File& file);
 
   /// Returns the number of logical lines, including an empty trailing line.
-  [[nodiscard]] std::size_t GetLineCount() const;
+  std::size_t GetLineCount() const;
   /// @brief Copies a logical line as UTF-8 without its line ending.
   /// @param line Zero-based line index. Values past the end use the last line.
-  [[nodiscard]] std::string GetLineText(std::size_t line) const;
+  std::string GetLineText(std::size_t line) const;
   /// Returns an owned UTF-8 copy of the entire document.
-  [[nodiscard]] std::string GetText() const;
-  /// Compares shared document identity.
+  std::string GetText() const;
+
   bool operator==(const Document&) const = default;
 
  private:
@@ -145,7 +145,6 @@ struct EditorSettings {
   /// Extra decoration analysis range on each side, measured in visible line counts.
   float decoration_overscan_viewport_multiplier = 1.5F;
 
-  /// Compares all setting values.
   bool operator==(const EditorSettings&) const = default;
 
  private:
@@ -160,7 +159,7 @@ struct EditorSettings {
 class EditorSettingsHandle {
  public:
   /// Returns a settings snapshot, or an empty value after the session unmounts.
-  [[nodiscard]] std::optional<EditorSettings> Get() const;
+  std::optional<EditorSettings> Get() const;
   /// @brief Applies a settings snapshot to the mounted session.
   /// @param settings Desired layout, editing, and interaction settings.
   /// @return True if applied, or false after the session unmounts.
@@ -193,11 +192,11 @@ class EditorKeyMap {
   /// @throws std::overflow_error If no custom command ID can be allocated.
   EditorCommandId RegisterCommand(KeyBinding binding, CommandHandler handler);
   /// Returns the bindings owned by this map. Mutating the map may invalidate the reference.
-  [[nodiscard]] const std::vector<KeyBinding>& Bindings() const noexcept { return bindings_; }
+  const std::vector<KeyBinding>& Bindings() const noexcept { return bindings_; }
   /// @brief Looks up a custom command callback.
   /// @param command Command ID to look up.
   /// @return An owned callback, or an empty callback for an unregistered command.
-  [[nodiscard]] CommandHandler GetCommand(EditorCommandId command) const;
+  CommandHandler GetCommand(EditorCommandId command) const;
 
   /// Returns the default bindings for editing, navigation, and completion.
   static EditorKeyMap DefaultKeyMap();

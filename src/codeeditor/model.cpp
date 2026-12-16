@@ -82,6 +82,16 @@ std::string Document::GetText() const {
   return core_ ? core_->getU8Text() : std::string{};
 }
 
+DiffResult ComputeDiff(const Document& original, const Document& modified, const DiffCompareOptions& options) {
+  if (original.GetLineCount() == 0) {
+    throw std::invalid_argument("CodeEditor ComputeDiff requires a nonempty original Document handle");
+  }
+  if (modified.GetLineCount() == 0) {
+    throw std::invalid_argument("CodeEditor ComputeDiff requires a nonempty modified Document handle");
+  }
+  return ComputeDiff(original.GetText(), modified.GetText(), options);
+}
+
 void EditorKeyMap::AddBinding(KeyBinding binding) {
   if (binding.first.empty()) {
     throw std::invalid_argument("HuxerUI CodeEditor key bindings need a first chord");

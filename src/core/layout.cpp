@@ -93,8 +93,9 @@ namespace huxerui::codeeditor {
     ensurePrefixIndexUpTo(index);
     logical_line.start_y = (index < m_line_prefix_y_.size()) ? m_line_prefix_y_[index] : 0.0f;
 
-    // Fold-hidden line: height is 0, and no visual lines are generated
-    if (logical_line.is_fold_hidden) {
+    // Fold-hidden or diff-collapsed-hidden line: height is 0, and no visual lines are generated
+    const bool diff_collapsed_hidden = m_diff_state_ != nullptr && m_diff_state_->isLineCollapsedHidden(index);
+    if (logical_line.is_fold_hidden || diff_collapsed_hidden) {
       if (logical_line.height != 0) {
         m_content_metrics_dirty_ = true;
         invalidatePrefixFrom(index + 1);
@@ -153,8 +154,13 @@ namespace huxerui::codeeditor {
     if (logical_lines.empty()) {
       return {};
     }
-    // Compute line number width
+    // Compute line number and optional diff gutter column widths
     m_layout_metrics_.line_number_width = computeLineNumberWidth();
+    const bool show_dual_numbers = m_diff_state_ != nullptr && m_diff_state_->show_dual_line_numbers;
+    const bool show_diff_markers = m_diff_state_ != nullptr && m_diff_state_->show_gutter_markers;
+    m_layout_metrics_.secondary_line_number_width =
+        show_dual_numbers ? (m_layout_metrics_.line_number_width + m_number_width_ * 0.8f) : 0.0f;
+    m_layout_metrics_.diff_marker_width = show_diff_markers ? (m_number_width_ * 1.4f) : 0.0f;
     // Layout dirty lines while resolving visible line range
     VisibleLineInfo visible_line_info = resolveVisibleLines();
     const float scroll_x = m_view_state_.scroll_x;
@@ -194,6 +200,34 @@ namespace huxerui::codeeditor {
         // Fill gutter state only for the line that explicitly owns logical-line gutter semantics.
         if (visual_line.owns_gutter_semantics) {
           visual_line.line_number = static_cast<int32_t>(i + 1);
+          if (m_diff_state_ != nullptr) {
+            if (show_dual_numbers) {
+              const auto sec_it = m_diff_state_->secondary_line_numbers.find(i);
+              visual_line.secondary_line_number =
+                  (sec_it != m_diff_state_->secondary_line_numbers.end()) ? sec_it->second : -1;
+            }
+            if (const auto hunk_it = m_diff_state_->line_hunk_index.find(i);
+                hunk_it != m_diff_state_->line_hunk_index.end()) {
+              visual_line.diff_hunk_index = static_cast<int32_t>(hunk_it->second);
+            }
+            if (show_diff_markers) {
+              if (const auto st_it = m_diff_state_->line_status.find(i); st_it != m_diff_state_->line_status.end()) {
+                switch (st_it->second) {
+                case DiffLineStatus::ADDED:
+                  visual_line.diff_gutter_marker = '+';
+                  break;
+                case DiffLineStatus::REMOVED:
+                  visual_line.diff_gutter_marker = '-';
+                  break;
+                case DiffLineStatus::MODIFIED:
+                  visual_line.diff_gutter_marker = m_diff_state_->unified_mode ? '+' : '~';
+                  break;
+                case DiffLineStatus::UNCHANGED:
+                  break;
+                }
+              }
+            }
+          }
           if (m_layout_metrics_.gutter_visible) {
             buildGutterIconRenderItems(i, screen_y, gutter_offset, model.gutter_icons);
             // Set fold state (used by platform to draw fold/unfold arrow)
@@ -213,6 +247,10 @@ namespace huxerui::codeeditor {
     }
     model.split_x = split_x + gutter_offset;
     model.max_gutter_icons = m_layout_metrics_.max_gutter_icons;
+    model.dual_line_numbers = show_dual_numbers;
+    model.line_number_column_width = m_layout_metrics_.line_number_width;
+    model.secondary_line_number_width = m_layout_metrics_.secondary_line_number_width;
+    model.diff_marker_width = m_layout_metrics_.diff_marker_width;
     model.scroll_x = scroll_x;
     model.scroll_y = scroll_y;
     model.viewport_size = m_viewport_;
@@ -447,6 +485,21 @@ namespace huxerui::codeeditor {
     size_t hit_line = findHitLine(abs_y);
 
     const LogicalLine& ll = logical_lines[hit_line];
+
+    // Check full-row interactive diff banners (collapsed unchanged region) before gutter split.
+    if (!ll.visual_lines.empty()) {
+      const size_t pre_wrap = findHitWrapIndex(ll, abs_y, line_height);
+      const VisualLine& pre_vl = ll.visual_lines[pre_wrap];
+      if (pre_vl.kind == VisualLineKind::DIFF_COLLAPSED) {
+        return HitTarget{HitTargetType::DIFF_COLLAPSED_REGION, hit_line,
+                         static_cast<size_t>(std::max(0, pre_vl.diff_region_id))};
+      }
+      if (pre_vl.kind == VisualLineKind::DIFF_REMOVED) {
+        return HitTarget{HitTargetType::DIFF_REMOVED_LINE,
+                         static_cast<size_t>(std::max(0, pre_vl.diff_original_line)),
+                         static_cast<size_t>(std::max(0, pre_vl.diff_hunk_index))};
+      }
+    }
 
     // Detect click in gutter area (line number area)
     if (screen_point.x < split_x) {
@@ -789,7 +842,7 @@ namespace huxerui::codeeditor {
     PERF_BEGIN(prefix);
     ensurePrefixIndexUpTo(last_idx);
     PERF_END(prefix, "estimateContentMetrics_::ensurePrefixIndexUpTo");
-    float last_h = (lines[last_idx].height >= 0) ? lines[last_idx].height : getLineHeight();
+    float last_h = estimateLogicalLineHeight(last_idx);
     metrics.content_height = m_line_prefix_y_[last_idx] + last_h;
 
     // max_line_width: scan already-laid-out lines (non-empty visual_lines) for max width,
@@ -1103,14 +1156,7 @@ namespace huxerui::codeeditor {
         run_height = 0.0f;
         run_count = 0;
       } else {
-        const LogicalLine& prev = lines[i - 1];
-        float h;
-        if (prev.height >= 0) {
-          h = prev.height;
-        } else {
-          bool has_codelens = !m_document_->getDecorations().getLineCodeLens(i - 1).empty();
-          h = has_codelens ? default_height * 2 : default_height;
-        }
+        float h = estimateLogicalLineHeight(i - 1);
         if (h == run_height && run_count > 0) {
           // Same height as current run: extend and use multiplication
           run_count++;
@@ -1130,12 +1176,107 @@ namespace huxerui::codeeditor {
     }
   }
 
+  float TextLayout::estimateLogicalLineHeight(size_t index) const {
+    if (m_document_ == nullptr) return getLineHeight();
+    const Vector<LogicalLine>& lines = m_document_->getLogicalLines();
+    if (index >= lines.size()) return 0.0f;
+    const LogicalLine& line = lines[index];
+    if (line.is_fold_hidden || (m_diff_state_ != nullptr && m_diff_state_->isLineCollapsedHidden(index))) {
+      return 0.0f;
+    }
+    if (line.height >= 0.0f) {
+      return line.height;
+    }
+    const float default_height = getLineHeight();
+    if (m_diff_state_ != nullptr && m_diff_state_->collapsed_at_line.contains(index)) {
+      return default_height;
+    }
+    size_t rows = 1;
+    if (!m_document_->getDecorations().getLineCodeLens(index).empty()) {
+      ++rows;
+    }
+    if (m_diff_state_ != nullptr) {
+      if (const auto it = m_diff_state_->removed_before_line.find(index);
+          it != m_diff_state_->removed_before_line.end()) {
+        rows += it->second.size();
+      }
+      if (const auto it = m_diff_state_->spacers_before_line.find(index);
+          it != m_diff_state_->spacers_before_line.end()) {
+        rows += it->second;
+      }
+      if (index + 1 == lines.size()) {
+        rows += m_diff_state_->removed_after_last_line.size();
+        rows += m_diff_state_->spacers_after_last_line;
+      }
+    }
+    return default_height * static_cast<float>(rows);
+  }
+
   float TextLayout::getLineStartY(size_t line) {
     ensurePrefixIndexUpTo(line);
     if (line < m_line_prefix_y_.size()) {
       return m_line_prefix_y_[line];
     }
     return 0.0f;
+  }
+
+  LineVerticalRange TextLayout::getLineBandRange(size_t start_line, size_t line_count, bool viewport_space) {
+    LineVerticalRange range;
+    if (m_document_ == nullptr) return range;
+    Vector<LogicalLine>& lines = m_document_->getLogicalLines();
+    const size_t total = lines.size();
+    if (total == 0) return range;
+
+    const float line_height = getLineHeight();
+    const float scroll_offset = viewport_space ? m_view_state_.scroll_y : 0.0f;
+
+    auto contentTopY = [&](size_t idx) -> float {
+      layoutLine(idx, lines[idx]);
+      for (const VisualLine& vl : lines[idx].visual_lines) {
+        if (vl.kind == VisualLineKind::CONTENT || vl.kind == VisualLineKind::DIFF_COLLAPSED) {
+          return vl.line_number_position.y;
+        }
+      }
+      return lines[idx].start_y;
+    };
+
+    auto contentBottomY = [&](size_t idx) -> float {
+      layoutLine(idx, lines[idx]);
+      float bottom = lines[idx].start_y;
+      bool found = false;
+      for (const VisualLine& vl : lines[idx].visual_lines) {
+        if (vl.kind == VisualLineKind::CONTENT || vl.kind == VisualLineKind::PHANTOM ||
+            vl.kind == VisualLineKind::DIFF_COLLAPSED) {
+          bottom = vl.line_number_position.y + line_height;
+          found = true;
+        }
+      }
+      if (!found) {
+        return lines[idx].start_y + lines[idx].height;
+      }
+      return bottom;
+    };
+
+    if (line_count == 0) {
+      float anchor_y = 0.0f;
+      if (start_line < total) {
+        anchor_y = contentTopY(start_line);
+      } else {
+        anchor_y = contentBottomY(total - 1);
+      }
+      range.top_y = anchor_y - scroll_offset;
+      range.bottom_y = anchor_y - scroll_offset;
+      return range;
+    }
+
+    const size_t clamped_start = std::min(start_line, total - 1);
+    const size_t clamped_end = std::min(start_line + line_count - 1, total - 1);
+    range.top_y = contentTopY(clamped_start) - scroll_offset;
+    range.bottom_y = contentBottomY(clamped_end) - scroll_offset;
+    if (range.bottom_y < range.top_y) {
+      range.bottom_y = range.top_y;
+    }
+    return range;
   }
 
   void TextLayout::invalidatePrefixFrom(size_t from_line) {
@@ -1176,7 +1317,7 @@ namespace huxerui::codeeditor {
       size_t lo = 0, hi = size;
       while (lo < hi) {
         size_t mid = lo + (hi - lo) / 2;
-        float h = (logical_lines[mid].height >= 0) ? logical_lines[mid].height : default_height;
+        float h = estimateLogicalLineHeight(mid);
         float line_bottom = m_line_prefix_y_[mid] + h;
         if (line_bottom <= scroll_y) {
           lo = mid + 1;
@@ -1204,41 +1345,159 @@ namespace huxerui::codeeditor {
     return {first_line, last_line, first_y};
   }
 
+  void TextLayout::buildRemovedDiffVisualLine(size_t owner_line, size_t wrap_index, float y,
+                                               const DiffRemovedLineEntry& entry, VisualLine& out_vl) {
+    out_vl = {owner_line, wrap_index};
+    out_vl.line_number_position = {m_layout_metrics_.line_number_margin, y};
+    out_vl.kind = VisualLineKind::DIFF_REMOVED;
+    out_vl.owns_gutter_semantics = false;
+    out_vl.line_number = -1;
+    out_vl.secondary_line_number = static_cast<int32_t>(entry.original_line + 1);
+    out_vl.diff_gutter_marker = (m_diff_state_ != nullptr && m_diff_state_->show_gutter_markers) ? '-' : '\0';
+    out_vl.diff_hunk_index = static_cast<int32_t>(entry.hunk_index);
+    out_vl.diff_original_line = static_cast<int32_t>(entry.original_line);
+    out_vl.interaction_position = {owner_line, 0};
+
+    U16String u16_text;
+    StrUtil::convertUTF8ToUTF16(entry.text, u16_text);
+    const size_t total_len = u16_text.size();
+
+    if (total_len == 0 || (entry.inline_spans.empty() && entry.syntax_spans.empty())) {
+      VisualRun run;
+      run.type = VisualRunType::TEXT;
+      run.source_line = kVisualRunNoDocumentLine;
+      run.column = 0;
+      run.length = total_len;
+      run.x = 0.0f;
+      run.text = std::move(u16_text);
+      run.width = run.text.empty() ? 0.0f : measureWidth(run.text, FONT_STYLE_NORMAL);
+      out_vl.runs.push_back(std::move(run));
+      return;
+    }
+
+    Vector<size_t> boundaries;
+    boundaries.reserve(2 + (entry.inline_spans.size() + entry.syntax_spans.size()) * 2);
+    boundaries.push_back(0);
+    boundaries.push_back(total_len);
+    for (const auto& span : entry.inline_spans) {
+      const size_t s = std::min(span.column, total_len);
+      const size_t e = std::min(span.column + span.length, total_len);
+      if (e > s) {
+        boundaries.push_back(s);
+        boundaries.push_back(e);
+      }
+    }
+    for (const auto& span : entry.syntax_spans) {
+      const size_t s = std::min<size_t>(span.column, total_len);
+      const size_t e = std::min<size_t>(static_cast<size_t>(span.column) + span.length, total_len);
+      if (e > s) {
+        boundaries.push_back(s);
+        boundaries.push_back(e);
+      }
+    }
+    std::sort(boundaries.begin(), boundaries.end());
+    boundaries.erase(std::unique(boundaries.begin(), boundaries.end()), boundaries.end());
+
+    float run_x = 0.0f;
+    for (size_t bi = 0; bi + 1 < boundaries.size(); ++bi) {
+      const size_t seg_start = boundaries[bi];
+      const size_t seg_end = boundaries[bi + 1];
+      if (seg_end <= seg_start) continue;
+
+      VisualRun run;
+      run.type = VisualRunType::TEXT;
+      run.source_line = kVisualRunNoDocumentLine;
+      run.column = seg_start;
+      run.length = seg_end - seg_start;
+      run.x = run_x;
+      run.text = u16_text.substr(seg_start, seg_end - seg_start);
+
+      for (const auto& span : entry.syntax_spans) {
+        if (seg_start >= span.column && seg_end <= static_cast<size_t>(span.column) + span.length) {
+          run.style = m_text_styles_.getStyle(span.style_id);
+          break;
+        }
+      }
+      for (const auto& span : entry.inline_spans) {
+        if (seg_start >= span.column && seg_end <= span.column + span.length) {
+          run.color_value = 1;  // Marker resolved to diff_removed_word_background during finalizeVisualLineRuns.
+          break;
+        }
+      }
+
+      run.width = measureWidth(run.text, run.style.font_style);
+      run_x += run.width;
+      out_vl.runs.push_back(std::move(run));
+    }
+  }
+
   void TextLayout::layoutLineIntoVisualLines(size_t line_index, const U16String& line_text, float start_y,
                                              Vector<VisualLine>& out_visual_lines) {
     float line_height = getLineHeight();
     const float base_start_y = start_y; // Save original start_y for phantom continuation y calculation
 
-    const Vector<U8String>* diff_removed = nullptr;
+    // Collapsed unchanged diff region banner replaces the start line of the collapsed span.
+    if (m_diff_state_ != nullptr) {
+      if (const auto cit = m_diff_state_->collapsed_at_line.find(line_index);
+          cit != m_diff_state_->collapsed_at_line.end()) {
+        const DiffCollapsedBanner& banner = cit->second;
+        VisualLine collapsed_vl = {line_index, 0};
+        collapsed_vl.line_number_position = {m_layout_metrics_.line_number_margin, start_y};
+        collapsed_vl.kind = VisualLineKind::DIFF_COLLAPSED;
+        collapsed_vl.owns_gutter_semantics = false;
+        collapsed_vl.line_number = -1;
+        collapsed_vl.secondary_line_number = -1;
+        collapsed_vl.diff_region_id = static_cast<int32_t>(banner.region_id);
+        collapsed_vl.interaction_position = {line_index, 0};
+
+        VisualRun label_run;
+        label_run.type = VisualRunType::TEXT;
+        label_run.source_line = kVisualRunNoDocumentLine;
+        label_run.x = 0.0f;
+        const U8String label_utf8 =
+            "··· " + std::to_string(banner.hidden_line_count) + " unchanged lines (click to expand) ···";
+        StrUtil::convertUTF8ToUTF16(label_utf8, label_run.text);
+        label_run.width = measureWidth(label_run.text, FONT_STYLE_NORMAL);
+        collapsed_vl.runs.push_back(std::move(label_run));
+        out_visual_lines.push_back(std::move(collapsed_vl));
+        return;
+      }
+    }
+
+    const Vector<DiffRemovedLineEntry>* diff_removed = nullptr;
+    size_t diff_spacer_before = 0;
     if (m_diff_state_ != nullptr) {
       const auto it = m_diff_state_->removed_before_line.find(line_index);
       if (it != m_diff_state_->removed_before_line.end() && !it->second.empty()) {
         diff_removed = &it->second;
       }
+      const auto sit = m_diff_state_->spacers_before_line.find(line_index);
+      if (sit != m_diff_state_->spacers_before_line.end()) {
+        diff_spacer_before = sit->second;
+      }
     }
     const size_t diff_removed_count = diff_removed != nullptr ? diff_removed->size() : 0;
     if (diff_removed != nullptr) {
       for (size_t idx = 0; idx < diff_removed->size(); ++idx) {
-        VisualLine diff_vl = {line_index, idx};
-        diff_vl.line_number_position = {m_layout_metrics_.line_number_margin, start_y};
-        diff_vl.kind = VisualLineKind::DIFF_REMOVED;
-        diff_vl.owns_gutter_semantics = false;
-        diff_vl.line_number = -1;
-        diff_vl.interaction_position = {line_index, 0};
-        VisualRun diff_run;
-        diff_run.type = VisualRunType::TEXT;
-        diff_run.source_line = kVisualRunNoDocumentLine;
-        diff_run.column = 0;
-        diff_run.length = 0;
-        diff_run.x = 0.0f;
-        StrUtil::convertUTF8ToUTF16((*diff_removed)[idx], diff_run.text);
-        diff_run.width = diff_run.text.empty() ? 0.0f : measureWidth(diff_run.text, FONT_STYLE_NORMAL);
-        diff_vl.runs.push_back(std::move(diff_run));
+        VisualLine diff_vl;
+        buildRemovedDiffVisualLine(line_index, idx, start_y, (*diff_removed)[idx], diff_vl);
         out_visual_lines.push_back(std::move(diff_vl));
         start_y += line_height;
       }
     }
+    for (size_t sp = 0; sp < diff_spacer_before; ++sp) {
+      VisualLine spacer_vl = {line_index, diff_removed_count + sp};
+      spacer_vl.line_number_position = {m_layout_metrics_.line_number_margin, start_y};
+      spacer_vl.kind = VisualLineKind::DIFF_SPACER;
+      spacer_vl.owns_gutter_semantics = false;
+      spacer_vl.line_number = -1;
+      spacer_vl.secondary_line_number = -1;
+      spacer_vl.interaction_position = {line_index, 0};
+      out_visual_lines.push_back(std::move(spacer_vl));
+      start_y += line_height;
+    }
 
+    const size_t diff_prefix_count = diff_removed_count + diff_spacer_before;
     const float codelens_start_y = start_y;
     const Vector<CodeLensItem>& line_codelens_items = m_document_->getDecorations().getLineCodeLens(line_index);
     const bool has_codelens = !line_codelens_items.empty();
@@ -1253,7 +1512,7 @@ namespace huxerui::codeeditor {
 
     // Build content lines first so CodeLens anchors can reuse current visual-column geometry.
     Vector<VisualLine> content_visual_lines;
-    const size_t prefix_line_count = diff_removed_count + (has_codelens ? 1 : 0);
+    const size_t prefix_line_count = diff_prefix_count + (has_codelens ? 1 : 0);
     if (m_wrap_mode_ == WrapMode::NONE) {
       VisualLine visual_line = {line_index, prefix_line_count};
       visual_line.line_number_position = {m_layout_metrics_.line_number_margin, start_y};
@@ -1302,7 +1561,7 @@ namespace huxerui::codeeditor {
         return has_line_end ? line_end_x : 0.0f;
       };
 
-      VisualLine codelens_vl = {line_index, diff_removed_count};
+      VisualLine codelens_vl = {line_index, diff_prefix_count};
       codelens_vl.line_number_position = {m_layout_metrics_.line_number_margin, codelens_start_y};
       codelens_vl.kind = VisualLineKind::CODELENS;
       codelens_vl.interaction_position = {line_index, 0};
@@ -1413,6 +1672,29 @@ namespace huxerui::codeeditor {
             out_visual_lines.push_back(std::move(wl));
           }
         }
+      }
+    }
+
+    // Trailing removed lines or side-by-side spacers anchored after the last logical line.
+    if (m_diff_state_ != nullptr && m_document_ != nullptr && line_index + 1 == m_document_->getLineCount()) {
+      for (const auto& entry : m_diff_state_->removed_after_last_line) {
+        const size_t wrap_idx = out_visual_lines.size();
+        const float row_y = base_start_y + static_cast<float>(wrap_idx) * line_height;
+        VisualLine diff_vl;
+        buildRemovedDiffVisualLine(line_index, wrap_idx, row_y, entry, diff_vl);
+        out_visual_lines.push_back(std::move(diff_vl));
+      }
+      for (size_t sp = 0; sp < m_diff_state_->spacers_after_last_line; ++sp) {
+        const size_t wrap_idx = out_visual_lines.size();
+        const float row_y = base_start_y + static_cast<float>(wrap_idx) * line_height;
+        VisualLine spacer_vl = {line_index, wrap_idx};
+        spacer_vl.line_number_position = {m_layout_metrics_.line_number_margin, row_y};
+        spacer_vl.kind = VisualLineKind::DIFF_SPACER;
+        spacer_vl.owns_gutter_semantics = false;
+        spacer_vl.line_number = -1;
+        spacer_vl.secondary_line_number = -1;
+        spacer_vl.interaction_position = {line_index, 0};
+        out_visual_lines.push_back(std::move(spacer_vl));
       }
     }
   }
@@ -1761,15 +2043,47 @@ namespace huxerui::codeeditor {
   }
 
   void TextLayout::finalizeVisualLineRuns(VisualLine& visual_line, const VisualRunInput& input) {
-    const EditorRenderColors& colors = input.colors;
+    static const CoreRenderStyles kEmptyStyles{};
+    const CoreRenderStyles& colors = input.styles != nullptr ? *input.styles : kEmptyStyles;
 
     if (visual_line.kind == VisualLineKind::DIFF_REMOVED) {
       visual_line.line_background_color = colors.diff_removed_line_background;
       visual_line.gutter_background_color = colors.diff_removed_gutter_background;
-    } else if (m_diff_state_ != nullptr && visual_line.kind == VisualLineKind::CONTENT &&
-               m_diff_state_->added_lines.contains(visual_line.logical_line)) {
-      visual_line.line_background_color = colors.diff_added_line_background;
-      visual_line.gutter_background_color = colors.diff_added_gutter_background;
+      for (VisualRun& run : visual_line.runs) {
+        if (run.color_value != 0) {
+          if (colors.diff_removed_word.background_color != 0) {
+            run.style.background_color = colors.diff_removed_word.background_color;
+          }
+          if (colors.diff_removed_word.foreground_color != 0) {
+            run.style.color = colors.diff_removed_word.foreground_color;
+          }
+          run.color_value = 0;
+        }
+      }
+    } else if (m_diff_state_ != nullptr && visual_line.kind == VisualLineKind::CONTENT) {
+      if (const auto st_it = m_diff_state_->line_status.find(visual_line.logical_line);
+          st_it != m_diff_state_->line_status.end()) {
+        switch (st_it->second) {
+        case DiffLineStatus::ADDED:
+          visual_line.line_background_color = colors.diff_added_line_background;
+          visual_line.gutter_background_color = colors.diff_added_gutter_background;
+          break;
+        case DiffLineStatus::REMOVED:
+          visual_line.line_background_color = colors.diff_removed_line_background;
+          visual_line.gutter_background_color = colors.diff_removed_gutter_background;
+          break;
+        case DiffLineStatus::MODIFIED:
+          visual_line.line_background_color = colors.diff_modified_line_background != 0
+              ? colors.diff_modified_line_background
+              : colors.diff_added_line_background;
+          visual_line.gutter_background_color = colors.diff_modified_gutter_background != 0
+              ? colors.diff_modified_gutter_background
+              : colors.diff_added_gutter_background;
+          break;
+        case DiffLineStatus::UNCHANGED:
+          break;
+        }
+      }
     }
 
     Vector<VisualRun> runs;
@@ -2147,7 +2461,7 @@ namespace huxerui::codeeditor {
           // Wrap to next line
           out_lines.push_back(std::move(current_line));
           ++wrap_index;
-          float new_y = start_y + wrap_index * line_height;
+          float new_y = start_y + static_cast<float>(wrap_index - wrap_index_offset) * line_height;
           current_line = {line_index, wrap_index};
           current_line.line_number_position = {m_layout_metrics_.line_number_margin, new_y};
           current_line.kind = VisualLineKind::CONTENT;
@@ -2233,7 +2547,7 @@ namespace huxerui::codeeditor {
           // Wrap to next line
           out_lines.push_back(std::move(current_line));
           ++wrap_index;
-          float new_y = start_y + wrap_index * line_height;
+          float new_y = start_y + static_cast<float>(wrap_index - wrap_index_offset) * line_height;
           current_line = {line_index, wrap_index};
           current_line.line_number_position = {m_layout_metrics_.line_number_margin, new_y};
           current_line.kind = VisualLineKind::CONTENT;
@@ -2393,6 +2707,9 @@ namespace huxerui::codeeditor {
 
   float TextLayout::computeLineNumberWidth() const {
     size_t line_count = std::max(static_cast<size_t>(1), m_document_->getLogicalLines().size());
+    if (m_diff_state_ != nullptr && m_diff_state_->show_dual_line_numbers) {
+      line_count = std::max(line_count, m_diff_state_->diff_result.original_line_count);
+    }
     uint32_t line_number_bits = static_cast<uint32_t>(std::log10(line_count) + 1 + 1e-10);
     if (m_is_monospace_) {
       return m_number_width_ * line_number_bits;
@@ -2487,7 +2804,7 @@ namespace huxerui::codeeditor {
       size_t lo = 0, hi = size;
       while (lo < hi) {
         size_t mid = lo + (hi - lo) / 2;
-        float h = (logical_lines[mid].height >= 0) ? logical_lines[mid].height : default_height;
+        float h = estimateLogicalLineHeight(mid);
         float line_bottom = m_line_prefix_y_[mid] + h;
         if (line_bottom <= abs_y) {
           lo = mid + 1;
@@ -2501,8 +2818,10 @@ namespace huxerui::codeeditor {
     // Layout hit line exactly (ensure later visual_lines data is valid)
     layoutLine(hit_line, logical_lines[hit_line]);
 
-    // Skip fold-hidden lines: search backward for nearest visible line
-    while (hit_line < size && logical_lines[hit_line].is_fold_hidden) {
+    // Skip fold-hidden or diff-collapsed-hidden lines: search backward for nearest visible line
+    while (hit_line < size &&
+           (logical_lines[hit_line].is_fold_hidden ||
+            (m_diff_state_ != nullptr && m_diff_state_->isLineCollapsedHidden(hit_line)))) {
       if (hit_line == 0) break;
       --hit_line;
     }
@@ -2617,7 +2936,8 @@ namespace huxerui::codeeditor {
     size_t line = logical_line;
     while (line > 0) {
       --line;
-      if (!logical_lines[line].is_fold_hidden) {
+      if (!logical_lines[line].is_fold_hidden &&
+          !(m_diff_state_ != nullptr && m_diff_state_->isLineCollapsedHidden(line))) {
         return {line, m_document_->getLineColumns(line)};
       }
     }

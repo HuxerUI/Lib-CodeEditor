@@ -97,6 +97,10 @@ namespace huxerui::codeeditor {
     CODELENS = 2,
     /// Removed line shown inline during diff view
     DIFF_REMOVED = 3,
+    /// Virtual blank spacer row used to align side-by-side hunks in AlignedSpacers mode
+    DIFF_SPACER = 4,
+    /// Clickable banner representing a collapsed unchanged diff region
+    DIFF_COLLAPSED = 5,
   };
 
   /// Pointer cursor hint for desktop platforms
@@ -122,6 +126,16 @@ namespace huxerui::codeeditor {
     bool owns_gutter_semantics{false};
     /// Display line number (1-based) when owns_gutter_semantics is true, or -1 if omitted
     int32_t line_number{-1};
+    /// Secondary (original) 1-based line number shown in unified dual-line-number diff mode, or -1 if omitted
+    int32_t secondary_line_number{-1};
+    /// Optional diff gutter marker ('+', '-', '~', or '\0')
+    char diff_gutter_marker{'\0'};
+    /// Owning diff hunk index when part of a diff hunk, or -1
+    int32_t diff_hunk_index{-1};
+    /// Collapsed diff region ID for DIFF_COLLAPSED lines, or -1
+    int32_t diff_region_id{-1};
+    /// Original logical line index for DIFF_REMOVED lines, or -1
+    int32_t diff_original_line{-1};
     /// Optional full-row background tint (ARGB, e.g. inline diff added/removed)
     int32_t line_background_color{0};
     /// Optional gutter background tint (ARGB, e.g. inline diff added/removed)
@@ -221,6 +235,9 @@ namespace huxerui::codeeditor {
     DIAGNOSTIC_WARNING = 11,
     DIAGNOSTIC_INFO = 12,
     DIAGNOSTIC_HINT = 13,
+    DIFF_ADDED_WORD = 14,
+    DIFF_REMOVED_WORD = 15,
+    DIFF_MODIFIED_WORD = 16,
   };
 
   /// Fully resolved range effect item for platform renderers.
@@ -242,6 +259,16 @@ namespace huxerui::codeeditor {
     Rect track;
     /// Scrollbar thumb rectangle
     Rect thumb;
+  };
+
+  /// Overview marker painted along the vertical scrollbar track (e.g. diff hunk indicators)
+  struct ScrollbarMarker {
+    /// Normalized start position along the scrollbar track in [0, 1]
+    float normalized_start{0};
+    /// Normalized height along the scrollbar track in [0, 1]
+    float normalized_height{0};
+    /// Marker ARGB color
+    int32_t color{0};
   };
 
   /// Editor render model
@@ -280,8 +307,18 @@ namespace huxerui::codeeditor {
     Vector<FoldMarkerRenderItem> fold_markers;
     /// Vertical scrollbar render model
     ScrollbarModel vertical_scrollbar;
+    /// Overview markers painted along the vertical scrollbar track
+    Vector<ScrollbarMarker> vertical_scrollbar_markers;
     /// Horizontal scrollbar render model
     ScrollbarModel horizontal_scrollbar;
+    /// Whether dual line numbers (original | modified) are active in the gutter
+    bool dual_line_numbers{false};
+    /// Measured width of the primary/secondary line-number column
+    float line_number_column_width{0};
+    /// Width reserved for the secondary line-number column (0 when inactive)
+    float secondary_line_number_width{0};
+    /// Width reserved for diff gutter markers ('+' / '-' / '~')
+    float diff_marker_width{0};
     /// Whether gutter stays fixed during horizontal scroll
     bool gutter_sticky{true};
     /// Whether gutter area is visible
@@ -307,7 +344,12 @@ namespace huxerui::codeeditor {
       gutter_icons.clear();
       fold_markers.clear();
       vertical_scrollbar = {};
+      vertical_scrollbar_markers.clear();
       horizontal_scrollbar = {};
+      dual_line_numbers = false;
+      line_number_column_width = 0;
+      secondary_line_number_width = 0;
+      diff_marker_width = 0;
       gutter_sticky = true;
       gutter_visible = true;
       pointer_cursor_type = PointerCursorType::TEXT;
@@ -330,6 +372,10 @@ namespace huxerui::codeeditor {
     float line_number_margin{10};
     /// Line number width
     float line_number_width{10};
+    /// Extra secondary line-number column width in unified dual-line-number diff mode (0 when disabled)
+    float secondary_line_number_width{0};
+    /// Width reserved for diff gutter markers ('+' / '-' / '~') when enabled
+    float diff_marker_width{0};
     /// Extra horizontal padding between gutter split and text rendering start
     float content_start_padding{0};
     /// Maximum gutter icon count (icon width = line height, reserve fixed space; 0 = no reserve)
@@ -372,7 +418,8 @@ namespace huxerui::codeeditor {
     float gutterWidth() const {
       if (!gutter_visible) return 0;
       float icon_area = (max_gutter_icons > 0) ? (font_height * max_gutter_icons) : 0;
-      return line_number_margin + line_number_width + icon_area + foldArrowAreaWidth() + line_number_margin;
+      return line_number_margin + secondary_line_number_width + line_number_width + diff_marker_width +
+             icon_area + foldArrowAreaWidth() + line_number_margin;
     }
 
     /// Compute content text area x (gutter split + extra content start padding)
