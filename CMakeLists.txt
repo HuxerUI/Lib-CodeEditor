@@ -10,9 +10,6 @@ endif ()
 project(codeeditor VERSION 0.1.0 LANGUAGES NONE)
 
 include("${CMAKE_CURRENT_SOURCE_DIR}/HuxerUIProject.cmake")
-if (HUXERUI_PROJECT_PLAN_ONLY)
-    return()
-endif ()
 
 file(GLOB_RECURSE CODEEDITOR_UI_SOURCE_FILES CONFIGURE_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/src/codeeditor/*.cpp"
@@ -23,6 +20,9 @@ file(GLOB_RECURSE CODEEDITOR_UI_SOURCE_FILES CONFIGURE_DEPENDS
 huxerui_add_library(codeeditor
         SOURCES
             ${CODEEDITOR_UI_SOURCE_FILES}
+        PUBLIC_INCLUDES
+            "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
+            "$<INSTALL_INTERFACE:include>"
 )
 
 add_library(HuxerUI::CodeEditor ALIAS codeeditor)
@@ -60,13 +60,7 @@ endif ()
 
 target_sources(codeeditor PRIVATE $<TARGET_OBJECTS:codeeditor_core>)
 target_compile_features(codeeditor PUBLIC cxx_std_20)
-target_include_directories(codeeditor
-        PUBLIC
-            "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
-            "$<INSTALL_INTERFACE:include>"
-        PRIVATE
-            "${CMAKE_CURRENT_SOURCE_DIR}/src"
-)
+target_include_directories(codeeditor PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 
 if (WIN32)
     target_compile_definitions(codeeditor PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
@@ -100,7 +94,15 @@ if (HUXERUI_CODEEDITOR_BUILD_TESTS OR HUXERUI_CODEEDITOR_BUILD_BENCHMARKS)
     add_library(Catch2::Catch2 ALIAS codeeditor_catch2)
 
     if (NOT TARGET HuxerUI::testing)
-        find_package(HuxerUI 0.4 CONFIG REQUIRED COMPONENTS testing)
+        if (HUXERUI_HOME)
+            find_package(HuxerUI CONFIG REQUIRED COMPONENTS testing
+                    PATHS "${HUXERUI_HOME}"
+                    NO_DEFAULT_PATH
+                    NO_CMAKE_FIND_ROOT_PATH
+            )
+        else ()
+            find_package(HuxerUI CONFIG REQUIRED COMPONENTS testing)
+        endif ()
     endif ()
 endif ()
 

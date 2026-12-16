@@ -23,6 +23,10 @@ endif ()
 
 if (NOT HUXERUI_LIBRARY_GRAPH_ONLY)
     enable_language(CXX)
+    if ((APPLE AND NOT IOS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/platform/macos/src")
+            OR (IOS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/platform/ios/src"))
+        enable_language(OBJCXX)
+    endif ()
 endif ()
 
 if (NOT TARGET HuxerUI::huxerui AND NOT TARGET HuxerUI::huxerui_static)
@@ -35,12 +39,12 @@ if (NOT TARGET HuxerUI::huxerui AND NOT TARGET HuxerUI::huxerui_static)
         set(HUXERUI_BUILD_STATIC ON CACHE BOOL "" FORCE)
         add_subdirectory("${HUXERUI_HOME}" "${CMAKE_BINARY_DIR}/huxerui-sdk" EXCLUDE_FROM_ALL)
     elseif (HUXERUI_HOME)
-        find_package(HuxerUI 0.4 CONFIG REQUIRED
+        find_package(HuxerUI CONFIG REQUIRED
                 PATHS "${HUXERUI_HOME}"
                 NO_DEFAULT_PATH
                 NO_CMAKE_FIND_ROOT_PATH
         )
     else ()
-        find_package(HuxerUI 0.4 CONFIG REQUIRED)
+        find_package(HuxerUI CONFIG REQUIRED)
     endif ()
 endif ()
