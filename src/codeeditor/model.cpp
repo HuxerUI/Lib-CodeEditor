@@ -96,8 +96,13 @@ ScrollbarConfig EditorSettings::DefaultScrollbarConfig() {
         .fade_duration_ms = 300,
     };
   }
+  // Desktop default keeps a 12px track (+2px thumb hit padding) so the inner hit zone
+  // stays clear of Windows custom-chrome resize borders (~6-8px) while DrawScrollbar
+  // insets the painted thumb visually by 2px on each cross-axis side.
   return {
-      .thickness = 6.0F,
+      .thickness = 12.0F,
+      .min_thumb = 32.0F,
+      .thumb_hit_padding = 2.0F,
       .mode = ScrollbarMode::ALWAYS,
       .thumb_draggable = true,
       .track_tap_mode = ScrollbarTrackTapMode::JUMP,

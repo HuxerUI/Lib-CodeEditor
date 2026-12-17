@@ -2378,10 +2378,10 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     }
 
     if (model.vertical_scrollbar.visible) {
-      DrawScrollbar(paint, model.vertical_scrollbar, &model.vertical_scrollbar_markers);
+      DrawScrollbar(paint, model.vertical_scrollbar, &model.vertical_scrollbar_markers, true);
     }
     if (model.horizontal_scrollbar.visible) {
-      DrawScrollbar(paint, model.horizontal_scrollbar, nullptr);
+      DrawScrollbar(paint, model.horizontal_scrollbar, nullptr, false);
     }
   }
 
@@ -2406,7 +2406,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
   }
 
   void DrawScrollbar(PaintContext& paint, const ScrollbarModel& bar,
-                     const Vector<ScrollbarMarker>* markers) {
+                     const Vector<ScrollbarMarker>* markers, bool vertical) {
     const Rect& thumb = bar.thumb;
     if (thumb.width <= 0.0F || thumb.height <= 0.0F) {
       return;
@@ -2426,8 +2426,23 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
         }
       }
     }
-    paint.DrawRect(thumb, fade(bar.thumb_active ? theme_.scrollbar_thumb_active_color : theme_.scrollbar_thumb_color),
-                   CornerRadii(4.0F));
+    // Inset the painted thumb inside wider desktop tracks (e.g. 12px track -> 8px thumb) so the
+    // bar looks slim while the full track keeps a generous hit target clear of window borders.
+    Rect visual_thumb = thumb;
+    const float cross_extent = vertical ? thumb.width : thumb.height;
+    if (cross_extent >= 10.0F) {
+      constexpr float kCrossInset = 2.0F;
+      if (vertical) {
+        visual_thumb.x += kCrossInset;
+        visual_thumb.width -= kCrossInset * 2.0F;
+      } else {
+        visual_thumb.y += kCrossInset;
+        visual_thumb.height -= kCrossInset * 2.0F;
+      }
+    }
+    const float radius = std::min(4.0F, (vertical ? visual_thumb.width : visual_thumb.height) * 0.5F);
+    paint.DrawRect(visual_thumb, fade(bar.thumb_active ? theme_.scrollbar_thumb_active_color : theme_.scrollbar_thumb_color),
+                   CornerRadii(radius));
   }
 
   void DrawRun(PaintContext& paint, const VisualRun& run) {
