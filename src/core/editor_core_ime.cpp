@@ -2470,20 +2470,54 @@ namespace huxerui::codeeditor {
     TextPosition end = selection.end;
     for (size_t index = 0; index < before_length; ++index) {
       if (start.column > 0) {
-        const U16String& line = m_document_->getLineU16TextRef(start.line);
-        start.column = text_unit == ImeTextUnit::UNICODE_CODE_POINT
-                           ? UnicodeUtil::prevCodePointColumn(line, start.column)
-                           : start.column - 1;
+        const size_t line_cols = m_document_->getLineColumns(start.line);
+        if (text_unit == ImeTextUnit::UNICODE_CODE_POINT) {
+          if (line_cols > TextLayout::kLongLineColumnThreshold) {
+            // Inspect only the 2 UTF-16 code units before the caret to avoid decoding ultra-long lines.
+            const size_t safe_col = std::min(start.column, line_cols);
+            if (safe_col >= 2) {
+              const U16String pair = m_document_->getLineSliceU16(start.line, safe_col - 2, 2);
+              start.column = (pair.size() == 2 && UnicodeUtil::isLeadSurrogate(pair[0])
+                              && UnicodeUtil::isTrailSurrogate(pair[1]))
+                                 ? (safe_col - 2)
+                                 : (safe_col - 1);
+            } else {
+              start.column = 0;
+            }
+          } else {
+            const U16String& line = m_document_->getLineU16TextRef(start.line);
+            start.column = UnicodeUtil::prevCodePointColumn(line, start.column);
+          }
+        } else {
+          --start.column;
+        }
       } else if (start.line > 0) {
         --start.line;
         start.column = m_document_->getLineColumns(start.line);
       }
     }
     for (size_t index = 0; index < after_length; ++index) {
-      const U16String& line = m_document_->getLineU16TextRef(end.line);
-      if (end.column < line.size()) {
-        end.column = text_unit == ImeTextUnit::UNICODE_CODE_POINT ? UnicodeUtil::nextCodePointColumn(line, end.column)
-                                                                  : end.column + 1;
+      const size_t line_cols = m_document_->getLineColumns(end.line);
+      if (end.column < line_cols) {
+        if (text_unit == ImeTextUnit::UNICODE_CODE_POINT) {
+          if (line_cols > TextLayout::kLongLineColumnThreshold) {
+            const size_t safe_col = std::min(end.column, line_cols);
+            if (safe_col + 1 < line_cols) {
+              const U16String pair = m_document_->getLineSliceU16(end.line, safe_col, 2);
+              end.column = (pair.size() == 2 && UnicodeUtil::isLeadSurrogate(pair[0])
+                            && UnicodeUtil::isTrailSurrogate(pair[1]))
+                               ? (safe_col + 2)
+                               : (safe_col + 1);
+            } else {
+              end.column = line_cols;
+            }
+          } else {
+            const U16String& line = m_document_->getLineU16TextRef(end.line);
+            end.column = UnicodeUtil::nextCodePointColumn(line, end.column);
+          }
+        } else {
+          ++end.column;
+        }
       } else if (end.line + 1 < m_document_->getLineCount()) {
         ++end.line;
         end.column = 0;

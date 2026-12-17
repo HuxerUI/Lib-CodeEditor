@@ -144,26 +144,43 @@ namespace huxerui::codeeditor {
   /// All VisualLine::line_number_position.y values are stored relative to line start (0, line_height, ...).
   struct CachedLineLayout {
     Vector<VisualLine> visual_lines;
+    /// Maximum visual width measured for this logical line (used for horizontal scroll bounds).
     double measured_width{0.0};
+    /// Total visual rows occupied by this logical line (including prefix rows and wrapped rows).
     uint32_t visual_rows{1};
+    /// True when the line exceeds kLongLineColumnThreshold and uses windowed/chunked layout.
     bool is_long_line{false};
+    /// True when an ultra-long line uses fixed-column virtual soft-wrap instead of horizontal slicing.
     bool is_virtual_wrap{false};
+    /// Cached UTF-16 column count of the full logical line when is_long_line is true.
     size_t total_columns{0};
+    /// Inclusive start / exclusive end UTF-16 columns cached in NONE-wrap horizontal window mode.
     size_t window_start_col{0};
     size_t window_end_col{0};
+    /// Estimated pixel X offset of window_start_col from line start in NONE-wrap horizontal window mode.
     double window_base_x{0.0};
+    /// Fixed UTF-16 columns per virtual wrapped row (derived from viewport width / char_advance).
     size_t wrap_chunk_cols{0};
+    /// Inclusive chunk index range currently materialized in visual_lines (after wrap_prefix_rows).
     size_t wrap_first_chunk{0};
     size_t wrap_last_chunk{0};
+    /// Leading non-content rows (diff removed/spacer/CodeLens) stored before virtual wrap chunks.
     size_t wrap_prefix_rows{0};
+    /// Reference monospace advance used to estimate horizontal/virtual-wrap column mapping.
     float char_advance{8.0f};
   };
 
   /// Text layout engine
   class TextLayout {
   public:
+    /// Maximum number of logical lines kept in the hot-line LRU layout cache.
     static constexpr size_t kLayoutCacheCapacity = 2048;
+    /// Maximum entries kept in the text-run width measurement cache.
     static constexpr size_t kMaxTextWidthEntries = 32768;
+    /// UTF-16 column threshold above which a logical line switches from full-line UTF-16
+    /// materialization to O(viewport) windowed slicing (NONE mode) or virtual chunked soft-wrap
+    /// (wrap modes). Shared across layout, word selection, cursor clamping, and IME paths to
+    /// prevent multi-megabyte single lines (e.g. minified JSON/JS) from stalling or OOMing.
     static constexpr size_t kLongLineColumnThreshold = 4096;
 
     // --- Configuration ---
@@ -290,7 +307,7 @@ namespace huxerui::codeeditor {
       size_t visible_end{0};
     };
 
-    const CachedLineLayout* findCachedLine_(size_t line);
+    CachedLineLayout* findCachedLine_(size_t line);
 
     CachedLineLayout& storeCachedLine_(size_t line, CachedLineLayout&& entry);
 
@@ -302,13 +319,19 @@ namespace huxerui::codeeditor {
 
     void observeLineWidth_(size_t line, double width);
 
+    /// Compute fixed UTF-16 columns per virtual wrap chunk for ultra-long lines under current viewport/metrics.
+    size_t computeVirtualWrapChunkCols_() const;
+
     uint32_t estimateDefaultVisualRows_(size_t line) const;
 
     bool isLineHidden_(size_t line) const;
 
     bool isCachedLongLineWindowValid_(const CachedLineLayout& cached, size_t line) const;
 
-    void layoutLongLine_(size_t index, size_t total_cols, CachedLineLayout& out_cached);
+    /// Materialize only the overscanned viewport slice/chunks of an ultra-long line (> kLongLineColumnThreshold).
+    /// When prev_cached is supplied with matching virtual-wrap geometry, overlapping chunks are moved in place.
+    void layoutLongLine_(size_t index, size_t total_cols, CachedLineLayout& out_cached,
+                         CachedLineLayout* prev_cached = nullptr);
 
     float measureWidth(const U16String& text, int32_t font_style = FONT_STYLE_NORMAL);
 
@@ -400,6 +423,8 @@ namespace huxerui::codeeditor {
 
     // Run-length visual-row height tree (exact integer rows -> double Y).
     LineHeightTree m_height_tree_;
+    // Lines known to exceed kLongLineColumnThreshold so syncNonDefaultRows_() stays O(1) on 1M-line docs.
+    HashSet<size_t> m_known_long_lines_;
 
     // Bounded reference-stable LRU cache of laid-out logical lines.
     std::list<std::pair<size_t, CachedLineLayout>> m_layout_lru_;

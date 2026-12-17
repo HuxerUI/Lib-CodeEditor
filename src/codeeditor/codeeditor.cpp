@@ -1758,20 +1758,24 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
       const auto line = run.source_line == kVisualRunOwnerLine ? row->logical_line : run.source_line;
       if (point.x < run.x) return {{TextPosition{line, run.column}, CaretAffinity::DOWNSTREAM}};
       if (point.x <= run.x + run.width) {
-        const auto& text = document_->getLineU16TextRef(line);
+        const std::size_t line_cols = document_->getLineColumns(line);
         std::size_t start = run.column;
-        std::size_t end = std::min(text.size(), run.column + run.length);
+        std::size_t end = std::min(line_cols, run.column + run.length);
         while (start < end) {
           const auto mid = start + (end - start) / 2;
           if (RunBoundaryX(run, line, mid) < point.x) start = mid + 1;
           else end = mid;
         }
-        if (start > run.column && start <= text.size()) {
+        if (start > run.column && start <= line_cols) {
           const auto before = RunBoundaryX(run, line, start - 1);
           const auto after = RunBoundaryX(run, line, start);
           if (point.x - before < after - point.x) --start;
         }
-        if (start < text.size() && text[start] >= 0xDC00 && text[start] <= 0xDFFF && start != 0) --start;
+        if (start > 0 && start < line_cols) {
+          // Inspect only the single UTF-16 code unit at `start` to snap off a trailing surrogate without full-line decode.
+          const U16String unit = document_->getLineSliceU16(line, start, 1);
+          if (!unit.empty() && unit[0] >= 0xDC00 && unit[0] <= 0xDFFF) --start;
+        }
         const auto affinity = start == run.column + run.length ? CaretAffinity::UPSTREAM : CaretAffinity::DOWNSTREAM;
         return {{TextPosition{line, start}, affinity}};
       }

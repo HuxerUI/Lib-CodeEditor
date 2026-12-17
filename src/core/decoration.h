@@ -40,6 +40,16 @@ struct LineLayoutDecorations {
 struct CollapsedFoldInterval {
   size_t hidden_start{0};
   size_t hidden_end{0};
+
+  bool operator==(const CollapsedFoldInterval&) const = default;
+};
+
+/// Describes what changed during `Decorations::setFoldRegions`.
+struct FoldRegionsChange {
+  /// True if the normalized fold region set changed (affects gutter arrows / redraw).
+  bool regions_changed{false};
+  /// True if the effective set of collapsed hidden intervals changed (requires height-tree resync).
+  bool collapsed_changed{false};
 };
 
 class Decorations {
@@ -47,6 +57,12 @@ class Decorations {
   // --- Layout aggregation ---
 
   LineLayoutDecorations getLineLayoutDecorations(size_t line) const;
+
+  /// Aggregate and clip layout decorations intersecting `[col_start, col_end)`.
+  /// Point decorations (inlay hints / phantom texts) at `col_end` are included only when
+  /// `include_end_points` is true (used for the last slice/chunk so boundary points are not duplicated).
+  LineLayoutDecorations getLineLayoutDecorationsInRange(size_t line, size_t col_start, size_t col_end,
+                                                        bool include_end_points = true) const;
 
   // --- Highlight spans ---
 
@@ -56,13 +72,18 @@ class Decorations {
 
   Vector<StyleSpan> getMergedLineSpans(size_t line) const;
 
+  /// Merge highlight layers strictly within `[col_start, col_end)` while preserving exact layer precedence.
+  Vector<StyleSpan> getMergedLineSpansInRange(size_t line, size_t col_start, size_t col_end) const;
+
   template <typename Fn>
   void forEachLayerSpan(SpanLayer layer, Fn&& fn) const {
     const size_t idx = static_cast<size_t>(layer);
     if (idx >= kSpanLayerCount) {
       return;
     }
-    m_layer_spans_[idx].forEach(std::forward<Fn>(fn));
+    m_layer_spans_[idx].forEach([&fn](size_t line, const SpanLineEntry& entry) {
+      fn(line, entry.spans);
+    });
   }
 
   void clearHighlights(SpanLayer layer);
@@ -146,7 +167,7 @@ class Decorations {
 
   // --- Code folding ---
 
-  void setFoldRegions(Vector<FoldRegion>&& regions);
+  FoldRegionsChange setFoldRegions(Vector<FoldRegion>&& regions);
 
   bool foldAt(size_t line);
 
@@ -203,9 +224,23 @@ class Decorations {
   void adjustForEdit(const TextRange& old_range, const TextPosition& new_end);
 
  private:
+  /// Per-line highlight layer payload paired with precomputed indexing hints.
+  struct SpanLineEntry {
+    /// Spans stored in exact caller order so getLineSpans() / tie-breaking remain stable.
+    Vector<StyleSpan> spans;
+    /// Maximum span.length on this line; lets sorted range queries lower_bound at (col_start - max_length).
+    uint32_t max_length{0};
+    /// True if spans are ordered by non-decreasing column (enables binary search + early exit).
+    bool is_sorted{true};
+    /// True if spans are sorted and pairwise non-overlapping (enables O(K) k-way cursor merge).
+    bool is_non_overlapping{true};
+  };
+
+  Vector<StyleSpan> mergeLineSpans_(size_t line, bool clip_range, uint64_t col_start, uint64_t col_end) const;
+
   void rebuildFoldIndices_();
 
-  std::array<SparseLineTree<Vector<StyleSpan>>, kSpanLayerCount> m_layer_spans_;
+  std::array<SparseLineTree<SpanLineEntry>, kSpanLayerCount> m_layer_spans_;
   SparseLineTree<Vector<InlayHint>> m_inlay_hints_;
   SparseLineTree<Vector<PhantomText>> m_phantom_texts_;
   SparseLineTree<Vector<GutterIcon>> m_gutter_icons_;

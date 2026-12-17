@@ -755,6 +755,42 @@ TEST_CASE("Quantify 1,000,000-line baseline performance and memory", "[.large-fi
       }
     });
 
+    // Populate dual-layer spans (4,700 SYNTAX + 700 OVERLAY across cols 0..16384, matching SweetLine v2 + brackets)
+    ce::Vector<ce::StyleSpan> syntax_spans;
+    syntax_spans.reserve(4700);
+    for (uint32_t c = 0; c < 16'384 && syntax_spans.size() < 4700; c += 3) {
+      syntax_spans.push_back({c, 2, (c % 9 == 0) ? 1U : 2U});
+    }
+    ce::Vector<ce::StyleSpan> overlay_spans;
+    overlay_spans.reserve(700);
+    for (uint32_t c = 0; c < 16'384 && overlay_spans.size() < 700; c += 23) {
+      overlay_spans.push_back({c, 1, 3});
+    }
+    editor.registerTextStyle(1, {static_cast<int32_t>(0xFF569CD6U), 0, ce::FONT_STYLE_NORMAL});
+    editor.registerTextStyle(2, {static_cast<int32_t>(0xFFCE9178U), 0, ce::FONT_STYLE_NORMAL});
+    editor.registerTextStyle(3, {static_cast<int32_t>(0xFFFFD700U), 0, ce::FONT_STYLE_BOLD});
+    editor.setLineSpans(0, ce::SpanLayer::SYNTAX, std::move(syntax_spans));
+    editor.setLineSpans(0, ce::SpanLayer::OVERLAY, std::move(overlay_spans));
+
+    editor.setScroll(0.0, 0.0);
+    const double first_frame_wrap_spans_ms = MeasureMs([&] {
+      editor.buildRenderModel(model);
+    });
+
+    const double wrap_spans_scroll_top_ms = MeasureMs([&] {
+      for (int i = 1; i <= kWrapScrolls; ++i) {
+        editor.setScroll(0.0, static_cast<double>(i) * 400.0);
+        editor.buildRenderModel(model);
+      }
+    });
+
+    const double wrap_spans_scroll_mid_ms = MeasureMs([&] {
+      for (int i = 1; i <= kWrapScrolls; ++i) {
+        editor.setScroll(0.0, 200'000.0 + static_cast<double>(i) * 400.0);
+        editor.buildRenderModel(model);
+      }
+    });
+
     std::printf("  10 MB single-line load (%.2f MB)        : %8.2f ms | mem_delta = +%6.2f MB\n",
                 static_cast<double>(json.size()) / (1024.0 * 1024.0), load_ms, mem_after - mem_before);
     std::printf("  WrapMode::NONE first frame              : %8.3f ms (lines=%zu)\n",
@@ -766,6 +802,9 @@ TEST_CASE("Quantify 1,000,000-line baseline performance and memory", "[.large-fi
                 first_frame_wrap_ms, model.lines.size());
     std::printf("  WrapMode::CHAR_BREAK scroll @y=200k     : avg = %7.3f ms/frame (x%d)\n",
                 wrap_scroll_ms / kWrapScrolls, kWrapScrolls);
+    std::printf("  WrapMode::CHAR_BREAK w/ 2-layer spans   : first = %6.3f ms | @top = %6.3f ms | @y=200k = %6.3f ms\n",
+                first_frame_wrap_spans_ms, wrap_spans_scroll_top_ms / kWrapScrolls,
+                wrap_spans_scroll_mid_ms / kWrapScrolls);
     std::fflush(stdout);
   }
 

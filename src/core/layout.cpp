@@ -31,6 +31,7 @@ namespace huxerui::codeeditor {
   void TextLayout::loadDocument(const SharedPtr<CoreDocument>& document) {
     m_document_ = document;
     clearLayoutCache_();
+    m_known_long_lines_.clear();
     m_max_line_width_ = 0.0;
     m_max_width_line_ = SIZE_MAX;
     m_max_width_dirty_ = false;
@@ -61,14 +62,17 @@ namespace huxerui::codeeditor {
   }
 
   void TextLayout::setViewport(const Size& viewport) {
-    if (m_viewport_.width != viewport.width) {
+    const bool width_changed = (m_viewport_.width != viewport.width);
+    // Update m_viewport_ before invalidating so syncNonDefaultRows_() computes virtual-wrap
+    // heights against the new viewport width rather than the previous one.
+    m_viewport_ = viewport;
+    if (width_changed) {
       if (m_wrap_mode_ != WrapMode::NONE) {
         invalidateAllLines(true);
       } else {
         clearLayoutCache_();
       }
     }
-    m_viewport_ = viewport;
   }
 
   void TextLayout::setViewState(const ViewState& view_state) {
@@ -101,7 +105,7 @@ namespace huxerui::codeeditor {
     return m_tab_size_;
   }
 
-  const CachedLineLayout* TextLayout::findCachedLine_(size_t line) {
+  CachedLineLayout* TextLayout::findCachedLine_(size_t line) {
     auto it = m_layout_index_.find(line);
     if (it == m_layout_index_.end()) {
       return nullptr;
@@ -140,6 +144,16 @@ namespace huxerui::codeeditor {
            || (m_diff_state_ != nullptr && m_diff_state_->isLineCollapsedHidden(line));
   }
 
+  size_t TextLayout::computeVirtualWrapChunkCols_() const {
+    const float char_adv = std::max(1.0f, m_number_width_ > 0.0f ? m_number_width_ : 8.0f);
+    LayoutMetrics metrics = m_layout_metrics_;
+    if (metrics.line_number_width <= 0.0f && m_document_ != nullptr) {
+      metrics.line_number_width = computeLineNumberWidth();
+    }
+    const float text_area_w = std::max(char_adv * 16.0f, m_viewport_.width - metrics.textAreaX());
+    return std::max<size_t>(32, static_cast<size_t>(std::floor(text_area_w / char_adv)));
+  }
+
   uint32_t TextLayout::estimateDefaultVisualRows_(size_t line) const {
     if (m_document_ == nullptr || line >= m_document_->getLineCount()) {
       return 0;
@@ -151,6 +165,14 @@ namespace huxerui::codeeditor {
       return 1;
     }
     uint32_t rows = 1;
+    if (m_wrap_mode_ != WrapMode::NONE && isValidViewportSize(m_viewport_)) {
+      const size_t total_cols = m_document_->getLineColumns(line);
+      if (total_cols > kLongLineColumnThreshold) {
+        const size_t chunk_cols = computeVirtualWrapChunkCols_();
+        const size_t total_chunks = std::max<size_t>(1, (total_cols + chunk_cols - 1) / chunk_cols);
+        rows = static_cast<uint32_t>(total_chunks);
+      }
+    }
     if (!m_document_->getDecorations().getLineCodeLens(line).empty()) {
       ++rows;
     }
@@ -217,6 +239,36 @@ namespace huxerui::codeeditor {
         m_height_tree_.setLineRows(line, estimateDefaultVisualRows_(line));
       }
     });
+
+    if (m_wrap_mode_ != WrapMode::NONE && isValidViewportSize(m_viewport_)) {
+      // Seed virtual-wrap heights for ultra-long lines immediately so scroll bounds are accurate
+      // before first layout. Small/medium docs scan directly; huge docs (e.g. 1M lines) update
+      // only lines tracked in m_known_long_lines_ to stay O(1).
+      constexpr size_t kMaxDirectLongLineScan = 4096;
+      if (line_count <= kMaxDirectLongLineScan) {
+        m_known_long_lines_.clear();
+        for (size_t line = 0; line < line_count; ++line) {
+          if (m_document_->getLineColumns(line) > kLongLineColumnThreshold) {
+            m_known_long_lines_.insert(line);
+            if (!isLineHidden_(line)) {
+              m_height_tree_.setLineRows(line, estimateDefaultVisualRows_(line));
+            }
+          }
+        }
+      } else if (!m_known_long_lines_.empty()) {
+        for (auto it = m_known_long_lines_.begin(); it != m_known_long_lines_.end();) {
+          const size_t line = *it;
+          if (line >= line_count || m_document_->getLineColumns(line) <= kLongLineColumnThreshold) {
+            it = m_known_long_lines_.erase(it);
+            continue;
+          }
+          if (!isLineHidden_(line)) {
+            m_height_tree_.setLineRows(line, estimateDefaultVisualRows_(line));
+          }
+          ++it;
+        }
+      }
+    }
   }
 
   void TextLayout::observeLineWidth_(size_t line, double width) {
@@ -244,7 +296,7 @@ namespace huxerui::codeeditor {
   }
 
   // Ultra-long lines (> kLongLineColumnThreshold) cache only an overscanned slice around the current
-  // viewport (+-256 columns horizontally in NONE mode, or +-4 wrapped chunks vertically in wrap mode).
+  // viewport (+-256 columns horizontally in NONE mode, or +-16 wrapped chunks vertically in wrap mode).
   // Re-layout is triggered only once scrolling leaves the cached overscan window.
   bool TextLayout::isCachedLongLineWindowValid_(const CachedLineLayout& cached, size_t line) const {
     if (!cached.is_long_line) {
@@ -271,7 +323,8 @@ namespace huxerui::codeeditor {
     return req_first >= cached.wrap_first_chunk && req_last <= cached.wrap_last_chunk;
   }
 
-  void TextLayout::layoutLongLine_(size_t index, size_t total_cols, CachedLineLayout& out_cached) {
+  void TextLayout::layoutLongLine_(size_t index, size_t total_cols, CachedLineLayout& out_cached,
+                                   CachedLineLayout* prev_cached) {
     const float line_height = getLineHeight();
     const float char_adv = std::max(1.0f, m_number_width_ > 0.0f ? m_number_width_ : 8.0f);
     out_cached.is_long_line = true;
@@ -319,39 +372,6 @@ namespace huxerui::codeeditor {
       }
     }
 
-    auto filterDecorationsForSlice = [&](size_t slice_start, size_t slice_end) -> LineLayoutDecorations {
-      LineLayoutDecorations raw = m_document_->getDecorations().getLineLayoutDecorations(index);
-      LineLayoutDecorations filtered;
-      for (const auto& s : raw.spans) {
-        const size_t s_start = s.column;
-        const size_t s_end = static_cast<size_t>(s.column) + s.length;
-        const size_t clip_s = std::max(s_start, slice_start);
-        const size_t clip_e = std::min(s_end, slice_end);
-        if (clip_e > clip_s) {
-          filtered.spans.push_back({static_cast<uint32_t>(clip_s - slice_start),
-                                    static_cast<uint32_t>(clip_e - clip_s), s.style_id});
-        }
-      }
-      for (const auto& l : raw.links) {
-        const size_t l_start = l.column;
-        const size_t l_end = static_cast<size_t>(l.column) + l.length;
-        const size_t clip_s = std::max(l_start, slice_start);
-        const size_t clip_e = std::min(l_end, slice_end);
-        if (clip_e > clip_s) {
-          filtered.links.push_back({static_cast<uint32_t>(clip_s - slice_start),
-                                    static_cast<uint32_t>(clip_e - clip_s), l.target});
-        }
-      }
-      for (const auto& h : raw.inlay_hints) {
-        if (h.column >= slice_start && h.column <= slice_end) {
-          InlayHint copy = h;
-          copy.column = static_cast<uint32_t>(h.column - slice_start);
-          filtered.inlay_hints.push_back(std::move(copy));
-        }
-      }
-      return filtered;
-    };
-
     if (m_wrap_mode_ == WrapMode::NONE) {
       out_cached.is_virtual_wrap = false;
       const double vis_start_f = std::max(0.0, (m_view_state_.scroll_x / char_adv) - 256.0);
@@ -360,7 +380,22 @@ namespace huxerui::codeeditor {
       const size_t req_end = std::min(total_cols, req_start + req_span);
 
       const U16String slice_text = m_document_->getLineSliceU16(index, req_start, req_end - req_start);
-      LineLayoutDecorations slice_deco = filterDecorationsForSlice(req_start, req_end);
+      LineLayoutDecorations slice_deco = m_document_->getDecorations().getLineLayoutDecorationsInRange(
+          index, req_start, req_end, req_end == total_cols);
+      const uint32_t shift = static_cast<uint32_t>(req_start);
+      for (auto& s : slice_deco.spans) {
+        s.column -= shift;
+      }
+      for (auto& l : slice_deco.links) {
+        l.column -= shift;
+      }
+      for (auto& h : slice_deco.inlay_hints) {
+        h.column -= shift;
+      }
+      for (auto& p : slice_deco.phantom_texts) {
+        p.column -= shift;
+      }
+
       Vector<VisualRun> runs;
       buildLineRuns(index, slice_text, slice_deco, runs);
       float local_x = 0.0f;
@@ -388,10 +423,11 @@ namespace huxerui::codeeditor {
     }
 
     // Virtual chunked soft-wrap for ultra-long lines: O(viewport_rows) instead of O(line_len).
+    m_known_long_lines_.insert(index);
     out_cached.is_virtual_wrap = true;
     out_cached.wrap_prefix_rows = prefix_rows;
     const float text_area_w = std::max(char_adv * 16.0f, m_viewport_.width - m_layout_metrics_.textAreaX());
-    const size_t chunk_cols = std::max<size_t>(32, static_cast<size_t>(std::floor(text_area_w / char_adv)));
+    const size_t chunk_cols = computeVirtualWrapChunkCols_();
     const size_t total_chunks = std::max<size_t>(1, (total_cols + chunk_cols - 1) / chunk_cols);
     out_cached.wrap_chunk_cols = chunk_cols;
     out_cached.visual_rows = static_cast<uint32_t>(prefix_rows + total_chunks);
@@ -406,36 +442,249 @@ namespace huxerui::codeeditor {
     const double rel_bot = std::max(0.0, (m_view_state_.scroll_y + m_viewport_.height) - line_start_y - prefix_h);
     const size_t vis_first = std::min(total_chunks - 1, static_cast<size_t>(std::floor(rel_top / line_height)));
     const size_t vis_last = std::min(total_chunks - 1, static_cast<size_t>(std::ceil(rel_bot / line_height)));
-    const size_t pad = 4;
+    // Overscan +-16 chunks (~half a screen above/below) to amortize sliding-window rebuilds during scroll.
+    const size_t pad = 16;
     const size_t first_chunk = (vis_first > pad) ? (vis_first - pad) : 0;
     const size_t last_chunk = std::min(total_chunks - 1, vis_last + pad);
 
     out_cached.wrap_first_chunk = first_chunk;
     out_cached.wrap_last_chunk = last_chunk;
     out_cached.measured_width = text_area_w;
+    out_cached.visual_lines.reserve(prefix_rows + (last_chunk - first_chunk + 1));
 
-    for (size_t chunk_idx = first_chunk; chunk_idx <= last_chunk; ++chunk_idx) {
-      const size_t c_start = chunk_idx * chunk_cols;
-      const size_t c_end = std::min(total_cols, c_start + chunk_cols);
-      const U16String slice_text = m_document_->getLineSliceU16(index, c_start, c_end - c_start);
-      LineLayoutDecorations slice_deco = filterDecorationsForSlice(c_start, c_end);
-      Vector<VisualRun> runs;
-      buildLineRuns(index, slice_text, slice_deco, runs);
-      float local_x = 0.0f;
-      for (VisualRun& run : runs) {
-        run.column += c_start;
-        run.x = local_x;
-        local_x += run.width;
+    auto is_range_sorted_non_overlapping = [](const auto& items) {
+      uint64_t prev_end = 0;
+      for (const auto& item : items) {
+        if (static_cast<uint64_t>(item.column) < prev_end) {
+          return false;
+        }
+        prev_end = static_cast<uint64_t>(item.column) + item.length;
       }
+      return true;
+    };
+    auto is_points_sorted = [](const auto& items) {
+      uint32_t prev_col = 0;
+      for (size_t i = 0; i < items.size(); ++i) {
+        if (i > 0 && items[i].column < prev_col) {
+          return false;
+        }
+        prev_col = items[i].column;
+      }
+      return true;
+    };
 
-      VisualLine vl = {index, prefix_rows + chunk_idx};
-      vl.line_number_position = {m_layout_metrics_.line_number_margin,
-                                 static_cast<float>(prefix_rows + chunk_idx) * line_height};
-      vl.kind = VisualLineKind::CONTENT;
-      vl.owns_gutter_semantics = (chunk_idx == 0);
-      vl.runs = std::move(runs);
-      out_cached.visual_lines.push_back(std::move(vl));
+    // Fetch text and clipped decorations once per contiguous missing chunk range, then slice
+    // across chunks with monotonic cursors instead of re-querying Decorations per chunk.
+    LineLayoutDecorations slice_deco;
+    auto build_chunk_range = [&](size_t range_first, size_t range_last) {
+      if (range_first > range_last) {
+        return;
+      }
+      const size_t seg_start = range_first * chunk_cols;
+      const size_t seg_end = std::min(total_cols, (range_last + 1) * chunk_cols);
+      const U16String seg_text = m_document_->getLineSliceU16(index, seg_start, seg_end - seg_start);
+      const LineLayoutDecorations range_deco = m_document_->getDecorations().getLineLayoutDecorationsInRange(
+          index, seg_start, seg_end, seg_end == total_cols);
+
+      const bool spans_fast = is_range_sorted_non_overlapping(range_deco.spans);
+      const bool links_fast = is_range_sorted_non_overlapping(range_deco.links);
+      const bool hints_fast = is_points_sorted(range_deco.inlay_hints);
+      const bool phantoms_fast = is_points_sorted(range_deco.phantom_texts);
+
+      size_t span_cursor = 0;
+      size_t link_cursor = 0;
+      size_t hint_cursor = 0;
+      size_t phantom_cursor = 0;
+
+      for (size_t chunk_idx = range_first; chunk_idx <= range_last; ++chunk_idx) {
+        const size_t c_start = chunk_idx * chunk_cols;
+        const size_t c_end = std::min(total_cols, c_start + chunk_cols);
+        const bool include_chunk_end = (c_end == total_cols);
+        const size_t rel_off = c_start - seg_start;
+        const size_t rel_len = (rel_off < seg_text.size()) ? std::min(c_end - c_start, seg_text.size() - rel_off) : 0;
+        const U16String slice_text = seg_text.substr(rel_off, rel_len);
+
+        slice_deco.spans.clear();
+        slice_deco.links.clear();
+        slice_deco.inlay_hints.clear();
+        slice_deco.phantom_texts.clear();
+
+        if (!range_deco.spans.empty()) {
+          if (spans_fast) {
+            while (span_cursor < range_deco.spans.size()
+                   && static_cast<size_t>(range_deco.spans[span_cursor].column) + range_deco.spans[span_cursor].length
+                          <= c_start) {
+              ++span_cursor;
+            }
+            for (size_t j = span_cursor; j < range_deco.spans.size(); ++j) {
+              const auto& s = range_deco.spans[j];
+              if (s.column >= c_end) {
+                break;
+              }
+              const size_t s_start = s.column;
+              const size_t s_end = static_cast<size_t>(s.column) + s.length;
+              const size_t cs = std::max(s_start, c_start);
+              const size_t ce = std::min(s_end, c_end);
+              if (ce > cs) {
+                slice_deco.spans.push_back(
+                    {static_cast<uint32_t>(cs - c_start), static_cast<uint32_t>(ce - cs), s.style_id});
+              }
+            }
+          } else {
+            for (const auto& s : range_deco.spans) {
+              const size_t s_start = s.column;
+              const size_t s_end = static_cast<size_t>(s.column) + s.length;
+              const size_t cs = std::max(s_start, c_start);
+              const size_t ce = std::min(s_end, c_end);
+              if (ce > cs) {
+                slice_deco.spans.push_back(
+                    {static_cast<uint32_t>(cs - c_start), static_cast<uint32_t>(ce - cs), s.style_id});
+              }
+            }
+          }
+        }
+
+        if (!range_deco.links.empty()) {
+          if (links_fast) {
+            while (link_cursor < range_deco.links.size()
+                   && static_cast<size_t>(range_deco.links[link_cursor].column) + range_deco.links[link_cursor].length
+                          <= c_start) {
+              ++link_cursor;
+            }
+            for (size_t j = link_cursor; j < range_deco.links.size(); ++j) {
+              const auto& l = range_deco.links[j];
+              if (l.column >= c_end) {
+                break;
+              }
+              const size_t l_start = l.column;
+              const size_t l_end = static_cast<size_t>(l.column) + l.length;
+              const size_t cs = std::max(l_start, c_start);
+              const size_t ce = std::min(l_end, c_end);
+              if (ce > cs) {
+                slice_deco.links.push_back(
+                    {static_cast<uint32_t>(cs - c_start), static_cast<uint32_t>(ce - cs), l.target});
+              }
+            }
+          } else {
+            for (const auto& l : range_deco.links) {
+              const size_t l_start = l.column;
+              const size_t l_end = static_cast<size_t>(l.column) + l.length;
+              const size_t cs = std::max(l_start, c_start);
+              const size_t ce = std::min(l_end, c_end);
+              if (ce > cs) {
+                slice_deco.links.push_back(
+                    {static_cast<uint32_t>(cs - c_start), static_cast<uint32_t>(ce - cs), l.target});
+              }
+            }
+          }
+        }
+
+        if (!range_deco.inlay_hints.empty()) {
+          if (hints_fast) {
+            while (hint_cursor < range_deco.inlay_hints.size() && range_deco.inlay_hints[hint_cursor].column < c_start) {
+              ++hint_cursor;
+            }
+            for (size_t j = hint_cursor; j < range_deco.inlay_hints.size(); ++j) {
+              const auto& h = range_deco.inlay_hints[j];
+              if (include_chunk_end ? (h.column > c_end) : (h.column >= c_end)) {
+                break;
+              }
+              InlayHint copy = h;
+              copy.column = static_cast<uint32_t>(h.column - c_start);
+              slice_deco.inlay_hints.push_back(std::move(copy));
+            }
+          } else {
+            for (const auto& h : range_deco.inlay_hints) {
+              const bool in_chunk = include_chunk_end ? (h.column >= c_start && h.column <= c_end)
+                                                      : (h.column >= c_start && h.column < c_end);
+              if (in_chunk) {
+                InlayHint copy = h;
+                copy.column = static_cast<uint32_t>(h.column - c_start);
+                slice_deco.inlay_hints.push_back(std::move(copy));
+              }
+            }
+          }
+        }
+
+        if (!range_deco.phantom_texts.empty()) {
+          if (phantoms_fast) {
+            while (phantom_cursor < range_deco.phantom_texts.size()
+                   && range_deco.phantom_texts[phantom_cursor].column < c_start) {
+              ++phantom_cursor;
+            }
+            for (size_t j = phantom_cursor; j < range_deco.phantom_texts.size(); ++j) {
+              const auto& p = range_deco.phantom_texts[j];
+              if (include_chunk_end ? (p.column > c_end) : (p.column >= c_end)) {
+                break;
+              }
+              PhantomText copy = p;
+              copy.column = static_cast<uint32_t>(p.column - c_start);
+              slice_deco.phantom_texts.push_back(std::move(copy));
+            }
+          } else {
+            for (const auto& p : range_deco.phantom_texts) {
+              const bool in_chunk = include_chunk_end ? (p.column >= c_start && p.column <= c_end)
+                                                      : (p.column >= c_start && p.column < c_end);
+              if (in_chunk) {
+                PhantomText copy = p;
+                copy.column = static_cast<uint32_t>(p.column - c_start);
+                slice_deco.phantom_texts.push_back(std::move(copy));
+              }
+            }
+          }
+        }
+
+        Vector<VisualRun> runs;
+        buildLineRuns(index, slice_text, slice_deco, runs);
+        float local_x = 0.0f;
+        for (VisualRun& run : runs) {
+          run.column += c_start;
+          run.x = local_x;
+          local_x += run.width;
+        }
+
+        VisualLine vl = {index, prefix_rows + chunk_idx};
+        vl.line_number_position = {m_layout_metrics_.line_number_margin,
+                                   static_cast<float>(prefix_rows + chunk_idx) * line_height};
+        vl.kind = VisualLineKind::CONTENT;
+        vl.owns_gutter_semantics = (chunk_idx == 0);
+        vl.runs = std::move(runs);
+        out_cached.visual_lines.push_back(std::move(vl));
+      }
+    };
+
+    // When scrolling shifts the virtual-wrap window without changing wrap geometry, move
+    // overlapping VisualLines out of prev_cached and rebuild only newly exposed edge chunks.
+    const bool can_reuse =
+        prev_cached != nullptr && prev_cached->is_long_line && prev_cached->is_virtual_wrap
+        && prev_cached->wrap_chunk_cols == chunk_cols && prev_cached->total_columns == total_cols
+        && prev_cached->wrap_prefix_rows == prefix_rows && prev_cached->char_advance == char_adv
+        && prev_cached->wrap_first_chunk <= prev_cached->wrap_last_chunk
+        && prev_cached->visual_lines.size()
+               == prefix_rows + (prev_cached->wrap_last_chunk - prev_cached->wrap_first_chunk + 1);
+
+    if (can_reuse) {
+      const size_t reuse_first = std::max(first_chunk, prev_cached->wrap_first_chunk);
+      const size_t reuse_last = std::min(last_chunk, prev_cached->wrap_last_chunk);
+      if (reuse_first <= reuse_last) {
+        if (first_chunk < reuse_first) {
+          build_chunk_range(first_chunk, reuse_first - 1);
+        }
+        for (size_t chunk_idx = reuse_first; chunk_idx <= reuse_last; ++chunk_idx) {
+          const size_t prev_slot = prefix_rows + (chunk_idx - prev_cached->wrap_first_chunk);
+          VisualLine reused = std::move(prev_cached->visual_lines[prev_slot]);
+          reused.line_number_position = {m_layout_metrics_.line_number_margin,
+                                         static_cast<float>(prefix_rows + chunk_idx) * line_height};
+          out_cached.visual_lines.push_back(std::move(reused));
+        }
+        if (reuse_last < last_chunk) {
+          build_chunk_range(reuse_last + 1, last_chunk);
+        }
+        return;
+      }
     }
+
+    build_chunk_range(first_chunk, last_chunk);
   }
 
   const CachedLineLayout& TextLayout::layoutLine(size_t index) {
@@ -449,16 +698,15 @@ namespace huxerui::codeeditor {
       return m_empty_cached_layout_;
     }
 
-    if (const CachedLineLayout* cached = findCachedLine_(index)) {
-      if (isCachedLongLineWindowValid_(*cached, index)) {
-        return *cached;
-      }
+    CachedLineLayout* cached = findCachedLine_(index);
+    if (cached != nullptr && isCachedLongLineWindowValid_(*cached, index)) {
+      return *cached;
     }
 
     CachedLineLayout entry;
     const size_t line_cols = m_document_->getLineColumns(index);
     if (line_cols > kLongLineColumnThreshold) {
-      layoutLongLine_(index, line_cols, entry);
+      layoutLongLine_(index, line_cols, entry, cached);
     } else {
       const U16String& line_text = m_document_->getLineU16TextRef(index);
       layoutLineIntoVisualLines(index, line_text, entry.visual_lines);
@@ -532,7 +780,10 @@ namespace huxerui::codeeditor {
       for (const VisualLine& src_line : cached.visual_lines) {
         // Cached visual lines store line-local Y offsets (0, line_height, ...) so edits above never
         // invalidate cached geometry; convert to small viewport-local float only after subtracting scroll_y.
-        const double abs_y = line_start_y + static_cast<double>(src_line.line_number_position.y);
+        const double local_y = cached.is_virtual_wrap
+                                   ? static_cast<double>(src_line.wrap_index) * static_cast<double>(line_height)
+                                   : static_cast<double>(src_line.line_number_position.y);
+        const double abs_y = line_start_y + local_y;
         const float screen_y = static_cast<float>(abs_y - scroll_y);
         if (screen_y + line_height < 0.0f || screen_y > m_viewport_.height) {
           continue;
@@ -983,7 +1234,8 @@ namespace huxerui::codeeditor {
           if (vl.kind == VisualLineKind::CONTENT && vl.wrap_index == owner_cached.wrap_prefix_rows + target_chunk) {
             float x_offset = 0;
             if (columnToVisualLineX(vl, position.line, target_col, true, x_offset)) {
-              const float sy = static_cast<float>((owner_start_y + vl.line_number_position.y) - scroll_y);
+              const double local_y = static_cast<double>(vl.wrap_index) * static_cast<double>(getLineHeight());
+              const float sy = static_cast<float>((owner_start_y + local_y) - scroll_y);
               return {text_area_x + x_offset, sy};
             }
           }
@@ -1147,9 +1399,12 @@ namespace huxerui::codeeditor {
       if (!found_start) x_start = vl_width;
       if (!found_end) x_end = vl_width;
 
+      const double local_y = cached.is_virtual_wrap
+                                 ? static_cast<double>(vl.wrap_index) * static_cast<double>(getLineHeight())
+                                 : static_cast<double>(vl.line_number_position.y);
       Rect rect;
       rect.x = static_cast<float>(static_cast<double>(text_area_x) + cached.window_base_x + x_start - scroll_offset);
-      rect.y = static_cast<float>((owner_start_y + vl.line_number_position.y) - scroll_y);
+      rect.y = static_cast<float>((owner_start_y + local_y) - scroll_y);
       rect.width = x_end - x_start;
       rect.height = rect_height;
       out_rects.push_back(rect);
@@ -1294,7 +1549,34 @@ namespace huxerui::codeeditor {
 
     if (line_delta == 0 && old_start == old_end) {
       invalidateLine(old_start, false);
+      if (old_start < m_document_->getLineCount()) {
+        if (m_document_->getLineColumns(old_start) > kLongLineColumnThreshold) {
+          m_known_long_lines_.insert(old_start);
+        } else {
+          m_known_long_lines_.erase(old_start);
+        }
+      }
     } else {
+      if (!m_known_long_lines_.empty()) {
+        HashSet<size_t> shifted_long_lines;
+        const size_t new_line_count = m_document_->getLineCount();
+        for (size_t line : m_known_long_lines_) {
+          if (line < old_start) {
+            shifted_long_lines.insert(line);
+          } else if (line > old_end) {
+            const size_t next_line = static_cast<size_t>(static_cast<int64_t>(line) + line_delta);
+            if (next_line < new_line_count) {
+              shifted_long_lines.insert(next_line);
+            }
+          }
+        }
+        m_known_long_lines_ = std::move(shifted_long_lines);
+      }
+      for (size_t l = old_start; l <= new_end_line && l < m_document_->getLineCount(); ++l) {
+        if (m_document_->getLineColumns(l) > kLongLineColumnThreshold) {
+          m_known_long_lines_.insert(l);
+        }
+      }
       // Shift / invalidate only the <= 2048 entries in the hot-line LRU cache.
       std::list<std::pair<size_t, CachedLineLayout>> kept;
       m_layout_index_.clear();
@@ -1324,8 +1606,35 @@ namespace huxerui::codeeditor {
   }
 
   void TextLayout::syncFoldHiddenRanges() {
+    // Preserve measured wrapped row counts for cached normal lines across fold re-sync so
+    // non-collapsed fold updates do not reset LineHeightTree to 1 row/line and clamp scroll_y.
+    Vector<std::pair<size_t, uint32_t>> preserved_wrapped_rows;
+    if (m_wrap_mode_ != WrapMode::NONE && m_document_ != nullptr) {
+      preserved_wrapped_rows.reserve(m_layout_lru_.size());
+      for (const auto& [line, cached] : m_layout_lru_) {
+        if (!cached.is_long_line && cached.visual_rows > 1) {
+          preserved_wrapped_rows.emplace_back(line, cached.visual_rows);
+        }
+      }
+    }
     clearLayoutCache_();
     syncNonDefaultRows_();
+    if (!preserved_wrapped_rows.empty() && m_document_ != nullptr) {
+      const size_t line_count = m_document_->getLineCount();
+      const Decorations& decorations = m_document_->getDecorations();
+      for (const auto& [line, rows] : preserved_wrapped_rows) {
+        if (line >= line_count || isLineHidden_(line)) {
+          continue;
+        }
+        if (m_diff_state_ != nullptr && m_diff_state_->collapsed_at_line.contains(line)) {
+          continue;
+        }
+        if (decorations.getFoldStateForLine(line) == 2) {
+          continue;
+        }
+        m_height_tree_.setLineRows(line, rows);
+      }
+    }
   }
 
   void TextLayout::invalidateContentMetrics(size_t from_line) {
@@ -2040,41 +2349,77 @@ namespace huxerui::codeeditor {
       return;
     }
 
-    // Collect all split points (column boundaries)
-    // Sources: span [column, column+length), inlay_hint column, phantom_text column
-    HashSet<uint32_t> split_set;
-    split_set.insert(0);
-    split_set.insert(static_cast<uint32_t>(text_len));
+    // Collect all split points (column boundaries) in a flat sorted/unique vector
+    // Sources: span [column, column+length), link [column, column+length), inlay_hint, phantom_text
+    Vector<uint32_t> splits;
+    splits.reserve(2 + merged_spans.size() * 2 + links.size() * 2 + inlay_hints.size() + phantom_texts.size());
+    splits.push_back(0);
+    splits.push_back(static_cast<uint32_t>(text_len));
+
+    bool spans_fast = true;
+    uint64_t prev_span_end = 0;
     for (const auto& span : merged_spans) {
-      split_set.insert(span.column);
-      uint32_t end_col = std::min(span.column + span.length, static_cast<uint32_t>(text_len));
-      split_set.insert(end_col);
+      if (span.length == 0 || span.column >= text_len) {
+        continue;
+      }
+      if (static_cast<uint64_t>(span.column) < prev_span_end) {
+        spans_fast = false;
+      }
+      const uint64_t end_col = std::min<uint64_t>(static_cast<uint64_t>(span.column) + span.length, text_len);
+      if (end_col > prev_span_end) {
+        prev_span_end = end_col;
+      }
+      splits.push_back(span.column);
+      splits.push_back(static_cast<uint32_t>(end_col));
     }
     for (const auto& hint : inlay_hints) {
       if (hint.column <= text_len) {
-        split_set.insert(hint.column);
+        splits.push_back(hint.column);
       }
     }
     for (const auto& phantom : phantom_texts) {
       if (phantom.column <= text_len) {
-        split_set.insert(phantom.column);
+        splits.push_back(phantom.column);
       }
     }
+    bool links_fast = true;
+    uint64_t prev_link_end = 0;
     for (const auto& link : links) {
-      if (link.column <= text_len) {
-        split_set.insert(link.column);
-        uint32_t end_col = std::min(link.column + link.length, static_cast<uint32_t>(text_len));
-        split_set.insert(end_col);
+      if (link.length == 0 || link.column >= text_len) {
+        continue;
       }
+      if (static_cast<uint64_t>(link.column) < prev_link_end) {
+        links_fast = false;
+      }
+      const uint64_t end_col = std::min<uint64_t>(static_cast<uint64_t>(link.column) + link.length, text_len);
+      if (end_col > prev_link_end) {
+        prev_link_end = end_col;
+      }
+      splits.push_back(link.column);
+      splits.push_back(static_cast<uint32_t>(end_col));
     }
 
-    // Sort split points
-    Vector<uint32_t> splits(split_set.begin(), split_set.end());
     std::sort(splits.begin(), splits.end());
+    splits.erase(std::unique(splits.begin(), splits.end()), splits.end());
 
-    // For faster span lookup, preprocess: find covering span for each column
-    // spans are assumed sorted by column and may overlap; use simple linear match here
+    // Monotonic O(1)-amortized lookup when spans/links are sorted and non-overlapping,
+    // with exact linear fallback for overlapping or unsorted custom inputs.
+    size_t span_cursor = 0;
     auto findSpanStyle = [&](uint32_t col) -> CoreTextStyle {
+      if (spans_fast) {
+        while (span_cursor < merged_spans.size()) {
+          const auto& s = merged_spans[span_cursor];
+          if (s.length == 0 || s.column >= text_len || static_cast<uint64_t>(s.column) + s.length <= col) {
+            ++span_cursor;
+          } else {
+            break;
+          }
+        }
+        if (span_cursor < merged_spans.size() && merged_spans[span_cursor].column <= col) {
+          return m_text_styles_.getStyle(merged_spans[span_cursor].style_id);
+        }
+        return {};
+      }
       for (const auto& span : merged_spans) {
         if (col >= span.column && col < span.column + span.length) {
           return m_text_styles_.getStyle(span.style_id);
@@ -2083,7 +2428,22 @@ namespace huxerui::codeeditor {
       return {};
     };
 
+    size_t link_cursor = 0;
     auto findLink = [&](uint32_t col) -> const LinkSpan* {
+      if (links_fast) {
+        while (link_cursor < links.size()) {
+          const auto& l = links[link_cursor];
+          if (l.length == 0 || l.column >= text_len || static_cast<uint64_t>(l.column) + l.length <= col) {
+            ++link_cursor;
+          } else {
+            break;
+          }
+        }
+        if (link_cursor < links.size() && links[link_cursor].column <= col) {
+          return &links[link_cursor];
+        }
+        return nullptr;
+      }
       for (const auto& link : links) {
         if (col >= link.column && col < link.column + link.length) {
           return &link;
@@ -2091,6 +2451,8 @@ namespace huxerui::codeeditor {
       }
       return nullptr;
     };
+
+    runs.reserve(splits.size() + inlay_hints.size() + phantom_texts.size());
 
     // Helper to build InlayHint VisualRun
     auto makeInlayHintRun = [&](const InlayHint& hint) -> VisualRun {
@@ -3050,7 +3412,12 @@ namespace huxerui::codeeditor {
   float TextLayout::getGutterOwnerTopScreen(const CachedLineLayout& cached, double line_start_y,
                                             double scroll_y) const {
     const VisualLine* gutter_owner = findGutterOwnerLine(cached);
-    const double local_y = gutter_owner != nullptr ? static_cast<double>(gutter_owner->line_number_position.y) : 0.0;
+    double local_y = 0.0;
+    if (gutter_owner != nullptr) {
+      local_y = cached.is_virtual_wrap
+                    ? static_cast<double>(gutter_owner->wrap_index) * static_cast<double>(getLineHeight())
+                    : static_cast<double>(gutter_owner->line_number_position.y);
+    }
     return static_cast<float>((line_start_y + local_y) - scroll_y);
   }
 
@@ -3077,7 +3444,10 @@ namespace huxerui::codeeditor {
     size_t target_wrap = 0;
     if (cached.visual_lines.size() > 1) {
       for (size_t vi = 0; vi < cached.visual_lines.size(); ++vi) {
-        const double vl_y = static_cast<double>(cached.visual_lines[vi].line_number_position.y);
+        const double vl_y = cached.is_virtual_wrap
+                                ? static_cast<double>(cached.visual_lines[vi].wrap_index)
+                                      * static_cast<double>(line_height)
+                                : static_cast<double>(cached.visual_lines[vi].line_number_position.y);
         if (local_y < vl_y + static_cast<double>(line_height)) {
           target_wrap = vi;
           break;

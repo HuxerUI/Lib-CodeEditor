@@ -397,10 +397,37 @@ size_t UnicodeUtil::nextGraphemeBoundaryColumn(const U16String& text, size_t col
   return cursor;
 }
 
+// Walk backward from `column` to the nearest guaranteed grapheme cluster boundary so backward
+// and clamping lookups run in O(1) instead of rescanning from column 0. A code-point boundary `pos`
+// cannot be crossed by any earlier cluster when `prev_cp` is neither Regional Indicator nor ZWJ
+// and `curr_cp` (if present) is neither extend-like (combining/VS/modifier) nor ZWJ.
+static size_t findGraphemeSyncStart(const U16String& text, size_t column) {
+  size_t pos = UnicodeUtil::clampColumnToCodePointBoundaryLeft(text, column);
+  while (pos > 0) {
+    const size_t prev_start = UnicodeUtil::prevCodePointColumn(text, pos);
+    const uint32_t prev_cp = decodeCodePoint(text, prev_start, pos);
+    bool curr_breaks_prev = true;
+    if (pos < text.length()) {
+      CodePointSpan curr;
+      if (readCodePointAt(text, pos, curr)) {
+        if (isGraphemeExtendLike(curr.cp) || isZeroWidthJoiner(curr.cp)) {
+          curr_breaks_prev = false;
+        }
+      }
+    }
+    if (curr_breaks_prev && !isRegionalIndicator(prev_cp) && !isZeroWidthJoiner(prev_cp)) {
+      return pos;
+    }
+    pos = prev_start;
+  }
+  return 0;
+}
+
 size_t UnicodeUtil::clampColumnToGraphemeBoundaryLeft(const U16String& text, size_t column) {
   const size_t target = std::min(text.length(), column);
-  size_t previous = 0;
-  size_t current = 0;
+  if (target == 0) return 0;
+  size_t current = findGraphemeSyncStart(text, target);
+  size_t previous = current;
   while (current < target) {
     previous = current;
     current = nextGraphemeBoundaryColumn(text, current);
@@ -411,7 +438,8 @@ size_t UnicodeUtil::clampColumnToGraphemeBoundaryLeft(const U16String& text, siz
 
 size_t UnicodeUtil::clampColumnToGraphemeBoundaryRight(const U16String& text, size_t column) {
   const size_t target = std::min(text.length(), column);
-  size_t current = 0;
+  if (target == 0) return 0;
+  size_t current = findGraphemeSyncStart(text, target);
   while (current < target) {
     const size_t next = nextGraphemeBoundaryColumn(text, current);
     if (next <= current) break;
@@ -422,8 +450,10 @@ size_t UnicodeUtil::clampColumnToGraphemeBoundaryRight(const U16String& text, si
 
 size_t UnicodeUtil::prevGraphemeBoundaryColumn(const U16String& text, size_t column) {
   const size_t target = clampColumnToCodePointBoundaryLeft(text, column);
-  size_t previous = 0;
-  size_t current = 0;
+  if (target == 0) return 0;
+  const size_t prev_cp_start = prevCodePointColumn(text, target);
+  size_t current = findGraphemeSyncStart(text, prev_cp_start);
+  size_t previous = current;
   while (current < target) {
     previous = current;
     current = nextGraphemeBoundaryColumn(text, current);

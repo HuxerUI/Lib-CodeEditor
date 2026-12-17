@@ -9,6 +9,7 @@
 #include "core/utility.h"
 
 #include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -1411,4 +1412,465 @@ TEST_CASE("Core IME handles O(1) logical UTF-16 length and surrogate boundaries 
   REQUIRE(buffer_ctx.result_code == ce::ImeResultCode::OK);
   REQUIRE(buffer_ctx.text.size() <= 8192);
   REQUIRE(editor.endImeSession(text_update_state.session_id).ime_state.result_code == ce::ImeResultCode::OK);
+}
+
+TEST_CASE("Core Decorations span merge preserves layer precedence, overlap tie-breaking, unsorted order, and range clipping",
+          "[core][decorations][spans]") {
+  // 1. Non-overlapping multi-layer sweep-line merge + coalescing + range clipping
+  {
+    ce::Decorations deco;
+    deco.setLineSpans(0, ce::SpanLayer::SYNTAX, {{0, 10, 1}, {10, 5, 1}, {20, 10, 2}});
+    deco.setLineSpans(0, ce::SpanLayer::SEMANTIC, {{4, 4, 10}});
+    deco.setLineSpans(0, ce::SpanLayer::OVERLAY, {{6, 6, 20}, {22, 3, 2}});
+
+    const ce::Vector<ce::StyleSpan> full = deco.getMergedLineSpans(0);
+    const ce::Vector<ce::StyleSpan> expected_full = {
+        {0, 4, 1},
+        {4, 2, 10},
+        {6, 6, 20},
+        {12, 3, 1},
+        {20, 10, 2},
+    };
+    REQUIRE(full == expected_full);
+
+    const ce::Vector<ce::StyleSpan> clipped = deco.getMergedLineSpansInRange(0, 5, 14);
+    const ce::Vector<ce::StyleSpan> expected_clipped = {
+        {5, 1, 10},
+        {6, 6, 20},
+        {12, 2, 1},
+    };
+    REQUIRE(clipped == expected_clipped);
+    REQUIRE(deco.getMergedLineSpansInRange(0, 15, 20).empty());
+    REQUIRE(deco.getMergedLineSpansInRange(0, 500, 600).empty());
+    REQUIRE(deco.getMergedLineSpansInRange(0, 10, 10).empty());
+  }
+
+  // 2. Long span starting far before col_start (tests max_length lower_bound pruning + edit refresh)
+  {
+    ce::Decorations deco;
+    ce::Vector<ce::StyleSpan> syntax;
+    for (uint32_t c = 0; c < 100; c += 2) {
+      syntax.push_back({c, 1, 1});
+    }
+    syntax.push_back({100, 5000, 7});
+    syntax.push_back({6000, 10, 8});
+    deco.setLineSpans(0, ce::SpanLayer::SYNTAX, std::move(syntax));
+    deco.setLineSpans(0, ce::SpanLayer::OVERLAY, {{2500, 5, 9}});
+
+    const ce::Vector<ce::StyleSpan> mid = deco.getMergedLineSpansInRange(0, 2490, 2520);
+    const ce::Vector<ce::StyleSpan> expected_mid = {
+        {2490, 10, 7},
+        {2500, 5, 9},
+        {2505, 15, 7},
+    };
+    REQUIRE(mid == expected_mid);
+
+    // Extend the long span by inserting 1000 chars inside it and verify max_length stays accurate.
+    deco.adjustForEdit({{0, 200}, {0, 200}}, {0, 1200});
+    const ce::Vector<ce::StyleSpan> extended = deco.getMergedLineSpansInRange(0, 5500, 5600);
+    REQUIRE(extended == ce::Vector<ce::StyleSpan>{{5500, 100, 7}});
+  }
+
+  // 3. Unsorted + overlapping spans keep caller order in getLineSpans and first-match tie-breaking on merge
+  {
+    ce::Decorations deco;
+    const ce::Vector<ce::StyleSpan> unsorted_syntax = {{10, 5, 1}, {0, 20, 2}};
+    deco.setLineSpans(0, ce::SpanLayer::SYNTAX, ce::Vector<ce::StyleSpan>(unsorted_syntax));
+    REQUIRE(deco.getLineSpans(0, ce::SpanLayer::SYNTAX) == unsorted_syntax);
+
+    deco.setLineSpans(0, ce::SpanLayer::OVERLAY, {{12, 2, 3}});
+    const ce::Vector<ce::StyleSpan> full = deco.getMergedLineSpans(0);
+    const ce::Vector<ce::StyleSpan> expected_full = {
+        {0, 10, 2},
+        {10, 2, 1},
+        {12, 2, 3},
+        {14, 1, 1},
+        {15, 5, 2},
+    };
+    REQUIRE(full == expected_full);
+
+    const ce::Vector<ce::StyleSpan> clipped = deco.getMergedLineSpansInRange(0, 9, 16);
+    const ce::Vector<ce::StyleSpan> expected_clipped = {
+        {9, 1, 2},
+        {10, 2, 1},
+        {12, 2, 3},
+        {14, 1, 1},
+        {15, 1, 2},
+    };
+    REQUIRE(clipped == expected_clipped);
+
+    // Point decorations boundary semantics (include_end_points=false vs true)
+    deco.setLineLinks(0, {{5, 10, "https://example.com"}});
+    deco.setLineInlayHints(0, {ce::InlayHint::Text(10, "a"), ce::InlayHint::Text(16, "b")});
+    deco.setLinePhantomTexts(0, {{16, "ghost"}});
+
+    const ce::LineLayoutDecorations excl = deco.getLineLayoutDecorationsInRange(0, 10, 16, false);
+    REQUIRE(excl.links == ce::Vector<ce::LinkSpan>{{10, 5, "https://example.com"}});
+    REQUIRE(excl.inlay_hints.size() == 1);
+    REQUIRE(excl.inlay_hints[0].column == 10);
+    REQUIRE(excl.phantom_texts.empty());
+
+    const ce::LineLayoutDecorations incl = deco.getLineLayoutDecorationsInRange(0, 10, 16, true);
+    REQUIRE(incl.inlay_hints.size() == 2);
+    REQUIRE(incl.phantom_texts.size() == 1);
+    REQUIRE(incl.phantom_texts[0].column == 16);
+  }
+}
+
+TEST_CASE("Core ultra-long line wrap incremental chunk reuse, cross-chunk spans, and span deduplication",
+          "[core][long_line][wrap][spans]") {
+  std::string text;
+  text.reserve(50'000);
+  for (size_t i = 0; text.size() < 49'000; ++i) {
+    text += "{\"k\":";
+    text += std::to_string(i);
+    text += ",\"v\":\"abc\"},";
+  }
+
+  auto build_syntax_spans = []() {
+    ce::Vector<ce::StyleSpan> spans;
+    spans.push_back({100, 420, 1});  // intentionally straddles multiple virtual wrap chunks
+    for (uint32_t c = 520; c < 16'000; c += 5) {
+      spans.push_back({c, 3, (c % 10 == 0) ? 1U : 3U});
+    }
+    return spans;
+  };
+  auto build_overlay_spans = []() {
+    ce::Vector<ce::StyleSpan> spans;
+    spans.push_back({150, 12, 2});
+    for (uint32_t c = 600; c < 16'000; c += 25) {
+      spans.push_back({c, 1, 2});
+    }
+    return spans;
+  };
+
+  auto configure_editor = [&](ce::EditorCore& editor, const std::shared_ptr<ce::CoreDocument>& doc,
+                              huxerui::Size viewport, ce::WrapMode wrap) {
+    editor.setViewport(viewport);
+    editor.registerTextStyle(1, {static_cast<int32_t>(0xFFAA0000U), 0, ce::FONT_STYLE_NORMAL});
+    editor.registerTextStyle(2, {static_cast<int32_t>(0xFF00AA00U), 0, ce::FONT_STYLE_BOLD});
+    editor.registerTextStyle(3, {static_cast<int32_t>(0xFF0000AAU), 0, ce::FONT_STYLE_NORMAL});
+    editor.loadDocument(doc);
+    editor.setLineSpans(0, ce::SpanLayer::SYNTAX, build_syntax_spans());
+    editor.setLineSpans(0, ce::SpanLayer::OVERLAY, build_overlay_spans());
+    editor.setLineLinks(0, {{140, 260, "https://huxerui.dev"}});
+    editor.setLineInlayHints(0, {ce::InlayHint::Text(120, "hint")});
+    editor.setWrapMode(wrap);
+  };
+
+  auto measurer = std::make_shared<FixedWidthMeasurer>();
+  auto doc = std::make_shared<ce::CoreDocument>(text);
+  ce::EditorCore editor(measurer, ce::CoreOptions{});
+  configure_editor(editor, doc, {800.0F, 400.0F}, ce::WrapMode::WORD_BREAK);
+
+  // 1. Span deduplication: re-submitting identical spans must not invalidate or request redraw.
+  {
+    const ce::EditorActionResult same_single = editor.setLineSpans(0, ce::SpanLayer::SYNTAX, build_syntax_spans());
+    REQUIRE(same_single.handled);
+    REQUIRE_FALSE(same_single.needs_redraw);
+    REQUIRE_FALSE(same_single.decoration_changed);
+
+    ce::Vector<std::pair<size_t, ce::Vector<ce::StyleSpan>>> same_batch;
+    same_batch.push_back({0, build_overlay_spans()});
+    const ce::EditorActionResult same_batch_res =
+        editor.setBatchLineSpans(ce::SpanLayer::OVERLAY, std::move(same_batch));
+    REQUIRE(same_batch_res.handled);
+    REQUIRE_FALSE(same_batch_res.needs_redraw);
+    REQUIRE_FALSE(same_batch_res.decoration_changed);
+
+    ce::Vector<ce::StyleSpan> tweaked = build_overlay_spans();
+    tweaked.push_back({16'050, 4, 2});
+    const ce::EditorActionResult changed_res = editor.setLineSpans(0, ce::SpanLayer::OVERLAY, std::move(tweaked));
+    REQUIRE(changed_res.handled);
+    REQUIRE(changed_res.needs_redraw);
+    REQUIRE(changed_res.decoration_changed);
+
+    // Restore original overlay spans so comparison with fresh reference editor matches.
+    const ce::EditorActionResult restored_res = editor.setLineSpans(0, ce::SpanLayer::OVERLAY, build_overlay_spans());
+    REQUIRE(restored_res.handled);
+    REQUIRE(restored_res.needs_redraw);
+  }
+
+  auto assert_models_equal = [](const ce::EditorRenderModel& actual, const ce::EditorRenderModel& expected) {
+    REQUIRE(actual.lines.size() == expected.lines.size());
+    for (size_t i = 0; i < actual.lines.size(); ++i) {
+      const auto& a = actual.lines[i];
+      const auto& e = expected.lines[i];
+      REQUIRE(a.logical_line == e.logical_line);
+      REQUIRE(a.wrap_index == e.wrap_index);
+      REQUIRE(a.owns_gutter_semantics == e.owns_gutter_semantics);
+      REQUIRE(a.runs.size() == e.runs.size());
+      for (size_t r = 0; r < a.runs.size(); ++r) {
+        REQUIRE(a.runs[r].type == e.runs[r].type);
+        REQUIRE(a.runs[r].column == e.runs[r].column);
+        REQUIRE(a.runs[r].length == e.runs[r].length);
+        REQUIRE(a.runs[r].text == e.runs[r].text);
+        REQUIRE(a.runs[r].style.color == e.runs[r].style.color);
+        REQUIRE(a.runs[r].style.font_style == e.runs[r].style.font_style);
+      }
+    }
+  };
+
+  // 2. Scroll forward and backward across multiple virtual-wrap cache window slides;
+  //    every frame must match a fresh uncached reference editor bit-for-bit.
+  ce::EditorRenderModel actual_model;
+  for (double scroll_y : {0.0, 120.0, 360.0, 720.0, 1100.0, 720.0, 240.0, 0.0, 4000.0}) {
+    editor.setScroll(0.0, scroll_y);
+    editor.buildRenderModel(actual_model);
+    REQUIRE_FALSE(actual_model.lines.empty());
+
+    auto ref_doc = std::make_shared<ce::CoreDocument>(text);
+    ce::EditorCore ref_editor(measurer, ce::CoreOptions{});
+    configure_editor(ref_editor, ref_doc, {800.0F, 400.0F}, ce::WrapMode::WORD_BREAK);
+    ce::EditorRenderModel ref_model;
+    // Seed virtual-wrap height tree, then clear layout cache so ref_editor builds from scratch at scroll_y.
+    ref_editor.buildRenderModel(ref_model);
+    ref_editor.setScroll(0.0, scroll_y);
+    ref_editor.setRenderLineBreaks(true);
+    ref_editor.setRenderLineBreaks(false);
+    ref_editor.buildRenderModel(ref_model);
+
+    REQUIRE(editor.getScrollMetrics().scroll_y == Catch::Approx(ref_editor.getScrollMetrics().scroll_y));
+    assert_models_equal(actual_model, ref_model);
+  }
+
+  // 3. Viewport resize must invalidate reused chunks cleanly and match a fresh editor.
+  editor.setViewport({520.0F, 400.0F});
+  editor.buildRenderModel(actual_model);
+  editor.setScroll(0.0, 200.0);
+  editor.buildRenderModel(actual_model);
+  {
+    auto ref_doc = std::make_shared<ce::CoreDocument>(text);
+    ce::EditorCore ref_editor(measurer, ce::CoreOptions{});
+    configure_editor(ref_editor, ref_doc, {520.0F, 400.0F}, ce::WrapMode::WORD_BREAK);
+    ce::EditorRenderModel ref_model;
+    ref_editor.buildRenderModel(ref_model);
+    ref_editor.setScroll(0.0, 200.0);
+    ref_editor.setRenderLineBreaks(true);
+    ref_editor.setRenderLineBreaks(false);
+    ref_editor.buildRenderModel(ref_model);
+    REQUIRE(editor.getScrollMetrics().scroll_y == Catch::Approx(ref_editor.getScrollMetrics().scroll_y));
+    assert_models_equal(actual_model, ref_model);
+  }
+
+  // 4. WrapMode::NONE horizontal pan uses range-clipped spans and matches fresh reference.
+  editor.setWrapMode(ce::WrapMode::NONE);
+  for (double scroll_x : {0.0, 1000.0, 200'000.0}) {
+    editor.setScroll(scroll_x, 0.0);
+    editor.buildRenderModel(actual_model);
+
+    auto ref_doc = std::make_shared<ce::CoreDocument>(text);
+    ce::EditorCore ref_editor(measurer, ce::CoreOptions{});
+    configure_editor(ref_editor, ref_doc, {520.0F, 400.0F}, ce::WrapMode::NONE);
+    ce::EditorRenderModel ref_model;
+    ref_editor.buildRenderModel(ref_model);
+    ref_editor.setScroll(scroll_x, 0.0);
+    ref_editor.setRenderLineBreaks(true);
+    ref_editor.setRenderLineBreaks(false);
+    ref_editor.buildRenderModel(ref_model);
+    REQUIRE(editor.getScrollMetrics().scroll_x == Catch::Approx(ref_editor.getScrollMetrics().scroll_x));
+    assert_models_equal(actual_model, ref_model);
+  }
+}
+
+TEST_CASE("Core wrapped scroll position survives fold refresh, viewport resize, and editing on ultra-long and multi-line docs",
+          "[core][wrap][scroll][fold]") {
+  // 1. Ultra-long single-line document in WrapMode::WORD_BREAK
+  {
+    std::string long_line(200'000, 'x');
+    auto measurer = std::make_shared<FixedWidthMeasurer>();
+    ce::EditorCore editor(measurer, ce::CoreOptions{});
+    editor.setViewport({800.0F, 400.0F});
+    auto doc = std::make_shared<ce::CoreDocument>(long_line);
+    editor.loadDocument(doc);
+    editor.setWrapMode(ce::WrapMode::WORD_BREAK);
+
+    // Virtual-wrap height must already be valid immediately after setWrapMode (before first render).
+    REQUIRE(editor.getScrollMetrics().max_scroll_y > 10'000.0);
+
+    editor.setScroll(0.0, 8'000.0);
+    ce::EditorRenderModel model;
+    editor.buildRenderModel(model);
+    REQUIRE(editor.getScrollMetrics().scroll_y == Catch::Approx(8'000.0));
+
+    // Re-delivering empty fold regions (as DecorationProvider does on click / scroll settle) must be a no-op.
+    const ce::EditorActionResult empty_folds = editor.setFoldRegions({});
+    REQUIRE(empty_folds.handled);
+    REQUIRE_FALSE(empty_folds.needs_redraw);
+    REQUIRE(editor.getScrollMetrics().scroll_y == Catch::Approx(8'000.0));
+    REQUIRE(editor.getScrollMetrics().max_scroll_y > 10'000.0);
+
+    // Viewport width resize must recompute virtual-wrap rows with the NEW width instead of clamping scroll_y to 0.
+    editor.setViewport({600.0F, 400.0F});
+    REQUIRE(editor.getScrollMetrics().scroll_y == Catch::Approx(8'000.0));
+    REQUIRE(editor.getScrollMetrics().max_scroll_y > 15'000.0);
+
+    // Clicking & typing deep inside the wrapped line must keep scroll_y around the click without snapping to 0.
+    ce::GestureEvent click;
+    click.type = ce::EventType::MOUSE_DOWN;
+    click.points.push_back({240.0F, 180.0F});
+    editor.handleGestureEvent(click);
+    click.type = ce::EventType::MOUSE_UP;
+    editor.handleGestureEvent(click);
+    const size_t clicked_col = editor.getCursorPosition().column;
+    REQUIRE(clicked_col > 20'000);
+    REQUIRE(editor.insertText("Z").handled);
+    REQUIRE(editor.getCursorPosition().column == clicked_col + 1);
+    REQUIRE(editor.getScrollMetrics().scroll_y > 7'000.0);
+  }
+
+  // 2. Multi-line wrapped document: identical or non-collapsed fold refresh must not reset wrapped scroll position.
+  {
+    std::string text;
+    for (size_t i = 0; i < 60; ++i) {
+      text.append(160, static_cast<char>('a' + (i % 26)));
+      text.push_back('\n');
+    }
+    auto measurer = std::make_shared<FixedWidthMeasurer>();
+    ce::EditorCore editor(measurer, ce::CoreOptions{});
+    editor.setViewport({320.0F, 240.0F});
+    auto doc = std::make_shared<ce::CoreDocument>(text);
+    editor.loadDocument(doc);
+    editor.setWrapMode(ce::WrapMode::WORD_BREAK);
+    editor.setFoldRegions({{0, 5, false}, {10, 20, false}});
+
+    // Scroll down progressively so wrapped rows accumulate in LineHeightTree past the 1-row-per-line estimate.
+    ce::EditorRenderModel model;
+    for (int step = 0; step < 25; ++step) {
+      editor.setScroll(0.0, static_cast<double>(step) * 200.0);
+      editor.buildRenderModel(model);
+    }
+    const double deep_y = editor.getScrollMetrics().scroll_y;
+    REQUIRE(deep_y > 2'000.0);
+
+    // Identical fold refresh -> no-op, scroll preserved.
+    const ce::EditorActionResult same_folds = editor.setFoldRegions({{0, 5, false}, {10, 20, false}});
+    REQUIRE(same_folds.handled);
+    REQUIRE_FALSE(same_folds.needs_redraw);
+    REQUIRE(editor.getScrollMetrics().scroll_y == Catch::Approx(deep_y));
+
+    // Adding another uncollapsed fold region (no collapsed change) -> preserves wrapped scroll position.
+    const ce::EditorActionResult added_uncollapsed = editor.setFoldRegions({{0, 5, false}, {10, 20, false}, {30, 35, false}});
+    REQUIRE(added_uncollapsed.handled);
+    REQUIRE(added_uncollapsed.needs_redraw);
+    REQUIRE(editor.getScrollMetrics().scroll_y == Catch::Approx(deep_y));
+  }
+}
+
+TEST_CASE("Core O(1) grapheme boundary lookup matches reference and ultra-long wrap bottom word selection stays fast",
+          "[core][unicode][wrap][long_line]") {
+  // 1. Exhaustive equivalence against brute-force scan from column 0 across combining marks, ZWJ,
+  //    surrogate pairs, variation selectors, skin-tone modifiers, and 1..5 consecutive Regional Indicators.
+  {
+    auto ref_left = [](const ce::U16String& text, size_t col) {
+      const size_t target = std::min(text.length(), col);
+      size_t prev = 0;
+      size_t cur = 0;
+      while (cur < target) {
+        prev = cur;
+        cur = ce::UnicodeUtil::nextGraphemeBoundaryColumn(text, cur);
+        if (cur <= prev) break;
+      }
+      return (cur == target) ? cur : prev;
+    };
+    auto ref_right = [](const ce::U16String& text, size_t col) {
+      const size_t target = std::min(text.length(), col);
+      size_t cur = 0;
+      while (cur < target) {
+        const size_t next = ce::UnicodeUtil::nextGraphemeBoundaryColumn(text, cur);
+        if (next <= cur) break;
+        cur = next;
+      }
+      return cur;
+    };
+    auto ref_prev = [](const ce::U16String& text, size_t col) {
+      const size_t target = ce::UnicodeUtil::clampColumnToCodePointBoundaryLeft(text, col);
+      size_t prev = 0;
+      size_t cur = 0;
+      while (cur < target) {
+        prev = cur;
+        cur = ce::UnicodeUtil::nextGraphemeBoundaryColumn(text, cur);
+        if (cur <= prev) break;
+      }
+      return prev;
+    };
+
+    // Build tricky UTF-16 string combining ASCII, e + acute + tilde, family ZWJ, emoji + skin tone + VS16,
+    // and 5 consecutive Regional Indicators (U+1F1FA U+1F1F8 U+1F1E8 U+1F1F3 U+1F1EF).
+    const std::string utf8 =
+        "ab"
+        "e\xCC\x81\xCC\x83"
+        "x"
+        "\xF0\x9F\x91\xA8\xE2\x80\x8D\xF0\x9F\x91\xA9\xE2\x80\x8D\xF0\x9F\x91\xA7"
+        "\xF0\x9F\x91\x8D\xF0\x9F\x8F\xBD\xEF\xB8\x8F"
+        "z"
+        "\xF0\x9F\x87\xBA\xF0\x9F\x87\xB8\xF0\x9F\x87\xA8\xF0\x9F\x87\xB3\xF0\x9F\x87\xAF"
+        "end";
+    ce::U16String u16;
+    ce::StrUtil::convertUTF8ToUTF16(utf8, u16);
+
+    for (size_t col = 0; col <= u16.length() + 2; ++col) {
+      REQUIRE(ce::UnicodeUtil::clampColumnToGraphemeBoundaryLeft(u16, col) == ref_left(u16, col));
+      REQUIRE(ce::UnicodeUtil::clampColumnToGraphemeBoundaryRight(u16, col) == ref_right(u16, col));
+      REQUIRE(ce::UnicodeUtil::prevGraphemeBoundaryColumn(u16, col) == ref_prev(u16, col));
+    }
+  }
+
+  // 2. Ultra-long wrapped single line (~2 MB): double-tap word selection and getWordAtCursor at the bottom
+  //    must select the exact word without full-line decoding or O(N * word_len) hangs.
+  {
+    std::string text;
+    text.reserve(2'050'000);
+    while (text.size() < 2'000'000) {
+      text += "{\"node\":\"piece_012345\",\"ok\":true},";
+    }
+    const size_t tail_word_start = text.size() + 9;
+    text += "{\"node\":\"final_target_word\",\"ok\":false}";
+
+    auto measurer = std::make_shared<FixedWidthMeasurer>();
+    ce::EditorCore editor(measurer, ce::CoreOptions{});
+    editor.setViewport({390.0F, 844.0F});
+    auto doc = std::make_shared<ce::CoreDocument>(text);
+    editor.loadDocument(doc);
+    editor.setWrapMode(ce::WrapMode::WORD_BREAK);
+
+    ce::EditorRenderModel model;
+    editor.buildRenderModel(model);
+    const double max_y = editor.getScrollMetrics().max_scroll_y;
+    REQUIRE(max_y > 100'000.0);
+    editor.setScroll(0.0, max_y);
+    editor.buildRenderModel(model);
+
+    // Query word at cursor inside "final_target_word" near column 2,000,000.
+    editor.setCursorPosition({0, tail_word_start + 12});
+    const auto t0 = std::chrono::steady_clock::now();
+    const ce::TextRange word_range = editor.getWordRangeAtCursor();
+    const std::string word_text = editor.getWordAtCursor();
+    const double word_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    REQUIRE(word_range == ce::TextRange{{0, tail_word_start}, {0, tail_word_start + 17}});
+    REQUIRE(word_text == "final_target_word");
+    REQUIRE(word_ms < 50.0);
+
+    // Double-tap touch gesture directly on "final_target_word" at the bottom of the wrapped line.
+    const ce::CursorRect rect = editor.getPositionScreenRect({0, tail_word_start + 10});
+    ce::GestureEvent ev;
+    ev.points.push_back({rect.x + 1.0F, rect.y + rect.height * 0.5F});
+
+    const auto t1 = std::chrono::steady_clock::now();
+    ev.type = ce::EventType::TOUCH_DOWN;
+    editor.handleGestureEvent(ev);
+    ev.type = ce::EventType::TOUCH_UP;
+    editor.handleGestureEvent(ev);
+    ev.type = ce::EventType::TOUCH_DOWN;
+    editor.handleGestureEvent(ev);
+    ev.type = ce::EventType::TOUCH_UP;
+    const ce::EditorActionResult dt = editor.handleGestureEvent(ev);
+    const double dt_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
+
+    REQUIRE(dt.gesture_type == ce::GestureType::DOUBLE_TAP);
+    REQUIRE(editor.hasSelection());
+    REQUIRE(editor.getSelection() == ce::TextRange{{0, tail_word_start}, {0, tail_word_start + 17}});
+    REQUIRE(editor.getSelectedText() == "final_target_word");
+    REQUIRE(dt_ms < 100.0);
+  }
 }

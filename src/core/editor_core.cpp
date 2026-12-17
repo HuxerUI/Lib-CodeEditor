@@ -687,8 +687,13 @@ namespace huxerui::codeeditor {
       case EditorBuiltinCommand::INSERT_TAB:
         if (m_settings_.insert_spaces && m_document_ != nullptr) {
           uint32_t tab_size = std::max<uint32_t>(1, m_text_layout_->getTabSize());
-          const U16String& line_text = m_document_->getLineU16TextRef(m_caret_.active.line);
-          uint32_t visual_col = computeVisualColumn(line_text, m_caret_.active.column, tab_size);
+          uint32_t visual_col = 0;
+          if (m_document_->getLineColumns(m_caret_.active.line) > TextLayout::kLongLineColumnThreshold) {
+            visual_col = static_cast<uint32_t>(m_caret_.active.column);
+          } else {
+            const U16String& line_text = m_document_->getLineU16TextRef(m_caret_.active.line);
+            visual_col = computeVisualColumn(line_text, m_caret_.active.column, tab_size);
+          }
           uint32_t spaces_to_insert = tab_size - (visual_col % tab_size);
           if (spaces_to_insert == 0) {
             spaces_to_insert = tab_size;
@@ -1228,8 +1233,39 @@ namespace huxerui::codeeditor {
   }
 
   TextRange EditorCore::getWordRangeAtCursor() const {
-    if (m_document_ == nullptr) return {m_caret_.active, m_caret_.active};
-    size_t line = m_caret_.active.line;
+    if (m_document_ == nullptr || m_caret_.active.line >= m_document_->getLineCount()) {
+      return {m_caret_.active, m_caret_.active};
+    }
+    const size_t line = m_caret_.active.line;
+    const size_t line_cols = m_document_->getLineColumns(line);
+    if (line_cols == 0) {
+      return {{line, 0}, {line, 0}};
+    }
+
+    if (line_cols > TextLayout::kLongLineColumnThreshold) {
+      // Slice a bounded UTF-16 window around the caret instead of decoding the entire ultra-long line.
+      constexpr size_t kWordWindowRadius = 2048;
+      const size_t clamped_col = std::min(m_caret_.active.column, line_cols);
+      const size_t win_start = clamped_col > kWordWindowRadius ? clamped_col - kWordWindowRadius : 0;
+      const size_t win_end = std::min(line_cols, clamped_col + kWordWindowRadius);
+      const U16String win = m_document_->getLineSliceU16(line, win_start, win_end - win_start);
+      if (win.empty()) {
+        return {{line, clamped_col}, {line, clamped_col}};
+      }
+      size_t local_anchor =
+          UnicodeUtil::clampColumnToGraphemeBoundaryLeft(win, std::min(clamped_col - win_start, win.length()));
+      if (win_start + local_anchor >= line_cols || local_anchor >= win.length()) {
+        local_anchor = UnicodeUtil::prevGraphemeBoundaryColumn(win, win.length());
+      } else if (local_anchor > 0) {
+        const size_t previous = UnicodeUtil::prevGraphemeBoundaryColumn(win, local_anchor);
+        if (!TextBoundaryUtil::isWordChar(win[local_anchor]) && TextBoundaryUtil::isWordChar(win[previous])) {
+          local_anchor = previous;
+        }
+      }
+      const TextRange local_range = TextBoundaryUtil::findWordRangeInLine(line, win, local_anchor);
+      return {{line, win_start + local_range.start.column}, {line, win_start + local_range.end.column}};
+    }
+
     const U16String& line_text = m_document_->getLineU16TextRef(line);
     if (line_text.empty()) {
       return {{line, 0}, {line, 0}};
@@ -1253,14 +1289,7 @@ namespace huxerui::codeeditor {
     if (m_document_ == nullptr) return "";
     TextRange range = getWordRangeAtCursor();
     if (range.start.column >= range.end.column) return "";
-    U16String line_text = m_document_->getLineU16Text(range.start.line);
-    size_t s = std::min(range.start.column, line_text.length());
-    size_t e = std::min(range.end.column, line_text.length());
-    if (s >= e) return "";
-    U16String sub = line_text.substr(s, e - s);
-    U8String result;
-    StrUtil::convertUTF16ToUTF8(sub, result);
-    return result;
+    return m_document_->getU8Text(range);
   }
 
   EditorActionResult EditorCore::moveCursorLeft(bool extend_selection) {
@@ -1710,7 +1739,12 @@ namespace huxerui::codeeditor {
 
   EditorActionResult EditorCore::setLineSpans(size_t line, SpanLayer layer, Vector<StyleSpan>&& spans) {
     const ActionSnapshot before = captureActionSnapshot();
-    m_document_->getDecorations().setLineSpans(line, layer, std::move(spans));
+    Decorations& decorations = m_document_->getDecorations();
+    // Skip redundant layout invalidation and redraws when async providers resubmit identical spans.
+    if (decorations.getLineSpans(line, layer) == spans) {
+      return finishAction(before, EditorActionSource::DECORATION, true);
+    }
+    decorations.setLineSpans(line, layer, std::move(spans));
     if (hasComposition()) {
       markAllLinesDirty();
       return finishAction(before, EditorActionSource::DECORATION, true, {}, true, true);
@@ -1723,9 +1757,18 @@ namespace huxerui::codeeditor {
                                                    Vector<std::pair<size_t, Vector<StyleSpan>>>&& entries) {
     const ActionSnapshot before = captureActionSnapshot();
     if (entries.empty()) return finishAction(before, EditorActionSource::DECORATION, true);
+    bool any_changed = false;
+    Decorations& decorations = m_document_->getDecorations();
     for (auto& [line, spans] : entries) {
-      m_document_->getDecorations().setLineSpans(line, layer, std::move(spans));
+      if (decorations.getLineSpans(line, layer) == spans) {
+        continue;
+      }
+      decorations.setLineSpans(line, layer, std::move(spans));
       m_text_layout_->invalidateLine(line, false);
+      any_changed = true;
+    }
+    if (!any_changed) {
+      return finishAction(before, EditorActionSource::DECORATION, true);
     }
     if (hasComposition()) {
       markAllLinesDirty();
@@ -1868,14 +1911,8 @@ namespace huxerui::codeeditor {
   }
 
   U8String EditorCore::getLinkTargetAt(size_t line, size_t column) const {
-    LineLayoutDecorations decorations = m_document_->getDecorations().getLineLayoutDecorations(line);
-    for (const LinkSpan& link : decorations.links) {
-      const size_t end = static_cast<size_t>(link.column) + link.length;
-      if (column >= link.column && column < end) {
-        return link.target;
-      }
-    }
-    return {};
+    const LinkSpan* link = m_document_->getDecorations().findLinkAt(line, column);
+    return link != nullptr ? link->target : U8String{};
   }
 
   EditorActionResult EditorCore::setLineDiagnostics(size_t line, Vector<Diagnostic>&& diagnostics) {
@@ -1947,13 +1984,22 @@ namespace huxerui::codeeditor {
 
   EditorActionResult EditorCore::setFoldRegions(Vector<FoldRegion>&& regions) {
     const ActionSnapshot before = captureActionSnapshot();
-    bool had_fold_regions = m_text_layout_->getLayoutMetrics().has_fold_regions;
-    m_text_layout_->getLayoutMetrics().has_fold_regions = !regions.empty();
-    if (had_fold_regions != m_text_layout_->getLayoutMetrics().has_fold_regions) {
-      markAllLinesDirty();
+    const bool had_fold_regions = m_text_layout_->getLayoutMetrics().has_fold_regions;
+    const FoldRegionsChange change = m_document_->getDecorations().setFoldRegions(std::move(regions));
+    const bool now_has_fold_regions = !m_document_->getDecorations().getFoldRegions().empty();
+    m_text_layout_->getLayoutMetrics().has_fold_regions = now_has_fold_regions;
+    const bool fold_gutter_changed = (had_fold_regions != now_has_fold_regions);
+    // Only resync hidden fold rows when collapsed intervals actually changed, and only relayout
+    // all lines when fold gutter visibility toggled; avoids resetting wrapped scroll on no-op refreshes.
+    if (!change.regions_changed && !fold_gutter_changed) {
+      return finishAction(before, EditorActionSource::FOLDING, true);
     }
-    m_document_->getDecorations().setFoldRegions(std::move(regions));
-    syncFoldState();
+    if (change.collapsed_changed) {
+      syncFoldState();
+    } else if (fold_gutter_changed) {
+      markAllLinesDirty(m_settings_.wrap_mode != WrapMode::NONE);
+      normalizeScrollState();
+    }
     return finishAction(before, EditorActionSource::FOLDING, true, {}, true, true);
   }
 
@@ -3730,10 +3776,49 @@ namespace huxerui::codeeditor {
   }
 
   void EditorCore::selectWordAt(const PointF& screen_point) {
-    if (m_document_ == nullptr) return;
+    if (m_document_ == nullptr || m_document_->getLineCount() == 0) return;
     TextPosition pos = m_text_layout_->hitTestPointer(screen_point).position;
 
     size_t line = pos.line;
+    if (line >= m_document_->getLineCount()) return;
+    const size_t line_cols = m_document_->getLineColumns(line);
+    if (line_cols == 0) {
+      setCursorPositionInternal(pos);
+      m_caret_.clearSelection();
+      return;
+    }
+
+    if (line_cols > TextLayout::kLongLineColumnThreshold) {
+      // Slice a bounded UTF-16 window around the caret instead of decoding the entire ultra-long line.
+      constexpr size_t kWordWindowRadius = 2048;
+      const size_t clamped_col = std::min(pos.column, line_cols);
+      const size_t win_start = clamped_col > kWordWindowRadius ? clamped_col - kWordWindowRadius : 0;
+      const size_t win_end = std::min(line_cols, clamped_col + kWordWindowRadius);
+      const U16String win = m_document_->getLineSliceU16(line, win_start, win_end - win_start);
+      if (win.empty()) {
+        setCursorPositionInternal(pos);
+        m_caret_.clearSelection();
+        return;
+      }
+
+      size_t local_anchor =
+          UnicodeUtil::clampColumnToGraphemeBoundaryLeft(win, std::min(clamped_col - win_start, win.length()));
+      if (win_start + local_anchor >= line_cols || local_anchor >= win.length()) {
+        local_anchor = UnicodeUtil::prevGraphemeBoundaryColumn(win, win.length());
+      } else if (win_start + local_anchor > 0) {
+        const float boundary_x = m_text_layout_->getPositionScreenCoord({line, win_start + local_anchor}).x;
+        if (screen_point.x < boundary_x && local_anchor > 0) {
+          local_anchor = UnicodeUtil::prevGraphemeBoundaryColumn(win, local_anchor);
+        }
+      }
+
+      const TextRange local_range = TextBoundaryUtil::findWordRangeInLine(line, win, local_anchor);
+      const TextRange range{{line, win_start + local_range.start.column}, {line, win_start + local_range.end.column}};
+      setSelectionInternal(range);
+      LOGD("EditorCore::selectWordAt, selection = %s", range.dump().c_str());
+      return;
+    }
+
     const U16String& line_text = m_document_->getLineU16TextRef(line);
     if (line_text.empty()) {
       setCursorPositionInternal(pos);

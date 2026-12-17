@@ -3,6 +3,8 @@
 //
 #include <algorithm>
 #include <cstring>
+#include <limits>
+#include <queue>
 #include "core/decoration.h"
 
 namespace huxerui::codeeditor {
@@ -67,6 +69,94 @@ namespace huxerui::codeeditor {
       return found != nullptr ? *found : empty_fallback;
     }
 
+    template <typename T>
+    void adjustRangeVectorSingleLine(Vector<T>& spans, const EditParams& p) {
+      const int64_t col_delta = static_cast<int64_t>(p.new_end_col) - static_cast<int64_t>(p.old_end_col);
+      size_t write = 0;
+      for (size_t i = 0; i < spans.size(); ++i) {
+        T& item = spans[i];
+        const uint32_t span_end = item.column + item.length;
+        if (span_end <= p.old_start_col) {
+          if (write != i) {
+            spans[write] = std::move(item);
+          }
+          ++write;
+        } else if (item.column >= p.old_end_col) {
+          item.column = adjustColumn(item.column, p.old_end_col, col_delta);
+          if (write != i) {
+            spans[write] = std::move(item);
+          }
+          ++write;
+        } else if (item.column >= p.old_start_col && span_end <= p.old_end_col) {
+          // Fully deleted by the edit.
+        } else if (item.column < p.old_start_col && span_end > p.old_end_col) {
+          const uint32_t deleted = static_cast<uint32_t>(p.old_end_col - p.old_start_col);
+          const uint32_t inserted = static_cast<uint32_t>(p.new_end_col - p.old_start_col);
+          item.length = item.length - deleted + inserted;
+          if (write != i) {
+            spans[write] = std::move(item);
+          }
+          ++write;
+        } else if (item.column < p.old_start_col) {
+          item.length = static_cast<uint32_t>(p.old_start_col) - item.column;
+          if (write != i) {
+            spans[write] = std::move(item);
+          }
+          ++write;
+        } else {
+          const uint32_t tail = span_end - static_cast<uint32_t>(p.old_end_col);
+          item.column = static_cast<uint32_t>(p.new_end_col);
+          item.length = tail;
+          if (write != i) {
+            spans[write] = std::move(item);
+          }
+          ++write;
+        }
+      }
+      spans.resize(write);
+    }
+
+    template <typename T, typename MakeTailFn>
+    Vector<T> collectRangeTailFromEndLine(const Vector<T>& end_spans, const EditParams& p, MakeTailFn&& make_tail) {
+      Vector<T> appended_tail;
+      for (const auto& span : end_spans) {
+        if (span.column >= p.old_end_col) {
+          T copy = span;
+          copy.column = static_cast<uint32_t>(p.new_end_col + (span.column - p.old_end_col));
+          appended_tail.push_back(std::move(copy));
+        } else if (span.column + span.length > p.old_end_col) {
+          const uint32_t tail_len = (span.column + span.length) - static_cast<uint32_t>(p.old_end_col);
+          appended_tail.push_back(make_tail(span, static_cast<uint32_t>(p.new_end_col), tail_len));
+        }
+      }
+      return appended_tail;
+    }
+
+    template <typename T>
+    void truncateRangeVectorAtStart(Vector<T>& start_spans, size_t old_start_col, Vector<T>& appended_tail) {
+      size_t write = 0;
+      for (size_t i = 0; i < start_spans.size(); ++i) {
+        T& item = start_spans[i];
+        const uint32_t span_end = item.column + item.length;
+        if (span_end <= old_start_col) {
+          if (write != i) {
+            start_spans[write] = std::move(item);
+          }
+          ++write;
+        } else if (item.column < old_start_col) {
+          item.length = static_cast<uint32_t>(old_start_col) - item.column;
+          if (write != i) {
+            start_spans[write] = std::move(item);
+          }
+          ++write;
+        }
+      }
+      start_spans.resize(write);
+      for (auto& item : appended_tail) {
+        start_spans.push_back(std::move(item));
+      }
+    }
+
     template <typename T, typename MakeTailFn>
     void adjustRangeLineTree(SparseLineTree<Vector<T>>& tree, const EditParams& p, MakeTailFn&& make_tail) {
       if (tree.empty()) {
@@ -77,31 +167,7 @@ namespace huxerui::codeeditor {
         if (spans == nullptr) {
           return;
         }
-        const int64_t col_delta = static_cast<int64_t>(p.new_end_col) - static_cast<int64_t>(p.old_end_col);
-        for (auto it = spans->begin(); it != spans->end();) {
-          const uint32_t span_end = it->column + it->length;
-          if (span_end <= p.old_start_col) {
-            ++it;
-          } else if (it->column >= p.old_end_col) {
-            it->column = adjustColumn(it->column, p.old_end_col, col_delta);
-            ++it;
-          } else if (it->column >= p.old_start_col && span_end <= p.old_end_col) {
-            it = spans->erase(it);
-          } else if (it->column < p.old_start_col && span_end > p.old_end_col) {
-            const uint32_t deleted = static_cast<uint32_t>(p.old_end_col - p.old_start_col);
-            const uint32_t inserted = static_cast<uint32_t>(p.new_end_col - p.old_start_col);
-            it->length = it->length - deleted + inserted;
-            ++it;
-          } else if (it->column < p.old_start_col) {
-            it->length = static_cast<uint32_t>(p.old_start_col) - it->column;
-            ++it;
-          } else {
-            const uint32_t tail = span_end - static_cast<uint32_t>(p.old_end_col);
-            it->column = static_cast<uint32_t>(p.new_end_col);
-            it->length = tail;
-            ++it;
-          }
-        }
+        adjustRangeVectorSingleLine(*spans, p);
         if (spans->empty()) {
           tree.erase(p.old_start_line);
         }
@@ -111,35 +177,13 @@ namespace huxerui::codeeditor {
       Vector<T> appended_tail;
       if (p.old_end_line != p.old_start_line) {
         if (const Vector<T>* end_spans = tree.find(p.old_end_line)) {
-          for (const auto& span : *end_spans) {
-            if (span.column >= p.old_end_col) {
-              T copy = span;
-              copy.column = static_cast<uint32_t>(p.new_end_col + (span.column - p.old_end_col));
-              appended_tail.push_back(std::move(copy));
-            } else if (span.column + span.length > p.old_end_col) {
-              const uint32_t tail_len = (span.column + span.length) - static_cast<uint32_t>(p.old_end_col);
-              appended_tail.push_back(make_tail(span, static_cast<uint32_t>(p.new_end_col), tail_len));
-            }
-          }
+          appended_tail = collectRangeTailFromEndLine(*end_spans, p, make_tail);
         }
       }
 
       Vector<T>* start_spans = tree.findMut(p.old_start_line);
       if (start_spans != nullptr) {
-        for (auto it = start_spans->begin(); it != start_spans->end();) {
-          const uint32_t span_end = it->column + it->length;
-          if (span_end <= p.old_start_col) {
-            ++it;
-          } else if (it->column < p.old_start_col) {
-            it->length = static_cast<uint32_t>(p.old_start_col) - it->column;
-            ++it;
-          } else {
-            it = start_spans->erase(it);
-          }
-        }
-        for (auto& item : appended_tail) {
-          start_spans->push_back(std::move(item));
-        }
+        truncateRangeVectorAtStart(*start_spans, p.old_start_col, appended_tail);
         if (start_spans->empty()) {
           tree.erase(p.old_start_line);
         }
@@ -148,6 +192,339 @@ namespace huxerui::codeeditor {
       }
 
       tree.adjustLinesForEdit(p.old_start_line, p.old_end_line, p.line_delta);
+    }
+
+    template <typename Entry>
+    void refreshSpanLineEntryMetadata(Entry& entry) {
+      uint32_t max_len = 0;
+      bool sorted = true;
+      bool non_overlapping = true;
+      uint32_t prev_col = 0;
+      uint64_t prev_end = 0;
+      for (size_t i = 0; i < entry.spans.size(); ++i) {
+        const StyleSpan& s = entry.spans[i];
+        if (s.length > max_len) {
+          max_len = s.length;
+        }
+        if (i > 0) {
+          if (s.column < prev_col) {
+            sorted = false;
+            non_overlapping = false;
+          } else if (static_cast<uint64_t>(s.column) < prev_end) {
+            non_overlapping = false;
+          }
+        }
+        prev_col = s.column;
+        const uint64_t end = static_cast<uint64_t>(s.column) + s.length;
+        if (end > prev_end) {
+          prev_end = end;
+        }
+      }
+      entry.max_length = max_len;
+      entry.is_sorted = sorted;
+      entry.is_non_overlapping = sorted && non_overlapping;
+    }
+
+    template <typename Entry>
+    void adjustSpanLineTree(SparseLineTree<Entry>& tree, const EditParams& p) {
+      if (tree.empty()) {
+        return;
+      }
+      auto make_tail = [](const StyleSpan& s, uint32_t col, uint32_t len) {
+        return StyleSpan{col, len, s.style_id};
+      };
+      if (p.old_line_count == 0 && p.new_line_count == 0) {
+        Entry* entry = tree.findMut(p.old_start_line);
+        if (entry == nullptr) {
+          return;
+        }
+        adjustRangeVectorSingleLine(entry->spans, p);
+        if (entry->spans.empty()) {
+          tree.erase(p.old_start_line);
+        } else {
+          refreshSpanLineEntryMetadata(*entry);
+        }
+        return;
+      }
+
+      Vector<StyleSpan> appended_tail;
+      if (p.old_end_line != p.old_start_line) {
+        if (const Entry* end_entry = tree.find(p.old_end_line)) {
+          appended_tail = collectRangeTailFromEndLine(end_entry->spans, p, make_tail);
+        }
+      }
+
+      Entry* start_entry = tree.findMut(p.old_start_line);
+      if (start_entry != nullptr) {
+        truncateRangeVectorAtStart(start_entry->spans, p.old_start_col, appended_tail);
+        if (start_entry->spans.empty()) {
+          tree.erase(p.old_start_line);
+        } else {
+          refreshSpanLineEntryMetadata(*start_entry);
+        }
+      } else if (!appended_tail.empty()) {
+        Entry entry;
+        entry.spans = std::move(appended_tail);
+        refreshSpanLineEntryMetadata(entry);
+        tree.set(p.old_start_line, std::move(entry));
+      }
+
+      tree.adjustLinesForEdit(p.old_start_line, p.old_end_line, p.line_delta);
+    }
+
+    void appendCoalescedSpan(Vector<StyleSpan>& out, uint64_t seg_start, uint64_t seg_end, uint32_t style_id) {
+      if (seg_end <= seg_start) {
+        return;
+      }
+      if (!out.empty() && out.back().style_id == style_id
+          && static_cast<uint64_t>(out.back().column) + out.back().length == seg_start) {
+        out.back().length += static_cast<uint32_t>(seg_end - seg_start);
+      } else {
+        out.push_back({static_cast<uint32_t>(seg_start), static_cast<uint32_t>(seg_end - seg_start), style_id});
+      }
+    }
+
+    // Clip one layer's spans to [col_start, col_end). When sorted, any span overlapping col_start
+    // must begin at or after (col_start - max_length), so lower_bound skips all earlier spans in O(log S).
+    template <typename Entry>
+    void collectClippedLayerSpans(const Entry& entry, uint64_t col_start, uint64_t col_end, Vector<StyleSpan>& out) {
+      const Vector<StyleSpan>& src = entry.spans;
+      if (src.empty() || col_start >= col_end) {
+        return;
+      }
+      size_t i = 0;
+      if (entry.is_sorted) {
+        const uint64_t search_col = col_start > entry.max_length ? (col_start - entry.max_length) : 0;
+        auto it = std::lower_bound(src.begin(), src.end(), search_col,
+                                   [](const StyleSpan& s, uint64_t col) { return static_cast<uint64_t>(s.column) < col; });
+        i = static_cast<size_t>(std::distance(src.begin(), it));
+      }
+      for (; i < src.size(); ++i) {
+        const StyleSpan& s = src[i];
+        if (entry.is_sorted && static_cast<uint64_t>(s.column) >= col_end) {
+          break;
+        }
+        if (s.length == 0) {
+          continue;
+        }
+        const uint64_t s_start = s.column;
+        const uint64_t s_end = s_start + s.length;
+        const uint64_t cs = std::max(s_start, col_start);
+        const uint64_t ce = std::min(s_end, col_end);
+        if (ce > cs) {
+          out.push_back({static_cast<uint32_t>(cs), static_cast<uint32_t>(ce - cs), s.style_id});
+        }
+      }
+    }
+
+    // Fast O(K) k-way event sweep when every active layer is sorted and non-overlapping.
+    // Resolves style precedence from highest layer (OVERLAY) down to lowest (SYNTAX).
+    Vector<StyleSpan> sweepNonOverlappingLayers(
+        const std::array<const Vector<StyleSpan>*, kSpanLayerCount>& layer_spans) {
+      std::array<size_t, kSpanLayerCount> pos{};
+      auto advance_layer = [&](size_t li, uint64_t cur) {
+        const Vector<StyleSpan>* vec = layer_spans[li];
+        if (vec == nullptr) {
+          return;
+        }
+        size_t& p = pos[li];
+        const size_t n = vec->size();
+        while (p < n) {
+          const StyleSpan& s = (*vec)[p];
+          if (s.length == 0 || static_cast<uint64_t>(s.column) + s.length <= cur) {
+            ++p;
+          } else {
+            break;
+          }
+        }
+      };
+
+      constexpr uint64_t kInf = std::numeric_limits<uint64_t>::max();
+      uint64_t cur = kInf;
+      size_t reserve_hint = 0;
+      for (size_t li = 0; li < kSpanLayerCount; ++li) {
+        advance_layer(li, 0);
+        if (layer_spans[li] != nullptr && pos[li] < layer_spans[li]->size()) {
+          cur = std::min<uint64_t>(cur, (*layer_spans[li])[pos[li]].column);
+          reserve_hint += layer_spans[li]->size();
+        }
+      }
+      if (cur == kInf) {
+        return {};
+      }
+
+      Vector<StyleSpan> result;
+      result.reserve(reserve_hint);
+
+      while (true) {
+        for (size_t li = 0; li < kSpanLayerCount; ++li) {
+          advance_layer(li, cur);
+        }
+
+        bool found = false;
+        uint32_t winning_style = 0;
+        uint64_t next_start = kInf;
+        for (int li = static_cast<int>(kSpanLayerCount) - 1; li >= 0; --li) {
+          const size_t uli = static_cast<size_t>(li);
+          const Vector<StyleSpan>* vec = layer_spans[uli];
+          if (vec == nullptr || pos[uli] >= vec->size()) {
+            continue;
+          }
+          const StyleSpan& s = (*vec)[pos[uli]];
+          if (s.column <= cur) {
+            if (!found) {
+              winning_style = s.style_id;
+              found = true;
+            }
+          } else {
+            next_start = std::min<uint64_t>(next_start, s.column);
+          }
+        }
+
+        if (!found) {
+          if (next_start == kInf) {
+            break;
+          }
+          cur = next_start;
+          continue;
+        }
+
+        uint64_t next_event = kInf;
+        for (size_t li = 0; li < kSpanLayerCount; ++li) {
+          const Vector<StyleSpan>* vec = layer_spans[li];
+          if (vec == nullptr || pos[li] >= vec->size()) {
+            continue;
+          }
+          const StyleSpan& s = (*vec)[pos[li]];
+          if (s.column <= cur) {
+            next_event = std::min<uint64_t>(next_event, static_cast<uint64_t>(s.column) + s.length);
+          } else {
+            next_event = std::min<uint64_t>(next_event, s.column);
+          }
+        }
+
+        appendCoalescedSpan(result, cur, next_event, winning_style);
+        cur = next_event;
+      }
+
+      return result;
+    }
+
+    // General O(K log K) fallback for unsorted or intra-layer overlapping spans.
+    // A per-layer min-heap keyed by original caller index preserves exact first-match tie-breaking
+    // within a layer while resolving cross-layer priority (OVERLAY > SEMANTIC > SYNTAX).
+    template <typename Entry>
+    Vector<StyleSpan> mergeGeneralLayers(const std::array<const Entry*, kSpanLayerCount>& found_layers,
+                                         bool clip_range, uint64_t col_start, uint64_t col_end) {
+      struct IndexedSpan {
+        uint64_t start{0};
+        uint64_t end{0};
+        uint32_t style_id{0};
+        size_t orig_idx{0};
+      };
+      struct ActiveSpan {
+        size_t orig_idx{0};
+        uint64_t end{0};
+        uint32_t style_id{0};
+      };
+      struct ActiveSpanGreater {
+        bool operator()(const ActiveSpan& a, const ActiveSpan& b) const {
+          return a.orig_idx > b.orig_idx;
+        }
+      };
+
+      std::array<Vector<IndexedSpan>, kSpanLayerCount> layer_items;
+      Vector<uint64_t> splits;
+      for (size_t li = 0; li < kSpanLayerCount; ++li) {
+        const Entry* entry = found_layers[li];
+        if (entry == nullptr) {
+          continue;
+        }
+        const Vector<StyleSpan>& src = entry->spans;
+        size_t i = 0;
+        if (clip_range && entry->is_sorted) {
+          const uint64_t search_col = col_start > entry->max_length ? (col_start - entry->max_length) : 0;
+          auto it = std::lower_bound(src.begin(), src.end(), search_col,
+                                     [](const StyleSpan& s, uint64_t col) { return static_cast<uint64_t>(s.column) < col; });
+          i = static_cast<size_t>(std::distance(src.begin(), it));
+        }
+        for (; i < src.size(); ++i) {
+          const StyleSpan& s = src[i];
+          if (clip_range && entry->is_sorted && static_cast<uint64_t>(s.column) >= col_end) {
+            break;
+          }
+          if (s.length == 0) {
+            continue;
+          }
+          uint64_t cs = s.column;
+          uint64_t ce = cs + s.length;
+          if (clip_range) {
+            cs = std::max(cs, col_start);
+            ce = std::min(ce, col_end);
+          }
+          if (ce > cs) {
+            layer_items[li].push_back({cs, ce, s.style_id, i});
+            splits.push_back(cs);
+            splits.push_back(ce);
+          }
+        }
+        std::sort(layer_items[li].begin(), layer_items[li].end(),
+                  [](const IndexedSpan& a, const IndexedSpan& b) {
+                    if (a.start != b.start) {
+                      return a.start < b.start;
+                    }
+                    return a.orig_idx < b.orig_idx;
+                  });
+      }
+
+      if (splits.empty()) {
+        return {};
+      }
+      std::sort(splits.begin(), splits.end());
+      splits.erase(std::unique(splits.begin(), splits.end()), splits.end());
+
+      std::array<size_t, kSpanLayerCount> cursors{};
+      std::array<std::priority_queue<ActiveSpan, Vector<ActiveSpan>, ActiveSpanGreater>, kSpanLayerCount> heaps;
+
+      Vector<StyleSpan> result;
+      result.reserve(splits.size());
+      for (size_t i = 0; i + 1 < splits.size(); ++i) {
+        const uint64_t seg_start = splits[i];
+        const uint64_t seg_end = splits[i + 1];
+        if (seg_start >= seg_end) {
+          continue;
+        }
+        for (size_t li = 0; li < kSpanLayerCount; ++li) {
+          const Vector<IndexedSpan>& items = layer_items[li];
+          size_t& cur = cursors[li];
+          auto& heap = heaps[li];
+          while (cur < items.size() && items[cur].start <= seg_start) {
+            if (items[cur].end > seg_start) {
+              heap.push({items[cur].orig_idx, items[cur].end, items[cur].style_id});
+            }
+            ++cur;
+          }
+          while (!heap.empty() && heap.top().end <= seg_start) {
+            heap.pop();
+          }
+        }
+
+        uint32_t found_style_id = 0;
+        bool found = false;
+        for (int li = static_cast<int>(kSpanLayerCount) - 1; li >= 0; --li) {
+          const auto& heap = heaps[static_cast<size_t>(li)];
+          if (!heap.empty()) {
+            found_style_id = heap.top().style_id;
+            found = true;
+            break;
+          }
+        }
+        if (found) {
+          appendCoalescedSpan(result, seg_start, seg_end, found_style_id);
+        }
+      }
+
+      return result;
     }
 
     template <typename T>
@@ -249,12 +626,67 @@ namespace huxerui::codeeditor {
     return decorations;
   }
 
+  LineLayoutDecorations Decorations::getLineLayoutDecorationsInRange(size_t line, size_t col_start, size_t col_end,
+                                                                     bool include_end_points) const {
+    LineLayoutDecorations decorations;
+    if (col_end > col_start) {
+      decorations.spans = getMergedLineSpansInRange(line, col_start, col_end);
+    }
+
+    const Vector<LinkSpan>& links = getLineLinks(line);
+    if (!links.empty() && col_end > col_start) {
+      for (const auto& l : links) {
+        if (l.length == 0) {
+          continue;
+        }
+        const size_t l_start = l.column;
+        const size_t l_end = static_cast<size_t>(l.column) + l.length;
+        const size_t cs = std::max(l_start, col_start);
+        const size_t ce = std::min(l_end, col_end);
+        if (ce > cs) {
+          decorations.links.push_back({static_cast<uint32_t>(cs), static_cast<uint32_t>(ce - cs), l.target});
+        }
+      }
+    }
+
+    const Vector<InlayHint>& hints = getLineInlayHints(line);
+    if (!hints.empty()) {
+      for (const auto& h : hints) {
+        const bool in_range = include_end_points ? (h.column >= col_start && h.column <= col_end)
+                                                 : (h.column >= col_start && h.column < col_end);
+        if (in_range) {
+          decorations.inlay_hints.push_back(h);
+        }
+      }
+    }
+
+    const Vector<PhantomText>& phantoms = getLinePhantomTexts(line);
+    if (!phantoms.empty()) {
+      for (const auto& p : phantoms) {
+        const bool in_range = include_end_points ? (p.column >= col_start && p.column <= col_end)
+                                                 : (p.column >= col_start && p.column < col_end);
+        if (in_range) {
+          decorations.phantom_texts.push_back(p);
+        }
+      }
+    }
+
+    return decorations;
+  }
+
   void Decorations::setLineSpans(size_t line, SpanLayer layer, Vector<StyleSpan>&& spans) {
     const size_t idx = static_cast<size_t>(layer);
     if (idx >= kSpanLayerCount) {
       return;
     }
-    setOrEraseLine(m_layer_spans_[idx], line, std::move(spans));
+    if (spans.empty()) {
+      m_layer_spans_[idx].erase(line);
+    } else {
+      SpanLineEntry entry;
+      entry.spans = std::move(spans);
+      refreshSpanLineEntryMetadata(entry);
+      m_layer_spans_[idx].set(line, std::move(entry));
+    }
   }
 
   void Decorations::setLineInlayHints(size_t line, Vector<InlayHint>&& hints) {
@@ -274,78 +706,76 @@ namespace huxerui::codeeditor {
     if (idx >= kSpanLayerCount) {
       return kEmptySpans;
     }
-    return getOrEmpty(m_layer_spans_[idx], line, kEmptySpans);
+    const SpanLineEntry* found = m_layer_spans_[idx].find(line);
+    return found != nullptr ? found->spans : kEmptySpans;
   }
 
-  Vector<StyleSpan> Decorations::getMergedLineSpans(size_t line) const {
-    std::array<const Vector<StyleSpan>*, kSpanLayerCount> found_layers{};
+  Vector<StyleSpan> Decorations::mergeLineSpans_(size_t line, bool clip_range, uint64_t col_start,
+                                                 uint64_t col_end) const {
+    if (clip_range && col_start >= col_end) {
+      return {};
+    }
+
+    std::array<const SpanLineEntry*, kSpanLayerCount> found_layers{};
     size_t non_empty_count = 0;
-    const Vector<StyleSpan>* single_layer = nullptr;
+    const SpanLineEntry* single_layer = nullptr;
+    bool all_non_overlapping = true;
     for (size_t i = 0; i < kSpanLayerCount; ++i) {
-      if (const Vector<StyleSpan>* spans = m_layer_spans_[i].find(line); spans != nullptr && !spans->empty()) {
-        found_layers[i] = spans;
-        single_layer = spans;
+      if (const SpanLineEntry* entry = m_layer_spans_[i].find(line); entry != nullptr && !entry->spans.empty()) {
+        found_layers[i] = entry;
+        single_layer = entry;
         ++non_empty_count;
+        if (!entry->is_non_overlapping) {
+          all_non_overlapping = false;
+        }
       }
     }
     if (non_empty_count == 0) {
       return {};
     }
     if (non_empty_count == 1) {
-      return *single_layer;
+      if (!clip_range) {
+        return single_layer->spans;
+      }
+      Vector<StyleSpan> clipped;
+      collectClippedLayerSpans(*single_layer, col_start, col_end, clipped);
+      return clipped;
     }
 
-    Vector<uint32_t> splits;
-    for (const Vector<StyleSpan>* layer : found_layers) {
-      if (layer == nullptr) {
-        continue;
-      }
-      for (const auto& span : *layer) {
-        splits.push_back(span.column);
-        splits.push_back(span.column + span.length);
-      }
-    }
-    std::sort(splits.begin(), splits.end());
-    splits.erase(std::unique(splits.begin(), splits.end()), splits.end());
-
-    Vector<StyleSpan> result;
-    for (size_t i = 0; i + 1 < splits.size(); ++i) {
-      const uint32_t seg_start = splits[i];
-      const uint32_t seg_end = splits[i + 1];
-      if (seg_start >= seg_end) {
-        continue;
-      }
-
-      uint32_t found_style_id = 0;
-      bool found = false;
-      for (int layer_idx = static_cast<int>(kSpanLayerCount) - 1; layer_idx >= 0; --layer_idx) {
-        const Vector<StyleSpan>* spans = found_layers[static_cast<size_t>(layer_idx)];
-        if (spans == nullptr) {
+    if (all_non_overlapping) {
+      std::array<Vector<StyleSpan>, kSpanLayerCount> clipped_storage;
+      std::array<const Vector<StyleSpan>*, kSpanLayerCount> layer_ptrs{};
+      size_t active_layers = 0;
+      for (size_t i = 0; i < kSpanLayerCount; ++i) {
+        if (found_layers[i] == nullptr) {
           continue;
         }
-        for (const auto& span : *spans) {
-          if (seg_start >= span.column && seg_start < span.column + span.length) {
-            found_style_id = span.style_id;
-            found = true;
-            break;
+        if (clip_range) {
+          collectClippedLayerSpans(*found_layers[i], col_start, col_end, clipped_storage[i]);
+          if (!clipped_storage[i].empty()) {
+            layer_ptrs[i] = &clipped_storage[i];
+            ++active_layers;
           }
+        } else {
+          layer_ptrs[i] = &found_layers[i]->spans;
+          ++active_layers;
         }
-        if (found) {
-          break;
-        }
       }
-      if (!found) {
-        continue;
+      if (active_layers == 0) {
+        return {};
       }
-
-      if (!result.empty() && result.back().style_id == found_style_id
-          && result.back().column + result.back().length == seg_start) {
-        result.back().length += (seg_end - seg_start);
-      } else {
-        result.push_back({seg_start, seg_end - seg_start, found_style_id});
-      }
+      return sweepNonOverlappingLayers(layer_ptrs);
     }
-    return result;
+
+    return mergeGeneralLayers(found_layers, clip_range, col_start, col_end);
+  }
+
+  Vector<StyleSpan> Decorations::getMergedLineSpans(size_t line) const {
+    return mergeLineSpans_(line, false, 0, std::numeric_limits<uint64_t>::max());
+  }
+
+  Vector<StyleSpan> Decorations::getMergedLineSpansInRange(size_t line, size_t col_start, size_t col_end) const {
+    return mergeLineSpans_(line, true, static_cast<uint64_t>(col_start), static_cast<uint64_t>(col_end));
   }
 
   const Vector<InlayHint>& Decorations::getLineInlayHints(size_t line) const {
@@ -544,7 +974,11 @@ namespace huxerui::codeeditor {
               });
   }
 
-  void Decorations::setFoldRegions(Vector<FoldRegion>&& regions) {
+  FoldRegionsChange Decorations::setFoldRegions(Vector<FoldRegion>&& regions) {
+    if (regions.empty() && m_fold_regions_.empty()) {
+      return {false, false};
+    }
+
     Vector<FoldRegion> old_regions = std::move(m_fold_regions_);
     Vector<FoldRegion> normalized;
     normalized.reserve(regions.size());
@@ -599,7 +1033,27 @@ namespace huxerui::codeeditor {
       m_fold_regions_.push_back(region);
     }
 
+    // Short-circuit unchanged fold sets so async decoration refreshes do not rebuild fold indices
+    // or flush wrapped layout heights unnecessarily.
+    if (m_fold_regions_ == old_regions) {
+      return {false, false};
+    }
+
+    Vector<std::pair<size_t, size_t>> old_collapsed;
+    for (const auto& r : old_regions) {
+      if (r.collapsed) {
+        old_collapsed.emplace_back(r.start_line, r.end_line);
+      }
+    }
+    Vector<std::pair<size_t, size_t>> new_collapsed;
+    for (const auto& r : m_fold_regions_) {
+      if (r.collapsed) {
+        new_collapsed.emplace_back(r.start_line, r.end_line);
+      }
+    }
+
     rebuildFoldIndices_();
+    return {true, old_collapsed != new_collapsed};
   }
 
   // Prefers a region starting exactly at `line`; otherwise scans backward from `upper_bound(line)`
@@ -781,9 +1235,7 @@ namespace huxerui::codeeditor {
 
     // StyleSpan (all layers)
     for (size_t li = 0; li < kSpanLayerCount; ++li) {
-      adjustRangeLineTree(m_layer_spans_[li], p, [](const StyleSpan& s, uint32_t col, uint32_t len) {
-        return StyleSpan{col, len, s.style_id};
-      });
+      adjustSpanLineTree(m_layer_spans_[li], p);
     }
 
     // InlayHint & PhantomText (point decorations)
