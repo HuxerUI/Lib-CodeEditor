@@ -774,13 +774,14 @@ namespace huxerui::codeeditor {
         context.result_code = ImeResultCode::REJECTED;
         return context;
       }
-      const EditingBufferState& buffer = *m_ime_session_->editing_buffer;
+      const EditingBufferState* buffer_ptr = &*m_ime_session_->editing_buffer;
+      const EditingBufferState& buffer = *buffer_ptr;
       total_length = static_cast<int64_t>(StrUtil::utf16Length(buffer.text));
-      source_boundary = [&buffer](size_t offset) {
-        return isUtf16Boundary(buffer.text, offset);
+      source_boundary = [buffer_ptr](size_t offset) {
+        return isUtf16Boundary(buffer_ptr->text, offset);
       };
-      source_slice = [&buffer](size_t start, size_t end) {
-        return utf16Slice(buffer.text, start, end);
+      source_slice = [buffer_ptr](size_t start, size_t end) {
+        return utf16Slice(buffer_ptr->text, start, end);
       };
       const int64_t base = static_cast<int64_t>(m_document_->getCharIndexFromPosition(buffer.document_range.start));
       selection_anchor = static_cast<int64_t>(m_document_->getCharIndexFromPosition(m_caret_.anchor)) - base;
@@ -794,14 +795,19 @@ namespace huxerui::codeeditor {
       const size_t editing_length = documentUtf16Length();
       selection_anchor = static_cast<int64_t>(m_document_->getCharIndexFromPosition(m_caret_.anchor));
       selection_active = static_cast<int64_t>(m_document_->getCharIndexFromPosition(m_caret_.active));
-      auto document_boundary = [&](size_t offset) {
+      auto document_boundary = [this, editing_length](size_t offset) {
         if (offset > editing_length) {
           return false;
         }
         const TextPosition position = m_document_->getPositionFromCharIndex(offset);
-        return UnicodeUtil::isCodePointBoundary(m_document_->getLineU16TextRef(position.line), position.column);
+        const uint32_t line_cols = m_document_->getLineColumns(position.line);
+        if (position.column == 0 || position.column >= line_cols) {
+          return true;
+        }
+        const U16String pair = m_document_->getLineSliceU16(position.line, position.column - 1, 2);
+        return pair.size() < 2 || !(UnicodeUtil::isLeadSurrogate(pair[0]) && UnicodeUtil::isTrailSurrogate(pair[1]));
       };
-      auto document_slice = [&](size_t start, size_t end) {
+      auto document_slice = [this](size_t start, size_t end) {
         return logicalizeLineEndings(m_document_->getU8Text(textRangeFromUtf16Offsets(start, end)));
       };
       if (hasComposition()) {
@@ -814,13 +820,13 @@ namespace huxerui::codeeditor {
           const size_t removed_end = static_cast<size_t>(composition_end);
           const size_t removed_length = removed_end - removed_start;
           total_length = static_cast<int64_t>(editing_length - removed_length);
-          source_boundary = [&, removed_start, removed_length](size_t offset) {
+          source_boundary = [document_boundary, removed_start, removed_length](size_t offset) {
             if (offset <= removed_start) {
               return document_boundary(offset);
             }
             return document_boundary(offset + removed_length);
           };
-          source_slice = [&, removed_start, removed_length](size_t start, size_t end) {
+          source_slice = [document_slice, removed_start, removed_length](size_t start, size_t end) {
             U8String text;
             if (start < removed_start) {
               text += document_slice(start, std::min(end, removed_start));

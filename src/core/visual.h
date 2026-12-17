@@ -278,9 +278,9 @@ namespace huxerui::codeeditor {
     /// Whether split line should be rendered
     bool split_line_visible{true};
     /// Current horizontal scroll offset
-    float scroll_x{0};
+    double scroll_x{0};
     /// Current vertical scroll offset
-    float scroll_y{0};
+    double scroll_y{0};
     /// Editor viewport size
     Size viewport_size;
     /// Current line background coordinate

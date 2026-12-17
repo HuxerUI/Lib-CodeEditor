@@ -43,9 +43,9 @@ struct SelectionChangedEvent {
 /// @brief Updated viewport offsets in logical layout units.
 struct ScrollChangedEvent {
   /// Horizontal content offset.
-  float scroll_x = 0.0F;
+  double scroll_x = 0.0;
   /// Vertical content offset.
-  float scroll_y = 0.0F;
+  double scroll_y = 0.0;
 };
 
 /// @brief Updated editor scale.

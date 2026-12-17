@@ -17,12 +17,15 @@
 #include "core/macro.h"
 
 namespace huxerui::codeeditor {
-  /// Base data source class (for in-memory string, file mapping, etc.)
-  class Buffer {
+  /// Base read-only byte source (in-memory string, memory-mapped file, etc.).
+  class TextBuffer {
   public:
-    virtual ~Buffer() = default;
+    virtual ~TextBuffer() = default;
+
     virtual const char* data() const = 0;
+
     virtual size_t size() const = 0;
+
     virtual char operator[](size_t index) const = 0;
 
     template<typename Func, typename = std::enable_if_t<kIsLambdaWithSignature<Func, void, const char&>>>
@@ -35,32 +38,41 @@ namespace huxerui::codeeditor {
     }
   };
 
-  /// UTF-8 string buffer (readable and writable)
-  class U8StringBuffer : public Buffer {
+  /// UTF-8 string-backed text buffer.
+  class StringTextBuffer : public TextBuffer {
   public:
-    U8StringBuffer();
-    U8StringBuffer(U8String&& str);
-    U8StringBuffer(const U8String& str);
+    StringTextBuffer();
+    explicit StringTextBuffer(U8String&& str);
+    explicit StringTextBuffer(const U8String& str);
+
     const char* data() const override;
+
     size_t size() const override;
+
     char operator[](size_t index) const override;
 
     void append(const U8String& text);
+
     size_t currentEnd() const;
+
   private:
     U8String m_string_buf_;
   };
 
-  /// File memory-mapped buffer implementation (read-only)
-  class MappedFileBuffer : public Buffer {
+  /// Read-only memory-mapped file text buffer.
+  class MappedFileTextBuffer : public TextBuffer {
   public:
-    MappedFileBuffer(const U8String& path);
-    ~MappedFileBuffer() override;
+    explicit MappedFileTextBuffer(const U8String& path);
+    ~MappedFileTextBuffer() override;
 
     const char* data() const override;
+
     size_t size() const override;
+
     char operator[](size_t index) const override;
+
     bool isValid() const;
+
   private:
     char* m_data_ = nullptr;
     size_t m_size_ = 0;

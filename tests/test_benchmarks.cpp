@@ -9,8 +9,20 @@
 #include "core/editor_core.h"
 #include "core/utility.h"
 
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
+
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#include <sys/resource.h>
+#elif defined(__linux__)
+#include <sys/resource.h>
+#endif
 
 namespace {
 
@@ -101,15 +113,15 @@ TEST_CASE("Benchmark UTF-8 and UTF-16 conversion", "[benchmark][unicode]") {
 TEST_CASE("Benchmark document loading, editing, and render model rebuild", "[benchmark][core]") {
   const std::string large_text = MakeCodeDocument(10000);
 
-  BENCHMARK("Load 10k-line LineArrayDocument") {
-    auto doc = std::make_shared<ce::LineArrayDocument>(large_text);
+  BENCHMARK("Load 10k-line CoreDocument") {
+    auto doc = std::make_shared<ce::CoreDocument>(large_text);
     return doc->getLineCount();
   };
 
   auto measurer = std::make_shared<BenchMeasurer>();
   ce::EditorCore editor(measurer, ce::CoreOptions{});
   editor.setViewport({1080.0F, 720.0F});
-  auto doc = std::make_shared<ce::LineArrayDocument>(large_text);
+  auto doc = std::make_shared<ce::CoreDocument>(large_text);
   editor.loadDocument(doc);
 
   // Populate realistic syntax spans, diagnostics, and string-ID gutter icons for the first 200 lines.
@@ -146,7 +158,7 @@ TEST_CASE("Benchmark search and inline diff", "[benchmark][search][diff]") {
   auto measurer = std::make_shared<BenchMeasurer>();
   ce::EditorCore editor(measurer, ce::CoreOptions{});
   editor.setViewport({1080.0F, 720.0F});
-  editor.loadDocument(std::make_shared<ce::LineArrayDocument>(text_5k));
+  editor.loadDocument(std::make_shared<ce::CoreDocument>(text_5k));
 
   BENCHMARK("Literal search across 5k lines") {
     editor.search({.pattern = "compute_step"});
@@ -204,4 +216,559 @@ TEST_CASE("Benchmark HuxerUI windowless UI typing and scrolling frames", "[bench
     ui.Pump();
     return editor.GetTotalLineCount();
   };
+}
+
+namespace {
+
+double CurrentMemoryMB() {
+#if defined(__APPLE__)
+  task_vm_info_data_t vm_info{};
+  mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+  if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&vm_info), &count) == KERN_SUCCESS) {
+    return static_cast<double>(vm_info.phys_footprint) / (1024.0 * 1024.0);
+  }
+#elif defined(__linux__)
+  rusage usage{};
+  if (getrusage(RUSAGE_SELF, &usage) == 0) {
+    return static_cast<double>(usage.ru_maxrss) / 1024.0;
+  }
+#endif
+  return 0.0;
+}
+
+template <class Fn>
+double MeasureMs(Fn&& fn) {
+  const auto t0 = std::chrono::steady_clock::now();
+  fn();
+  const auto t1 = std::chrono::steady_clock::now();
+  return std::chrono::duration<double, std::milli>(t1 - t0).count();
+}
+
+struct TempFileGuard {
+  std::filesystem::path path;
+  ~TempFileGuard() {
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+  }
+};
+
+class ConfigurableMeasurer final : public ce::CoreTextMeasurer {
+ public:
+  explicit ConfigurableMeasurer(float line_height)
+      : ascent_(-line_height * 0.75F), descent_(line_height * 0.25F) {}
+
+  float measureWidth(std::string_view utf8_text, int32_t) override {
+    return static_cast<float>(utf8_text.size()) * 8.0F;
+  }
+
+  float measureInlayHintWidth(std::string_view utf8_text) override {
+    return static_cast<float>(utf8_text.size()) * 7.0F;
+  }
+
+  float measureIconWidth(std::string_view) override { return 16.0F; }
+  ce::CoreFontMetrics getFontMetrics() override { return {ascent_, descent_}; }
+
+ private:
+  float ascent_;
+  float descent_;
+};
+
+class NoOpDecorationProvider final : public ce::DecorationProvider {
+ public:
+  std::set<ce::DecorationType> GetCapabilities() const override {
+    return {ce::DecorationType::SyntaxHighlight};
+  }
+
+  Task<void> ProvideDecorations(ce::DecorationContext context, ce::DecorationReceiver receiver) override {
+    ++invocations;
+    last_snapshot_bytes = context.document.IsValid() ? context.document.GetByteLength() : 0;
+    ce::DecorationResult result;
+    result.syntax_spans.mode = ce::ApplyMode::Merge;
+    receiver.Accept(std::move(result));
+    co_return;
+  }
+
+  std::size_t invocations = 0;
+  std::size_t last_snapshot_bytes = 0;
+};
+
+}  // namespace
+
+TEST_CASE("Quantify 1,000,000-line baseline performance and memory", "[.large-file]") {
+  constexpr std::size_t kLines = 1'000'000;
+  const std::string source = MakeCodeDocument(kLines);
+  const double file_mb = static_cast<double>(source.size()) / (1024.0 * 1024.0);
+
+  TempFileGuard temp_file{std::filesystem::temp_directory_path() / "codeeditor_bench_1m.cpp"};
+  {
+    std::ofstream ofs(temp_file.path, std::ios::binary | std::ios::trunc);
+    REQUIRE(ofs.good());
+    ofs.write(source.data(), static_cast<std::streamsize>(source.size()));
+    REQUIRE(ofs.good());
+  }
+
+  std::printf("\n==================== 1,000,000-LINE BENCHMARK REPORT ====================\n");
+  std::printf("Lines: %zu | Raw size: %.2f MB | sizeof(PieceTreeSpan): %zu B | sizeof(PieceTreeNode): %zu B\n",
+              kLines, file_mb, sizeof(ce::PieceTreeSpan), sizeof(ce::PieceTreeNode));
+  std::printf("Initial phys_footprint (with source string in RAM): %.2f MB\n", CurrentMemoryMB());
+  std::fflush(stdout);
+
+  // -------------------------------------------------------------------------
+  // 1. Load & Initial Open
+  // -------------------------------------------------------------------------
+  std::printf("\n[1] Load & First Frame\n");
+  {
+    const double mem_before = CurrentMemoryMB();
+    std::shared_ptr<ce::CoreDocument> doc;
+    const double load_ms = MeasureMs([&] { doc = std::make_shared<ce::CoreDocument>(source); });
+    const double mem_after = CurrentMemoryMB();
+    REQUIRE(doc->getLineCount() == kLines + 1);
+
+    auto measurer = std::make_shared<ConfigurableMeasurer>(20.0F);
+    ce::EditorCore editor(measurer, ce::CoreOptions{});
+    editor.setViewport({1280.0F, 800.0F});
+    ce::EditorRenderModel model;
+    const double first_frame_ms = MeasureMs([&] {
+      editor.loadDocument(doc);
+      editor.buildRenderModel(model);
+    });
+    const double mem_rendered = CurrentMemoryMB();
+    std::printf("  CoreDocument(string) : load = %8.2f ms | first_frame = %7.2f ms | mem_delta = +%6.2f MB (post-frame +%6.2f MB)\n",
+                load_ms, first_frame_ms, mem_after - mem_before, mem_rendered - mem_before);
+    std::fflush(stdout);
+  }
+
+  {
+    const double mem_before = CurrentMemoryMB();
+    std::shared_ptr<ce::CoreDocument> doc;
+    const double load_ms = MeasureMs([&] {
+      auto buf = std::make_unique<ce::MappedFileTextBuffer>(temp_file.path.string());
+      REQUIRE(buf->isValid());
+      doc = std::make_shared<ce::CoreDocument>(std::move(buf));
+    });
+    const double mem_after = CurrentMemoryMB();
+    REQUIRE(doc->getLineCount() == kLines + 1);
+
+    auto measurer = std::make_shared<ConfigurableMeasurer>(20.0F);
+    ce::EditorCore editor(measurer, ce::CoreOptions{});
+    editor.setViewport({1280.0F, 800.0F});
+    ce::EditorRenderModel model;
+    const double first_frame_ms = MeasureMs([&] {
+      editor.loadDocument(doc);
+      editor.buildRenderModel(model);
+    });
+    const double mem_rendered = CurrentMemoryMB();
+    std::printf("  CoreDocument(mmap)   : load = %8.2f ms | first_frame = %7.2f ms | mem_delta = +%6.2f MB (post-frame +%6.2f MB)\n",
+                load_ms, first_frame_ms, mem_after - mem_before, mem_rendered - mem_before);
+    std::fflush(stdout);
+  }
+
+  // -------------------------------------------------------------------------
+  // 2. Jump & Scroll Near Bottom (Line 999,000)
+  // -------------------------------------------------------------------------
+  std::printf("\n[2] Jump & Scroll Near Line 999,000\n");
+  {
+    auto buf = std::make_unique<ce::MappedFileTextBuffer>(temp_file.path.string());
+    auto doc = std::make_shared<ce::CoreDocument>(std::move(buf));
+    auto measurer = std::make_shared<ConfigurableMeasurer>(20.0F);
+    ce::EditorCore editor(measurer, ce::CoreOptions{});
+    editor.setViewport({1280.0F, 800.0F});
+    editor.loadDocument(doc);
+    ce::EditorRenderModel model;
+    editor.buildRenderModel(model);
+
+    const double line_h = static_cast<double>(editor.getLayoutMetrics().font_height) * 1.2;
+    const double bottom_y = 999000.0 * line_h;
+    const double jump_setscroll_ms = MeasureMs([&] {
+      editor.setScroll(0.0, bottom_y);
+      editor.buildRenderModel(model);
+    });
+    const auto first_vis_after_jump = model.lines.empty() ? 0 : model.lines.front().line_number;
+
+    constexpr int kScrollSteps = 10;
+    const double scroll_down_ms = MeasureMs([&] {
+      for (int step = 1; step <= kScrollSteps; ++step) {
+        editor.setScroll(0.0, bottom_y + static_cast<double>(step) * line_h);
+        editor.buildRenderModel(model);
+      }
+    });
+
+    const double scroll_up_ms = MeasureMs([&] {
+      for (int step = 1; step <= kScrollSteps; ++step) {
+        editor.setScroll(0.0, bottom_y - static_cast<double>(step) * line_h);
+        editor.buildRenderModel(model);
+      }
+    });
+
+    std::printf("  PieceTree(mmap) setScroll(999k) + frame : %8.2f ms (first_vis_line=%d)\n",
+                jump_setscroll_ms, first_vis_after_jump);
+    std::printf("  PieceTree(mmap) scroll DOWN 1x%d @999k  : total = %8.2f ms | avg = %7.3f ms/frame\n",
+                kScrollSteps, scroll_down_ms, scroll_down_ms / kScrollSteps);
+    std::printf("  PieceTree(mmap) scroll UP   1x%d @999k  : total = %8.2f ms | avg = %7.3f ms/frame\n",
+                kScrollSteps, scroll_up_ms, scroll_up_ms / kScrollSteps);
+    std::fflush(stdout);
+  }
+
+  for (std::size_t target : {100'000UL, 300'000UL, 999'000UL}) {
+    const double mem_before = CurrentMemoryMB();
+    auto buf = std::make_unique<ce::MappedFileTextBuffer>(temp_file.path.string());
+    auto doc = std::make_shared<ce::CoreDocument>(std::move(buf));
+    auto measurer = std::make_shared<ConfigurableMeasurer>(20.0F);
+    ce::EditorCore editor(measurer, ce::CoreOptions{});
+    editor.setViewport({1280.0F, 800.0F});
+    editor.loadDocument(doc);
+    const double mem_loaded = CurrentMemoryMB();
+    const double ms = MeasureMs([&] { editor.scrollToLine(target, ce::ScrollBehavior::GOTO_TOP); });
+    const double mem_after = CurrentMemoryMB();
+    std::printf("  PieceTree scrollToLine(%7zu)         : %8.3f ms | layout cache mem_delta = +%6.2f MB (total +%6.2f MB)\n",
+                target, ms, mem_after - mem_loaded, mem_after - mem_before);
+    std::fflush(stdout);
+  }
+
+  // -------------------------------------------------------------------------
+  // 3. Editing Latency (Core) on 1,000,000 Lines
+  // -------------------------------------------------------------------------
+  std::printf("\n[3] Core Editing Latency (1,000,000 Lines)\n");
+  {
+    auto buf = std::make_unique<ce::MappedFileTextBuffer>(temp_file.path.string());
+    auto doc = std::make_shared<ce::CoreDocument>(std::move(buf));
+    auto measurer = std::make_shared<ConfigurableMeasurer>(20.0F);
+    ce::EditorCore editor(measurer, ce::CoreOptions{});
+    editor.setViewport({1280.0F, 800.0F});
+    editor.loadDocument(doc);
+    ce::EditorRenderModel model;
+    editor.buildRenderModel(model);
+
+    constexpr int kOps = 10;
+    editor.setCursorPosition({10, 5});
+    const double char_top_ms = MeasureMs([&] {
+      for (int i = 0; i < kOps; ++i) {
+        editor.insertText("a");
+        editor.buildRenderModel(model);
+      }
+    });
+
+    const double nl_top_ms = MeasureMs([&] {
+      for (int i = 0; i < kOps; ++i) {
+        editor.insertText("\n");
+        editor.buildRenderModel(model);
+      }
+    });
+
+    const double bs_top_ms = MeasureMs([&] {
+      for (int i = 0; i < kOps; ++i) {
+        editor.backspace();
+        editor.buildRenderModel(model);
+      }
+    });
+
+    // Edit near bottom (line 999,000) right after top edits
+    const double line_h = static_cast<double>(editor.getLayoutMetrics().font_height) * 1.2;
+    editor.setScroll(0.0, 999000.0 * line_h);
+    editor.buildRenderModel(model);
+    editor.setCursorPosition({999000, 5});
+    constexpr int kBottomOps = 10;
+    const double char_bottom_ms = MeasureMs([&] {
+      for (int i = 0; i < kBottomOps; ++i) {
+        editor.insertText("b");
+        editor.buildRenderModel(model);
+      }
+    });
+
+    // Fragment PieceTree with 500 scattered edits across lines 10..510, then time edits at line 10
+    for (std::size_t i = 0; i < 500; ++i) {
+      editor.setCursorPosition({10 + i, 4});
+      editor.insertText("x");
+    }
+    editor.setScroll(0.0, 0.0);
+    editor.setCursorPosition({10, 5});
+    const double char_frag_ms = MeasureMs([&] {
+      for (int i = 0; i < kOps; ++i) {
+        editor.insertText("z");
+        editor.buildRenderModel(model);
+      }
+    });
+
+    std::printf("  PieceTree insert 'a'  @line 10  + frame : avg = %7.3f ms/op (x%d)\n", char_top_ms / kOps, kOps);
+    std::printf("  PieceTree insert '\\n' @line 10  + frame : avg = %7.3f ms/op (x%d)\n", nl_top_ms / kOps, kOps);
+    std::printf("  PieceTree backspace   @line 10  + frame : avg = %7.3f ms/op (x%d)\n", bs_top_ms / kOps, kOps);
+    std::printf("  PieceTree insert 'b'  @line 999k+ frame : avg = %7.3f ms/op (x%d)\n", char_bottom_ms / kBottomOps, kBottomOps);
+    std::printf("  PieceTree insert 'z'  @line 10 (500 frags): avg = %7.3f ms/op (x%d)\n", char_frag_ms / kOps, kOps);
+    std::fflush(stdout);
+  }
+
+  // -------------------------------------------------------------------------
+  // 4. Decorations & Folds Overhead (1M spans + 50k fold regions)
+  // -------------------------------------------------------------------------
+  std::printf("\n[4] Decorations & Fold Regions Overhead (1,000,000 Lines)\n");
+  {
+    auto buf = std::make_unique<ce::MappedFileTextBuffer>(temp_file.path.string());
+    auto doc = std::make_shared<ce::CoreDocument>(std::move(buf));
+    auto measurer = std::make_shared<ConfigurableMeasurer>(20.0F);
+    ce::EditorCore editor(measurer, ce::CoreOptions{});
+    editor.setViewport({1280.0F, 800.0F});
+    editor.loadDocument(doc);
+
+    const double mem_before = CurrentMemoryMB();
+    ce::Vector<std::pair<size_t, ce::Vector<ce::StyleSpan>>> spans;
+    spans.reserve(kLines);
+    for (std::size_t line = 0; line < kLines; ++line) {
+      spans.push_back({line, {{0, 3, 1}, {4, 10, 2}, {17, 12, 3}}});
+    }
+    ce::Vector<ce::FoldRegion> folds;
+    folds.reserve(50'000);
+    for (std::size_t i = 0; i < 50'000; ++i) {
+      folds.push_back({i * 20, i * 20 + 15, false});
+    }
+    const double populate_ms = MeasureMs([&] {
+      editor.setBatchLineSpans(ce::SpanLayer::SYNTAX, std::move(spans));
+      editor.setFoldRegions(std::move(folds));
+    });
+    const double mem_after = CurrentMemoryMB();
+
+    ce::EditorRenderModel model;
+    editor.setScroll(0.0, 500000.0 * 20.0);
+    editor.buildRenderModel(model);
+    constexpr int kFrames = 10;
+    const double frame_with_folds_ms = MeasureMs([&] {
+      for (int i = 0; i < kFrames; ++i) {
+        editor.setScroll(0.0, (500000.0 + static_cast<double>(i)) * 20.0);
+        editor.buildRenderModel(model);
+      }
+    });
+
+    editor.setScroll(0.0, 0.0);
+    editor.setCursorPosition({10, 5});
+    constexpr int kEditOps = 10;
+    const double nl_with_deco_ms = MeasureMs([&] {
+      for (int i = 0; i < kEditOps; ++i) {
+        editor.insertText("\n");
+        editor.buildRenderModel(model);
+      }
+    });
+
+    std::printf("  Populate 1M syntax lines + 50k folds    : %8.2f ms | mem_delta = +%6.2f MB\n",
+                populate_ms, mem_after - mem_before);
+    std::printf("  Render frame @500k w/ 50k folds (B-Tree): avg = %7.3f ms/frame (x%d)\n",
+                frame_with_folds_ms / kFrames, kFrames);
+    std::printf("  Insert '\\n' @line 10 w/ 1M spans+50k fold: avg = %7.3f ms/op (x%d)\n",
+                nl_with_deco_ms / kEditOps, kEditOps);
+    std::fflush(stdout);
+  }
+
+  // -------------------------------------------------------------------------
+  // 5. IME / Char-Index Conversion Overhead
+  // -------------------------------------------------------------------------
+  std::printf("\n[5] IME / Global UTF-16 Offset Queries (1,000,000 Lines)\n");
+  {
+    auto buf = std::make_unique<ce::MappedFileTextBuffer>(temp_file.path.string());
+    auto doc = std::make_shared<ce::CoreDocument>(std::move(buf));
+    doc->insertU8Text({10, 0}, "x");
+
+    const double mem_before = CurrentMemoryMB();
+    std::size_t char_idx = 0;
+    const double pos_to_idx_ms = MeasureMs([&] {
+      char_idx = doc->getCharIndexFromPosition({999'000, 5});
+    });
+    const double mem_mid = CurrentMemoryMB();
+
+    ce::TextPosition pos{};
+    const double idx_to_pos_ms = MeasureMs([&] {
+      pos = doc->getPositionFromCharIndex(char_idx / 2);
+    });
+    const double mem_after = CurrentMemoryMB();
+    REQUIRE(pos.line > 0);
+
+    std::printf("  PieceTree getCharIndexFromPosition(999k): %8.4f ms | mem_delta = +%6.2f MB (char_idx=%zu)\n",
+                pos_to_idx_ms, mem_mid - mem_before, char_idx);
+    std::printf("  PieceTree getPositionFromCharIndex(mid) : %8.4f ms | mem_delta = +%6.2f MB (line=%zu, col=%zu)\n",
+                idx_to_pos_ms, mem_after - mem_mid, pos.line, pos.column);
+    std::fflush(stdout);
+  }
+
+  // -------------------------------------------------------------------------
+  // 6. Double-Precision Vertical Coordinate Accuracy at Line 999,000
+  // -------------------------------------------------------------------------
+  std::printf("\n[6] Double-Precision Vertical Scroll Accuracy at Line 999,000\n");
+  for (float lh : {20.0F, 21.3F, 28.0F}) {
+    auto buf = std::make_unique<ce::MappedFileTextBuffer>(temp_file.path.string());
+    auto doc = std::make_shared<ce::CoreDocument>(std::move(buf));
+    auto measurer = std::make_shared<ConfigurableMeasurer>(lh);
+    ce::EditorCore editor(measurer, ce::CoreOptions{});
+    editor.setViewport({1280.0F, 800.0F});
+    editor.loadDocument(doc);
+    const double exact_lh = static_cast<double>(editor.getLayoutMetrics().font_height) * 1.2;
+    const double target_y = 999000.0 * exact_lh;
+    editor.setScroll(0.0, target_y);
+    const double y0 = editor.getScrollMetrics().scroll_y;
+    editor.setScroll(0.0, target_y + 1.0);
+    const double y1 = editor.getScrollMetrics().scroll_y;
+    ce::EditorRenderModel model;
+    editor.buildRenderModel(model);
+    const int first_vis = model.lines.empty() ? -1 : model.lines.front().line_number;
+    std::printf("  line_height = %4.1f px : scroll_y = %12.2f | (y+1.0 - y) = %.6f px | first_vis_line = %d\n",
+                lh, y0, y1 - y0, first_vis);
+    REQUIRE(y1 - y0 == Catch::Approx(1.0).margin(1e-6));
+  }
+  std::fflush(stdout);
+
+  // -------------------------------------------------------------------------
+  // 7. Full HuxerUI CodeEditor UI Layer (UiTest) on 1,000,000 Lines
+  // -------------------------------------------------------------------------
+  std::printf("\n[7] Full HuxerUI CodeEditor UI Layer (Document::FromFile 1M lines)\n");
+  {
+    const double mem_before = CurrentMemoryMB();
+    const ce::EditorController editor;
+    const ce::Document file_doc = ce::Document::FromFile(File(temp_file.path.string()));
+    const BenchApp app([&] {
+      return ce::CodeEditor(editor, {.document = file_doc});
+    });
+
+    UiTest ui(app.app, {.viewport = {1280, 800}});
+    const double mount_ms = MeasureMs([&] {
+      ui.UpdateWindowLifecycleState(WindowLifecycleState::Active);
+      ui.Pump();
+    });
+    const double mem_mounted = CurrentMemoryMB();
+    REQUIRE(editor.GetTotalLineCount() == kLines + 1);
+
+    REQUIRE(ui.FindSemantics(UiSemanticSelector::Role(SemanticRole::TextField)).Exists());
+
+    ui.TapAt({120, 20}, {.device_kind = PointerDeviceKind::Mouse});
+    ui.Pump();
+
+    // Measure pure full-doc GetText() cost for reference
+    const double get_text_ms = MeasureMs([&] {
+      volatile std::size_t sz = editor.GetDocument()->GetText().size();
+      (void)sz;
+    });
+
+    // Scroll BEFORE adding any DecorationProvider
+    constexpr int kUiScrolls = 10;
+    double scroll_send_no_prov_ms = 0.0;
+    double scroll_pump_no_prov_ms = 0.0;
+    for (int i = 0; i < kUiScrolls; ++i) {
+      scroll_send_no_prov_ms += MeasureMs([&] { ui.SendScroll({.position = {400, 400}, .delta_y = 60.0F}); });
+      scroll_pump_no_prov_ms += MeasureMs([&] { ui.Pump(); });
+    }
+
+    // Typing BEFORE adding any DecorationProvider (split InsertText vs Pump)
+    constexpr int kUiOps = 5;
+    double insert_only_ms = 0.0;
+    double pump_after_insert_ms = 0.0;
+    for (int i = 0; i < kUiOps; ++i) {
+      insert_only_ms += MeasureMs([&] { editor.InsertText("a"); });
+      pump_after_insert_ms += MeasureMs([&] { ui.Pump(); });
+    }
+
+    auto provider = std::make_shared<NoOpDecorationProvider>();
+    editor.AddDecorationProvider(provider);
+    ui.Pump();
+    double insert_prov_ms = 0.0;
+    double pump_prov_ms = 0.0;
+    for (int i = 0; i < kUiOps; ++i) {
+      insert_prov_ms += MeasureMs([&] { editor.InsertText("b"); });
+      pump_prov_ms += MeasureMs([&] { ui.Pump(); });
+    }
+
+    double scroll_send_prov_ms = 0.0;
+    double scroll_pump_prov_ms = 0.0;
+    for (int i = 0; i < kUiScrolls; ++i) {
+      scroll_send_prov_ms += MeasureMs([&] { ui.SendScroll({.position = {400, 400}, .delta_y = 60.0F}); });
+      scroll_pump_prov_ms += MeasureMs([&] { ui.Pump(); });
+    }
+
+    std::printf("  UI Mount + first Pump (FromFile)         : %8.2f ms | mem_delta = +%6.2f MB\n",
+                mount_ms, mem_mounted - mem_before);
+    std::printf("  Document::GetText() raw cost (51.3 MB)   : %8.2f ms\n", get_text_ms);
+    std::printf("  UI SendScroll + Pump (no provider)       : send = %6.2f ms | pump = %6.2f ms | total = %7.2f ms/frame (x%d)\n",
+                scroll_send_no_prov_ms / kUiScrolls, scroll_pump_no_prov_ms / kUiScrolls,
+                (scroll_send_no_prov_ms + scroll_pump_no_prov_ms) / kUiScrolls, kUiScrolls);
+    std::printf("  UI InsertText + Pump (no provider)       : edit = %6.2f ms | pump = %6.2f ms | total = %7.2f ms/key   (x%d)\n",
+                insert_only_ms / kUiOps, pump_after_insert_ms / kUiOps,
+                (insert_only_ms + pump_after_insert_ms) / kUiOps, kUiOps);
+    std::printf("  UI InsertText + Pump (w/ DecoProvider)   : edit = %6.2f ms | pump = %6.2f ms | total = %7.2f ms/key   (x%d, snapshot=%zu B, calls=%zu)\n",
+                insert_prov_ms / kUiOps, pump_prov_ms / kUiOps,
+                (insert_prov_ms + pump_prov_ms) / kUiOps, kUiOps, provider->last_snapshot_bytes, provider->invocations);
+    std::printf("  UI SendScroll + Pump (w/ DecoProvider)   : send = %6.2f ms | pump = %6.2f ms | total = %7.2f ms/frame (x%d)\n",
+                scroll_send_prov_ms / kUiScrolls, scroll_pump_prov_ms / kUiScrolls,
+                (scroll_send_prov_ms + scroll_pump_prov_ms) / kUiScrolls, kUiScrolls);
+    std::fflush(stdout);
+  }
+
+  // -------------------------------------------------------------------------
+  // 8. 10 MB Single-Line Minified JSON (WrapMode::NONE + WrapMode::CHAR_BREAK)
+  // -------------------------------------------------------------------------
+  std::printf("\n[8] 10 MB Single-Line Minified JSON\n");
+  {
+    constexpr std::size_t kTargetBytes = 10 * 1024 * 1024;
+    std::string json;
+    json.reserve(kTargetBytes + 64);
+    json.push_back('[');
+    for (std::size_t i = 0; json.size() < kTargetBytes; ++i) {
+      if (i > 0) json.push_back(',');
+      json += "{\"id\":";
+      json += std::to_string(i);
+      json += ",\"name\":\"item_value\",\"active\":true}";
+    }
+    json.push_back(']');
+
+    const double mem_before = CurrentMemoryMB();
+    std::shared_ptr<ce::CoreDocument> doc;
+    const double load_ms = MeasureMs([&] { doc = std::make_shared<ce::CoreDocument>(json); });
+    const double mem_after = CurrentMemoryMB();
+
+    auto measurer = std::make_shared<ConfigurableMeasurer>(20.0F);
+    ce::EditorCore editor(measurer, ce::CoreOptions{});
+    editor.setViewport({1280.0F, 800.0F});
+    ce::EditorRenderModel model;
+    const double first_frame_none_ms = MeasureMs([&] {
+      editor.loadDocument(doc);
+      editor.buildRenderModel(model);
+    });
+
+    const double pan_mid_ms = MeasureMs([&] {
+      editor.setScroll(5'000'000.0 * 8.0, 0.0);
+      editor.buildRenderModel(model);
+    });
+
+    editor.setCursorPosition({0, 5'000'000});
+    constexpr int kJsonEdits = 10;
+    const double edit_mid_ms = MeasureMs([&] {
+      for (int i = 0; i < kJsonEdits; ++i) {
+        editor.insertText("x");
+        editor.buildRenderModel(model);
+      }
+    });
+
+    editor.setWrapMode(ce::WrapMode::CHAR_BREAK);
+    editor.setScroll(0.0, 0.0);
+    const double first_frame_wrap_ms = MeasureMs([&] {
+      editor.buildRenderModel(model);
+    });
+
+    constexpr int kWrapScrolls = 10;
+    const double wrap_scroll_ms = MeasureMs([&] {
+      for (int i = 1; i <= kWrapScrolls; ++i) {
+        editor.setScroll(0.0, 200'000.0 + static_cast<double>(i) * 40.0);
+        editor.buildRenderModel(model);
+      }
+    });
+
+    std::printf("  10 MB single-line load (%.2f MB)        : %8.2f ms | mem_delta = +%6.2f MB\n",
+                static_cast<double>(json.size()) / (1024.0 * 1024.0), load_ms, mem_after - mem_before);
+    std::printf("  WrapMode::NONE first frame              : %8.3f ms (lines=%zu)\n",
+                first_frame_none_ms, model.lines.empty() ? 0UL : 1UL);
+    std::printf("  WrapMode::NONE pan to col 5,000,000     : %8.3f ms\n", pan_mid_ms);
+    std::printf("  WrapMode::NONE insert 'x' @col 5M+frame : avg = %7.3f ms/op (x%d)\n",
+                edit_mid_ms / kJsonEdits, kJsonEdits);
+    std::printf("  WrapMode::CHAR_BREAK first frame        : %8.3f ms (vis_rows=%zu)\n",
+                first_frame_wrap_ms, model.lines.size());
+    std::printf("  WrapMode::CHAR_BREAK scroll @y=200k     : avg = %7.3f ms/frame (x%d)\n",
+                wrap_scroll_ms / kWrapScrolls, kWrapScrolls);
+    std::fflush(stdout);
+  }
+
+  std::printf("========================================================================\n\n");
+  std::fflush(stdout);
 }

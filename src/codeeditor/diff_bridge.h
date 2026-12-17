@@ -13,7 +13,7 @@ namespace huxerui::codeeditor::detail {
 /// Internal bridge allowing DiffEditor to drive mounted CodeEditor sessions
 /// without exposing core types in public headers.
 struct EditorDiffBridge {
-  static bool SetDiffPresentation(const EditorController& controller, EditorDiffPresentation presentation);
+  static bool SetDiffPresentation(const EditorController& controller, DiffPresentation presentation);
 
   static bool ClearDiffPresentation(const EditorController& controller);
 
@@ -21,7 +21,7 @@ struct EditorDiffBridge {
       const EditorController& controller, std::size_t start_line, std::size_t line_count,
       bool viewport_space = false);
 
-  static bool SetScrollSilent(const EditorController& controller, float scroll_x, float scroll_y);
+  static bool SetScrollSilent(const EditorController& controller, double scroll_x, double scroll_y);
 
   static std::optional<TextEdit> BuildHunkEdit(
       const EditorController& controller, const DiffLineRange& target_range,

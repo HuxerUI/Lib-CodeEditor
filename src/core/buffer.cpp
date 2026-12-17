@@ -11,42 +11,42 @@
 #include "core/buffer.h"
 
 namespace huxerui::codeeditor {
-#pragma region[Class: U8StringBuffer]
-  U8StringBuffer::U8StringBuffer()
+#pragma region[Class: StringTextBuffer]
+  StringTextBuffer::StringTextBuffer()
       : m_string_buf_({}) {
   }
 
-  U8StringBuffer::U8StringBuffer(U8String&& str)
+  StringTextBuffer::StringTextBuffer(U8String&& str)
       : m_string_buf_(std::move(str)) {
   }
 
-  U8StringBuffer::U8StringBuffer(const U8String& str)
+  StringTextBuffer::StringTextBuffer(const U8String& str)
       : m_string_buf_(str) {
   }
 
-  const char* U8StringBuffer::data() const {
+  const char* StringTextBuffer::data() const {
     return m_string_buf_.c_str();
   }
 
-  size_t U8StringBuffer::size() const {
+  size_t StringTextBuffer::size() const {
     return m_string_buf_.size();
   }
 
-  char U8StringBuffer::operator[](size_t index) const {
+  char StringTextBuffer::operator[](size_t index) const {
     return m_string_buf_[index];
   }
 
-  void U8StringBuffer::append(const U8String& text) {
+  void StringTextBuffer::append(const U8String& text) {
     m_string_buf_.append(text);
   }
 
-  size_t U8StringBuffer::currentEnd() const {
+  size_t StringTextBuffer::currentEnd() const {
     return m_string_buf_.size();
   }
 #pragma endregion
 
-#pragma region[Class: MappedFileBuffer]
-  MappedFileBuffer::MappedFileBuffer(const U8String& path) {
+#pragma region[Class: MappedFileTextBuffer]
+  MappedFileTextBuffer::MappedFileTextBuffer(const U8String& path) {
 #ifdef _WIN32
     m_file_handle_ =
         CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -54,6 +54,9 @@ namespace huxerui::codeeditor {
       return;
     }
     m_size_ = GetFileSize(m_file_handle_, NULL);
+    if (m_size_ == 0) {
+      return;
+    }
     m_map_ = CreateFileMappingA(m_file_handle_, NULL, PAGE_READONLY, 0, 0, NULL);
     if (m_map_) {
       m_data_ = (char*)MapViewOfFile(m_map_, FILE_MAP_READ, 0, 0, 0);
@@ -66,15 +69,17 @@ namespace huxerui::codeeditor {
     struct stat sb;
     if (fstat(m_fd_, &sb) != -1) {
       m_size_ = sb.st_size;
-      m_data_ = (char*)mmap(nullptr, m_size_, PROT_READ, MAP_PRIVATE, m_fd_, 0);
-      if (m_data_ == MAP_FAILED) {
-        m_data_ = nullptr;
+      if (m_size_ > 0) {
+        m_data_ = (char*)mmap(nullptr, m_size_, PROT_READ, MAP_PRIVATE, m_fd_, 0);
+        if (m_data_ == MAP_FAILED) {
+          m_data_ = nullptr;
+        }
       }
     }
 #endif
   }
 
-  MappedFileBuffer::~MappedFileBuffer() {
+  MappedFileTextBuffer::~MappedFileTextBuffer() {
 #ifdef _WIN32
     if (m_data_) {
       UnmapViewOfFile(m_data_);
@@ -95,20 +100,20 @@ namespace huxerui::codeeditor {
 #endif
   }
 
-  const char* MappedFileBuffer::data() const {
+  const char* MappedFileTextBuffer::data() const {
     return m_data_;
   }
 
-  size_t MappedFileBuffer::size() const {
+  size_t MappedFileTextBuffer::size() const {
     return m_size_;
   }
 
-  char MappedFileBuffer::operator[](size_t index) const {
+  char MappedFileTextBuffer::operator[](size_t index) const {
     return m_data_ ? m_data_[index] : 0;
   }
 
-  bool MappedFileBuffer::isValid() const {
+  bool MappedFileTextBuffer::isValid() const {
     return m_data_ != nullptr;
   }
 #pragma endregion
-} // NS_CODEEDITOR_CORE
+}  // namespace huxerui::codeeditor

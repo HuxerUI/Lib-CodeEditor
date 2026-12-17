@@ -42,7 +42,7 @@ struct DiffOverviewEntry {
 
 /// Internal per-editor diff presentation state consumed by TextLayout and RenderComposer.
 /// Powers both Unified/Inline diff (single pane) and Side-by-Side panes (left/right).
-struct EditorDiffPresentation {
+struct DiffPresentation {
   bool active{false};
   bool unified_mode{false};
   bool show_dual_line_numbers{false};
@@ -113,18 +113,18 @@ struct EditorDiffPresentation {
   }
 };
 
-/// Splits UTF-8 text into lines matching DocumentStorage::getLineCount() semantics.
+/// Splits UTF-8 text into lines matching CoreDocument::getLineCount() semantics.
 Vector<U8String> splitDiffLinesUtf8(std::string_view text);
 
-/// Extracts UTF-8 lines from a DocumentStorage instance.
-Vector<U8String> extractDocumentLinesUtf8(DocumentStorage& document);
+/// Extracts UTF-8 lines from a CoreDocument instance.
+Vector<U8String> extractDocumentLinesUtf8(CoreDocument& document);
 
-/// Computes DiffResult between a UTF-8 baseline string and a DocumentStorage instance.
-DiffResult computeDocumentDiff(std::string_view original_text, DocumentStorage& document,
+/// Computes DiffResult between a UTF-8 baseline string and a CoreDocument instance.
+DiffResult computeDocumentDiff(std::string_view original_text, CoreDocument& document,
                                const DiffCompareOptions& options = {});
 
-/// Builds a unified/inline EditorDiffPresentation for the modified document.
-EditorDiffPresentation buildUnifiedDiffPresentation(
+/// Builds a unified/inline DiffPresentation for the modified document.
+DiffPresentation buildUnifiedDiffPresentation(
     const DiffResult& diff,
     const Vector<U8String>& original_lines,
     size_t modified_line_count,
@@ -133,7 +133,7 @@ EditorDiffPresentation buildUnifiedDiffPresentation(
     const HashMap<size_t, Vector<StyleSpan>>& original_syntax_spans = {});
 
 /// Builds a side-by-side pane presentation for either the Original (left) or Modified (right) pane.
-EditorDiffPresentation buildSideBySidePanePresentation(
+DiffPresentation buildSideBySidePanePresentation(
     const DiffResult& diff,
     bool is_original_side,
     bool show_inline_changes,
@@ -146,7 +146,7 @@ EditorDiffPresentation buildSideBySidePanePresentation(
     const HashSet<size_t>& expanded_region_ids = {});
 
 /// Builds a TextEdit on `target_doc` to replace `target_range` lines with `replacement_lines` from the opposite side.
-TextEdit buildHunkReplacementEdit(DocumentStorage& target_doc,
+TextEdit buildHunkReplacementEdit(CoreDocument& target_doc,
                                   const DiffLineRange& target_range,
                                   const Vector<U8String>& replacement_lines);
 

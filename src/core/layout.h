@@ -5,12 +5,16 @@
 #ifndef HUXERUI_CODEEDITOR_CORE_LAYOUT_H
 #define HUXERUI_CODEEDITOR_CORE_LAYOUT_H
 
-#include "core/document.h"
-#include "core/decoration.h"
-#include "core/visual.h"
-#include "core/gesture.h"
 #include <functional>
+#include <list>
 #include <optional>
+#include <utility>
+
+#include "core/decoration.h"
+#include "core/document.h"
+#include "core/gesture.h"
+#include "core/line_height_tree.h"
+#include "core/visual.h"
 
 namespace huxerui::codeeditor {
 
@@ -37,13 +41,13 @@ namespace huxerui::codeeditor {
     /// Text area width (viewport - gutter)
     float text_area_width{0};
     /// Total content width (no-wrap = longest visual line; wrap = text area width)
-    float content_width{0};
+    double content_width{0};
     /// Total content height
-    float content_height{0};
+    double content_height{0};
     /// Maximum horizontal scroll
-    float max_scroll_x{0};
+    double max_scroll_x{0};
     /// Maximum vertical scroll
-    float max_scroll_y{0};
+    double max_scroll_y{0};
   };
 
   struct TextRunStyleOverride {
@@ -132,19 +136,45 @@ namespace huxerui::codeeditor {
 
   /// Vertical span of a logical line or line band in document or viewport coordinates.
   struct LineVerticalRange {
-    float top_y{0};
-    float bottom_y{0};
+    double top_y{0};
+    double bottom_y{0};
+  };
+
+  /// Cached layout entry owned by TextLayout's bounded hot-line LRU cache.
+  /// All VisualLine::line_number_position.y values are stored relative to line start (0, line_height, ...).
+  struct CachedLineLayout {
+    Vector<VisualLine> visual_lines;
+    double measured_width{0.0};
+    uint32_t visual_rows{1};
+    bool is_long_line{false};
+    bool is_virtual_wrap{false};
+    size_t total_columns{0};
+    size_t window_start_col{0};
+    size_t window_end_col{0};
+    double window_base_x{0.0};
+    size_t wrap_chunk_cols{0};
+    size_t wrap_first_chunk{0};
+    size_t wrap_last_chunk{0};
+    size_t wrap_prefix_rows{0};
+    float char_advance{8.0f};
   };
 
   /// Text layout engine
   class TextLayout {
   public:
+    static constexpr size_t kLayoutCacheCapacity = 2048;
+    static constexpr size_t kMaxTextWidthEntries = 32768;
+    static constexpr size_t kLongLineColumnThreshold = 4096;
+
+    // --- Configuration ---
+
     TextLayout(const SharedPtr<CoreTextMeasurer>& measurer, const TextStyleRegistry& text_styles);
 
-    void loadDocument(const SharedPtr<DocumentStorage>& document);
+    void loadDocument(const SharedPtr<CoreDocument>& document);
 
-    void setDiffPresentation(const struct EditorDiffPresentation* diff_state) { m_diff_state_ = diff_state; }
-    const struct EditorDiffPresentation* getDiffPresentation() const { return m_diff_state_; }
+    void setDiffPresentation(const struct DiffPresentation* diff_state);
+
+    const struct DiffPresentation* getDiffPresentation() const { return m_diff_state_; }
 
     void setViewport(const Size& viewport);
 
@@ -158,110 +188,85 @@ namespace huxerui::codeeditor {
 
     uint32_t getTabSize() const;
 
-    void layoutLine(size_t index, LogicalLine& logical_line);
+    void resetMeasurer();
+
+    LayoutMetrics& getLayoutMetrics();
+
+    // --- Layout & render ---
+
+    /// Ensure logical line `index` is laid out in the hot-line LRU cache and return a stable reference to it.
+    const CachedLineLayout& layoutLine(size_t index);
 
     VisibleLineInfo layoutVisibleLines(EditorRenderModel& model);
 
     void finalizeVisualRuns(EditorRenderModel& model, const VisualRunInput& input);
 
-    /// Pointer hit test for cursor placement and taps.
-    /// The result preserves the visual side of a soft-wrap boundary.
-    /// @param screen_point Screen point (relative to editor view top-left)
+    // --- Hit-testing & coordinate mapping ---
+
     CaretHit hitTestPointer(const PointF& screen_point);
 
-    /// Text-boundary hit test: convert screen point to a stable text boundary
-    /// used by selection dragging and handle dragging.
-    /// Virtual lines (for example CodeLens) are mapped to adjacent document text boundaries.
-    /// Clickable inline runs such as Link still map to their own logical text range.
-    /// @param screen_point Screen point (relative to editor view top-left)
     CaretHit hitTestTextBoundary(const PointF& screen_point);
 
-    /// Screen hit test: detect hit on InlayHint, GutterIcon, fold marker, and other decorations
-    /// @param screen_point Screen point (relative to editor view top-left)
     HitTarget hitTestDecoration(const PointF& screen_point);
 
-    /// Get screen coordinates for a text position (for cursor, floating panel, etc.)
-    /// @return Screen coordinates (x = cursor x, y = line start y)
     PointF getPositionScreenCoord(const TextPosition& position, CaretAffinity affinity = CaretAffinity::DOWNSTREAM);
 
-    /// Get screen x range from one column to another and also return y (avoid repeated query)
-    /// @param line Logical line index
-    /// @param col_start Start column
-    /// @param col_end End column
-    /// @param out_x_start Output start x screen coordinate
-    /// @param out_x_end Output end x screen coordinate
-    /// @param out_y Output y screen coordinate of the line containing start column
     void getColumnScreenRange(size_t line, size_t col_start, size_t col_end, float& out_x_start, float& out_x_end,
                               float& out_y);
 
-    /// Get selection rectangles for a column range, correctly handling wrapped lines.
-    /// For non-wrapped lines or single visual lines, produces one rect.
-    /// For wrapped lines, produces one rect per visual line that intersects [col_start, col_end).
-    /// @param line Logical line index
-    /// @param col_start Start column (inclusive)
-    /// @param col_end End column (exclusive)
-    /// @param rect_height Height of each selection rectangle
-    /// @param out_rects Output vector to append selection rects to
     void getColumnSelectionRects(size_t line, size_t col_start, size_t col_end, float rect_height,
                                  Vector<Rect>& out_rects);
 
-    /// Get line height
+    // --- Metrics & LineHeightTree queries ---
+
     float getLineHeight() const;
 
-    /// Get total content height of document (sum of all logical line heights)
-    float getContentHeight();
+    double getContentHeight();
 
-    /// Get width of longest line (meaningful in no-wrap mode)
-    float getMaxLineWidth();
+    double getMaxLineWidth();
 
-    /// Clamp scroll offsets into valid range
-    /// @param scroll_x Horizontal scroll offset (input/output)
-    /// @param scroll_y Vertical scroll offset (input/output)
-    void clampScroll(float& scroll_x, float& scroll_y);
+    void clampScroll(double& scroll_x, double& scroll_y);
 
-    /// Clamp scroll offsets and sync the normalized view state back into layout
-    /// @param view_state View state to normalize and apply
     void normalizeViewState(ViewState& view_state);
 
-    /// Get current scroll bounds and content size
     ScrollBounds getScrollBounds();
 
-    void resetMeasurer();
+    /// Get exact start y of a logical line in document coordinates via LineHeightTree in O(log K).
+    double getLineStartY(size_t line) const;
 
-    LayoutMetrics& getLayoutMetrics();
+    /// Get exact height of a logical line via LineHeightTree in O(log K).
+    double getLineHeightAt(size_t line) const;
 
-    /// Get start y of a logical line via prefix index
-    /// @param line Logical line index
-    float getLineStartY(size_t line);
+    /// Find the first visible logical line covering absolute document y in O(log K).
+    size_t findLineAtDocumentY(double abs_y) const;
 
     /// Get vertical band [top_y, bottom_y] for logical line range [start_line, start_line + line_count).
-    /// For empty ranges (line_count == 0), returns a zero-height anchor at the line boundary.
     LineVerticalRange getLineBandRange(size_t start_line, size_t line_count, bool viewport_space = false);
 
-    /// Mark content-size cache as dirty (call after external edits/folding changes)
-    /// @param from_line Prefix index becomes dirty starting from this line, default 0 = rebuild all
+    // --- Cache & edit synchronization ---
+
+    /// Invalidate cached layout for a single logical line and optionally refresh its default height estimate.
+    void invalidateLine(size_t line, bool refresh_height = false);
+
+    /// Clear all cached line layouts and optionally reset the height tree from fold/CodeLens/Diff metadata.
+    void invalidateAllLines(bool reset_heights = false);
+
+    /// Adjust layout cache and height tree for a document edit.
+    void adjustForEdit(const TextRange& old_range, const TextPosition& new_end);
+
+    /// Synchronize height tree with current fold hidden intervals and invalidate affected lines.
+    void syncFoldHiddenRanges();
+
+    /// Legacy compatibility alias for invalidating content metrics.
     void invalidateContentMetrics(size_t from_line = 0);
 
-    /// Check whether a hidden source position is visible as the tail of a collapsed fold.
+    // --- Fold tail projection ---
+
     bool isFoldTailProjectedPosition(const TextPosition& position, bool include_end, size_t* out_owner_line = nullptr);
 
-    /// Get the visible source range projected as the tail of a collapsed fold owner line.
     bool getFoldTailProjectedRange(size_t owner_line, TextRange& out_range);
 
   private:
-    SharedPtr<CoreTextMeasurer> m_measurer_;
-    SharedPtr<DocumentStorage> m_document_;
-    const TextStyleRegistry& m_text_styles_;
-    Size m_viewport_;
-    ViewState m_view_state_;
-    WrapMode m_wrap_mode_{WrapMode::NONE};
-    bool m_render_line_breaks_{false};
-    LayoutMetrics m_layout_metrics_;
-    bool m_is_monospace_{true};
-    float m_number_width_;
-    float m_space_width_;
-    uint32_t m_tab_size_{4};
-    // Text width measurement cache (key = text + font_style pair)
     struct TextWidthKey {
       U16String text;
       int32_t font_style;
@@ -269,6 +274,7 @@ namespace huxerui::codeeditor {
         return font_style == other.font_style && text == other.text;
       }
     };
+
     struct TextWidthKeyHash {
       size_t operator()(const TextWidthKey& key) const {
         size_t h1 = std::hash<U16String>{}(key.text);
@@ -276,16 +282,6 @@ namespace huxerui::codeeditor {
         return h1 ^ (h2 << 16);
       }
     };
-    HashMap<TextWidthKey, float, TextWidthKeyHash> m_text_widths_;
-
-    struct ContentMetrics {
-      float content_height{0};
-      float max_line_width{0};
-    };
-
-    // content metrics cache
-    ContentMetrics m_content_metrics_cache_;
-    bool m_content_metrics_dirty_{true};
 
     struct FoldTailProjection {
       size_t owner_line{0};
@@ -294,89 +290,126 @@ namespace huxerui::codeeditor {
       size_t visible_end{0};
     };
 
-    // line-height prefix index
-    // m_line_prefix_y_[i] = start y of line i (sum of heights of first i lines)
-    Vector<float> m_line_prefix_y_;
-    // Prefix values from m_prefix_dirty_from_ may be stale and need rebuild
-    size_t m_prefix_dirty_from_{0};
+    const CachedLineLayout* findCachedLine_(size_t line);
 
-    /// Ensure prefix index covers at least up to line up_to_line (inclusive), rebuilding forward from dirty start as needed
-    void ensurePrefixIndexUpTo(size_t up_to_line);
-    /// Mark prefix index as dirty starting from from_line
-    void invalidatePrefixFrom(size_t from_line);
+    CachedLineLayout& storeCachedLine_(size_t line, CachedLineLayout&& entry);
+
+    void clearLayoutCache_();
+
+    void syncNonDefaultRows_();
+
+    void recomputeMaxWidthFromCache_();
+
+    void observeLineWidth_(size_t line, double width);
+
+    uint32_t estimateDefaultVisualRows_(size_t line) const;
+
+    bool isLineHidden_(size_t line) const;
+
+    bool isCachedLongLineWindowValid_(const CachedLineLayout& cached, size_t line) const;
+
+    void layoutLongLine_(size_t index, size_t total_cols, CachedLineLayout& out_cached);
 
     float measureWidth(const U16String& text, int32_t font_style = FONT_STYLE_NORMAL);
-    ContentMetrics computeContentMetrics_();
-    /// O(1) fast content size estimation: height via prefix index, max line width from laid-out lines cache.
-    /// Used in clampScroll hot path to avoid full O(N) layoutLine traversal.
-    ContentMetrics estimateContentMetrics_();
+
     VisibleLineInfo resolveVisibleLines();
-    /// Layout one line of text into full VisualLine list (including highlights, inlay hints, cross-line phantom text expansion, auto wrap)
-    void layoutLineIntoVisualLines(size_t line_index, const U16String& line_text, float start_y,
+
+    void layoutLineIntoVisualLines(size_t line_index, const U16String& line_text,
                                    Vector<VisualLine>& out_visual_lines);
-    /// Zip-align one line with highlight spans, inlay hints, and phantom texts to build VisualRuns
+
     void buildLineRuns(size_t line_index, const U16String& line_text, const LineLayoutDecorations& decorations,
                        Vector<VisualRun>& runs);
-    void cropVisualLineRuns(VisualLine& visual_line, float scroll_x);
+
+    void cropVisualLineRuns(VisualLine& visual_line, double scroll_x, double window_base_x);
+
     void finalizeVisualLineRuns(VisualLine& visual_line, const VisualRunInput& input);
+
     void applyWhitespaceMode(VisualLine& visual_line, const VisualRunInput& input);
-    /// Auto-wrap: split one line's runs into multiple VisualLines by available width
+
     void wrapLineRuns(size_t line_index, float start_y, float line_height, Vector<VisualRun>& runs,
                       Vector<VisualLine>& out_lines, size_t wrap_index_offset = 0);
-    /// Append fold placeholder and tail-line runs to collapsed first line (first line + placeholder + tail content)
-    void appendFoldTailRuns(size_t index, const U16String& line_text, LogicalLine& logical_line);
-    void appendLineBreakRun(size_t owner_line, LogicalLine& logical_line);
-    float computeLineNumberWidth() const;
 
-    /// Find logical line index hit by screen y (skip folded hidden lines)
-    size_t findHitLine(float abs_y);
-    /// Find wrapped sub-line index hit inside a logical line
-    size_t findHitWrapIndex(const LogicalLine& ll, float abs_y, float line_height) const;
-    /// Shared implementation behind pointer/text-boundary hit testing.
-    CaretHit hitTestInternal(const PointF& screen_point, bool text_boundary);
-    /// Resolve the logical position before soft-wrap affinity is attached.
-    TextPosition hitTestPositionInternal(const PointF& screen_point, bool text_boundary);
-    /// Resolve a virtual visual line under pointer-hit semantics.
-    TextPosition mapVisualLineToPointerTarget(size_t logical_line, const VisualLine& visual_line) const;
-    /// Resolve a virtual visual line under text-boundary semantics.
-    TextPosition mapVisualLineToTextBoundary(size_t logical_line, const VisualLine& visual_line) const;
-    /// Find the previous visible logical line and return its end position.
-    TextPosition previousVisibleLineEnd(size_t logical_line) const;
-    /// Build fold-tail projection metadata from one collapsed region.
-    bool buildFoldTailProjection(const FoldRegion& region, FoldTailProjection& out_projection);
-    /// Resolve fold-tail projection metadata by visible owner line.
-    bool resolveFoldTailProjectionForOwnerLine(size_t owner_line, FoldTailProjection& out_projection);
-    /// Resolve fold-tail projection metadata by hidden source line.
-    bool resolveFoldTailProjectionForSourceLine(size_t source_line, FoldTailProjection& out_projection);
-    /// Resolve which visible logical line owns geometry for a source line range.
-    bool resolveSourceVisualOwnerLine(size_t source_line, size_t range_start, size_t range_end, bool include_empty_end,
-                                      size_t& out_owner_line);
-    /// Get TEXT/TAB logical column extent and total width for one visual line.
-    bool getVisualLineTextColumnExtent(const VisualLine& visual_line, size_t source_line, size_t& out_col_min,
-                                       size_t& out_col_max, float& out_total_width);
-    /// Map one logical column to x within a single visual line.
-    bool columnToVisualLineX(const VisualLine& visual_line, size_t source_line, size_t column, bool allow_line_end,
-                             float& out_x);
-    /// Resolve the screen x range for a logical column interval on one logical line.
-    void resolveColumnXRange(size_t line, size_t col_start, size_t col_end, float& out_x_start, float& out_x_end);
-    /// Build gutter icon render items for one logical line at the given screen Y
-    void buildGutterIconRenderItems(size_t logical_line, float line_top_screen, float gutter_offset,
-                                    Vector<GutterIconRenderItem>& out_items) const;
-    /// Build one fold marker render item for one logical line at the given screen Y
-    bool buildFoldMarkerRenderItem(size_t logical_line, float line_top_screen, float gutter_offset,
-                                   FoldMarkerRenderItem& out_item) const;
-    /// Find the visual line that owns gutter semantics for a logical line.
-    const VisualLine* findGutterOwnerLine(const LogicalLine& logical_line) const;
-    /// Get the screen top y of the visual line that owns gutter semantics.
-    float getGutterOwnerTopScreen(const LogicalLine& logical_line, float scroll_y) const;
+    void appendFoldTailRuns(size_t index, size_t line_columns, CachedLineLayout& cached);
 
-    /// Reusable scratch buffer to avoid heap allocations when measuring UTF-16 slices.
-    mutable U8String m_measure_utf8_buf_;
-    const struct EditorDiffPresentation* m_diff_state_{nullptr};
+    void appendLineBreakRun(size_t owner_line, CachedLineLayout& cached);
 
-    float estimateLogicalLineHeight(size_t index) const;
     void buildRemovedDiffVisualLine(size_t owner_line, size_t wrap_index, float y,
                                     const struct DiffRemovedLineEntry& entry, VisualLine& out_vl);
+
+    float computeLineNumberWidth() const;
+
+    size_t findHitLine(double abs_y);
+
+    size_t findHitWrapIndex(const CachedLineLayout& cached, double abs_y, double line_start_y, float line_height) const;
+
+    CaretHit hitTestInternal(const PointF& screen_point, bool text_boundary);
+
+    TextPosition hitTestPositionInternal(const PointF& screen_point, bool text_boundary);
+
+    TextPosition mapVisualLineToPointerTarget(size_t logical_line, const VisualLine& visual_line) const;
+
+    TextPosition mapVisualLineToTextBoundary(size_t logical_line, const VisualLine& visual_line) const;
+
+    TextPosition previousVisibleLineEnd(size_t logical_line) const;
+
+    bool buildFoldTailProjection(const FoldRegion& region, FoldTailProjection& out_projection);
+
+    bool resolveFoldTailProjectionForOwnerLine(size_t owner_line, FoldTailProjection& out_projection);
+
+    bool resolveFoldTailProjectionForSourceLine(size_t source_line, FoldTailProjection& out_projection);
+
+    bool resolveSourceVisualOwnerLine(size_t source_line, size_t range_start, size_t range_end, bool include_empty_end,
+                                      size_t& out_owner_line);
+
+    bool getVisualLineTextColumnExtent(const VisualLine& visual_line, size_t source_line, size_t& out_col_min,
+                                       size_t& out_col_max, float& out_total_width);
+
+    bool columnToVisualLineX(const VisualLine& visual_line, size_t source_line, size_t column, bool allow_line_end,
+                             float& out_x);
+
+    void resolveColumnXRange(size_t line, size_t col_start, size_t col_end, float& out_x_start, float& out_x_end);
+
+    void buildGutterIconRenderItems(size_t logical_line, float line_top_screen, float gutter_offset,
+                                    Vector<GutterIconRenderItem>& out_items) const;
+
+    bool buildFoldMarkerRenderItem(size_t logical_line, float line_top_screen, float gutter_offset,
+                                   FoldMarkerRenderItem& out_item) const;
+
+    const VisualLine* findGutterOwnerLine(const CachedLineLayout& cached) const;
+
+    float getGutterOwnerTopScreen(const CachedLineLayout& cached, double line_start_y, double scroll_y) const;
+
+    SharedPtr<CoreTextMeasurer> m_measurer_;
+    SharedPtr<CoreDocument> m_document_;
+    const TextStyleRegistry& m_text_styles_;
+    const struct DiffPresentation* m_diff_state_{nullptr};
+    Size m_viewport_;
+    ViewState m_view_state_;
+    WrapMode m_wrap_mode_{WrapMode::NONE};
+    bool m_render_line_breaks_{false};
+    LayoutMetrics m_layout_metrics_;
+    bool m_is_monospace_{true};
+    float m_number_width_{8.0f};
+    float m_space_width_{8.0f};
+    uint32_t m_tab_size_{4};
+
+    // Two-generation bounded text width cache (rotates into `m_prev_text_widths_` at kMaxTextWidthEntries).
+    HashMap<TextWidthKey, float, TextWidthKeyHash> m_text_widths_;
+    HashMap<TextWidthKey, float, TextWidthKeyHash> m_prev_text_widths_;
+    mutable U8String m_measure_utf8_buf_;
+
+    // Run-length visual-row height tree (exact integer rows -> double Y).
+    LineHeightTree m_height_tree_;
+
+    // Bounded reference-stable LRU cache of laid-out logical lines.
+    std::list<std::pair<size_t, CachedLineLayout>> m_layout_lru_;
+    HashMap<size_t, std::list<std::pair<size_t, CachedLineLayout>>::iterator> m_layout_index_;
+    CachedLineLayout m_empty_cached_layout_;
+
+    // Incremental max line width tracking (avoids O(N) document scan on layout).
+    double m_max_line_width_{0.0};
+    size_t m_max_width_line_{SIZE_MAX};
+    bool m_max_width_dirty_{false};
   };
 }
 

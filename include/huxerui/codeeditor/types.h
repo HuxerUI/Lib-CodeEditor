@@ -118,9 +118,11 @@ struct InlayHint {
   static InlayHint Text(std::uint32_t column, std::string text) {
     return {.type = InlayType::TEXT, .column = column, .text = std::move(text)};
   }
+
   static InlayHint Icon(std::uint32_t column, std::string icon_id) {
     return {.type = InlayType::ICON, .column = column, .icon_id = std::move(icon_id)};
   }
+
   static InlayHint Color(std::uint32_t column, std::int32_t argb_color) {
     return {.type = InlayType::COLOR, .column = column, .color_value = argb_color};
   }
@@ -514,13 +516,17 @@ struct ScrollbarConfig {
 };
 
 /// @brief Current viewport and content scroll metrics in logical layout units.
+///
+/// Document-space scroll offsets and content dimensions use double precision so
+/// million-line documents retain sub-pixel accuracy beyond float32's 2^24 ceiling.
 struct ScrollMetrics {
   float scale = 1.0F;
-  float scroll_x = 0.0F;
-  float scroll_y = 0.0F;
-  float max_scroll_x = 0.0F;
-  float max_scroll_y = 0.0F;
-  huxerui::Size content_size;
+  double scroll_x = 0.0;
+  double scroll_y = 0.0;
+  double max_scroll_x = 0.0;
+  double max_scroll_y = 0.0;
+  double content_width = 0.0;
+  double content_height = 0.0;
   huxerui::Size viewport_size;
   float text_area_x = 0.0F;
   float text_area_width = 0.0F;

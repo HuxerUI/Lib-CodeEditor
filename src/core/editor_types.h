@@ -16,8 +16,8 @@ bool isValidViewportSize(const Size& viewport);
 
 struct ViewState {
   float scale{1};
-  float scroll_x{0};
-  float scroll_y{0};
+  double scroll_x{0};
+  double scroll_y{0};
 
   U8String dump() const;
 };

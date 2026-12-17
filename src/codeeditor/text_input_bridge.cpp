@@ -6,53 +6,51 @@
 namespace huxerui::codeeditor::detail {
 namespace {
 
-namespace se = huxerui::codeeditor;
-
-TextAffinity Affinity(se::CaretAffinity affinity) {
-  return affinity == se::CaretAffinity::UPSTREAM ? TextAffinity::Upstream : TextAffinity::Downstream;
+TextAffinity Affinity(CaretAffinity affinity) {
+  return affinity == CaretAffinity::UPSTREAM ? TextAffinity::Upstream : TextAffinity::Downstream;
 }
 
-std::optional<huxerui::TextRange> CompositionRange(const se::ImeOffsetRange& range) {
-  if (range.coordinate_space != se::ImeCoordinateSpace::DOCUMENT ||
+std::optional<huxerui::TextRange> CompositionRange(const ImeOffsetRange& range) {
+  if (range.coordinate_space != ImeCoordinateSpace::DOCUMENT ||
       range.start_utf16 < 0 || range.end_utf16 < range.start_utf16) {
     return std::nullopt;
   }
   return huxerui::TextRange{range.start_utf16, range.end_utf16};
 }
 
-TextInputResultCode ResultCode(se::ImeResultCode code) {
+TextInputResultCode ResultCode(ImeResultCode code) {
   switch (code) {
-  case se::ImeResultCode::OK: return TextInputResultCode::Ok;
-  case se::ImeResultCode::SESSION_MISMATCH: return TextInputResultCode::SessionMismatch;
-  case se::ImeResultCode::READ_ONLY: return TextInputResultCode::ReadOnly;
-  case se::ImeResultCode::REJECTED: return TextInputResultCode::Rejected;
+  case ImeResultCode::OK: return TextInputResultCode::Ok;
+  case ImeResultCode::SESSION_MISMATCH: return TextInputResultCode::SessionMismatch;
+  case ImeResultCode::READ_ONLY: return TextInputResultCode::ReadOnly;
+  case ImeResultCode::REJECTED: return TextInputResultCode::Rejected;
   }
   return TextInputResultCode::Rejected;
 }
 
-std::optional<se::ImeCommand> ToCoreCommand(const TextInputCommand& command) {
-  se::ImeCommand result;
+std::optional<ImeCommand> ToCoreCommand(const TextInputCommand& command) {
+  ImeCommand result;
   switch (command.kind) {
   case TextInputCommandKind::SetSelection:
-    result.kind = se::ImeCommandKind::SET_SELECTION;
+    result.kind = ImeCommandKind::SET_SELECTION;
     break;
   case TextInputCommandKind::BeginComposition:
-    result.kind = se::ImeCommandKind::BEGIN_COMPOSITION;
+    result.kind = ImeCommandKind::BEGIN_COMPOSITION;
     break;
   case TextInputCommandKind::UpdateComposition:
-    result.kind = se::ImeCommandKind::UPDATE_COMPOSITION;
+    result.kind = ImeCommandKind::UPDATE_COMPOSITION;
     break;
   case TextInputCommandKind::CommitText:
-    result.kind = se::ImeCommandKind::COMMIT_TEXT;
+    result.kind = ImeCommandKind::COMMIT_TEXT;
     break;
   case TextInputCommandKind::FinishComposition:
-    result.kind = se::ImeCommandKind::FINISH_COMPOSITION;
+    result.kind = ImeCommandKind::FINISH_COMPOSITION;
     break;
   case TextInputCommandKind::CancelComposition:
-    result.kind = se::ImeCommandKind::CANCEL_COMPOSITION;
+    result.kind = ImeCommandKind::CANCEL_COMPOSITION;
     break;
   case TextInputCommandKind::DeleteSurrounding:
-    result.kind = se::ImeCommandKind::DELETE_SURROUNDING;
+    result.kind = ImeCommandKind::DELETE_SURROUNDING;
     break;
   default:
     return std::nullopt;
@@ -63,7 +61,7 @@ std::optional<se::ImeCommand> ToCoreCommand(const TextInputCommand& command) {
     }
     result.target_range = {
         command.coordinate_space == TextInputCoordinateSpace::Composition
-            ? se::ImeCoordinateSpace::COMPOSITION : se::ImeCoordinateSpace::DOCUMENT,
+            ? ImeCoordinateSpace::COMPOSITION : ImeCoordinateSpace::DOCUMENT,
         command.target->start, command.target->end,
     };
   }
@@ -73,21 +71,21 @@ std::optional<se::ImeCommand> ToCoreCommand(const TextInputCommand& command) {
       return std::nullopt;
     }
     result.selection_after = {
-        se::ImeCoordinateSpace::DOCUMENT, selection.anchor, selection.active,
-        selection.affinity == TextAffinity::Upstream ? se::CaretAffinity::UPSTREAM : se::CaretAffinity::DOWNSTREAM,
+        ImeCoordinateSpace::DOCUMENT, selection.anchor, selection.active,
+        selection.affinity == TextAffinity::Upstream ? CaretAffinity::UPSTREAM : CaretAffinity::DOWNSTREAM,
     };
   }
   result.text = command.text;
   result.delete_before = command.delete_before;
   result.delete_after = command.delete_after;
   result.text_unit = command.delete_unit == TextInputUnit::UnicodeCodePoint
-      ? se::ImeTextUnit::UNICODE_CODE_POINT : se::ImeTextUnit::UTF16_CODE_UNIT;
+      ? ImeTextUnit::UNICODE_CODE_POINT : ImeTextUnit::UTF16_CODE_UNIT;
   return result;
 }
 
 }  // namespace
 
-TextInputBridge::TextInputBridge(std::shared_ptr<se::EditorCore> core, std::shared_ptr<se::DocumentStorage> document,
+TextInputBridge::TextInputBridge(std::shared_ptr<EditorCore> core, std::shared_ptr<CoreDocument> document,
                                  Dispatch dispatch, TextKey key, HitTest hit_test, RangeRects range_rects)
     : core_(std::move(core)), document_(std::move(document)), dispatch_(std::move(dispatch)),
       key_(std::move(key)), hit_test_(std::move(hit_test)), range_rects_(std::move(range_rects)) {}
@@ -105,18 +103,18 @@ void TextInputBridge::Detach() {
   core_.reset();
 }
 
-void TextInputBridge::OnAction(const se::EditorActionResult& result) {
+void TextInputBridge::OnAction(const EditorActionResult& result) {
   const bool content_changed = !result.text_changes.empty();
   if (content_changed) {
     ++content_revision_;
   }
   if (content_changed || result.cursor_changed || result.selection_changed || result.composition_changed ||
-      result.scroll_changed || result.scale_changed || result.ime_host_action != se::ImeHostAction::NONE ||
+      result.scroll_changed || result.scale_changed || result.ime_host_action != ImeHostAction::NONE ||
       result.needs_redraw) {
     ++revision_;
   }
-  if (result.ime_host_action == se::ImeHostAction::CLOSE_SESSION ||
-      result.ime_host_action == se::ImeHostAction::RESTART_SESSION) {
+  if (result.ime_host_action == ImeHostAction::CLOSE_SESSION ||
+      result.ime_host_action == ImeHostAction::RESTART_SESSION) {
     core_session_id_ = 0;
   }
 }
@@ -143,7 +141,7 @@ TextInputState TextInputBridge::State() const {
   TextInputState result{session_id_, revision_, content_revision_};
   if (core_session_id_ != 0) {
     const auto ime = core_->getImeState(core_session_id_);
-    if (ime.result_code == se::ImeResultCode::OK) {
+    if (ime.result_code == ImeResultCode::OK) {
       result.selection = {ime.selection.anchor_utf16, ime.selection.active_utf16, Affinity(ime.selection.affinity)};
       result.composition = CompositionRange(ime.composition_range);
       return result;
@@ -167,8 +165,8 @@ bool TextInputBridge::BeginCoreSession() {
   if (core_session_id_ != 0) {
     return true;
   }
-  const auto state = core_->beginImeSession(se::ImeMutationModel::COMMAND);
-  if (state.result_code != se::ImeResultCode::OK) {
+  const auto state = core_->beginImeSession(ImeMutationModel::COMMAND);
+  if (state.result_code != ImeResultCode::OK) {
     return false;
   }
   core_session_id_ = state.session_id;
@@ -210,7 +208,7 @@ TextInputApplyResult TextInputBridge::ApplyTextInput(const TextInputCommandBatch
   if (batch.commands.empty() || !BeginCoreSession()) {
     return {TextInputResultCode::Rejected};
   }
-  se::ImeCommandBatch request;
+  ImeCommandBatch request;
   request.session_id = core_session_id_;
   request.commands.reserve(batch.commands.size());
   for (const auto& command : batch.commands) {
@@ -227,10 +225,10 @@ TextInputApplyResult TextInputBridge::ApplyTextInput(const TextInputCommandBatch
     return {code};
   }
   switch (result.ime_host_action) {
-  case se::ImeHostAction::RESTART_SESSION:
+  case ImeHostAction::RESTART_SESSION:
     BeginCoreSession();
     return {code, TextInputSyncAction::Restart};
-  case se::ImeHostAction::SYNC_EDITING_STATE:
+  case ImeHostAction::SYNC_EDITING_STATE:
     return {code, TextInputSyncAction::Update};
   default:
     return {code};
@@ -246,7 +244,7 @@ TextInputContext TextInputBridge::QueryTextInputContext(
   if (start < 0 || length < 0 || core_session_id_ == 0) {
     return {TextInputResultCode::Rejected, session};
   }
-  const auto context = core_->getImeContext(core_session_id_, se::ImeTextSource::EDITING, start, length);
+  const auto context = core_->getImeContext(core_session_id_, ImeTextSource::EDITING, start, length);
   const auto state = State();
   return {ResultCode(context.result_code), session, context.slice_start_utf16, context.total_length_utf16,
           context.text, state.selection, state.composition};
@@ -259,7 +257,7 @@ TextInputGeometry TextInputBridge::QueryTextInputGeometry(TextInputSessionId ses
   if (!range.IsValid()) {
     return {TextInputResultCode::Rejected, session};
   }
-  const auto to_position = [&](TextOffset offset) -> std::optional<se::TextPosition> {
+  const auto to_position = [&](TextOffset offset) -> std::optional<TextPosition> {
     const auto index = static_cast<std::size_t>(offset);
     const auto position = document_->getPositionFromCharIndex(index);
     if (document_->getCharIndexFromPosition(position) != index) return std::nullopt;

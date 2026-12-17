@@ -221,7 +221,7 @@ TEST_CASE("EditorCore layout renders EOF removals, collapsed banners, spacers, a
   editor.setRenderStyles(styles);
 
   SECTION("trailing deleted lines render below the final content line") {
-    auto doc = std::make_shared<ce::LineArrayDocument>("keep_line");
+    auto doc = std::make_shared<ce::CoreDocument>("keep_line");
     editor.loadDocument(doc);
     editor.computeDiff("keep_line\ndeleted_tail_1\ndeleted_tail_2");
 
@@ -243,7 +243,7 @@ TEST_CASE("EditorCore layout renders EOF removals, collapsed banners, spacers, a
     mod.replace(mod.find("line_0"), 6, "mod_0");
     mod.replace(mod.find("line_24"), 7, "mod_24");
 
-    auto doc = std::make_shared<ce::LineArrayDocument>(mod);
+    auto doc = std::make_shared<ce::CoreDocument>(mod);
     editor.loadDocument(doc);
     ce::InlineDiffOptions opts;
     opts.collapse_unchanged_regions = true;
@@ -265,7 +265,7 @@ TEST_CASE("EditorCore layout renders EOF removals, collapsed banners, spacers, a
   }
 
   SECTION("AlignedSpacers mode emits DIFF_SPACER rows and getLineBandRange reflects real geometry") {
-    auto doc = std::make_shared<ce::LineArrayDocument>("top\nbottom");
+    auto doc = std::make_shared<ce::CoreDocument>("top\nbottom");
     editor.loadDocument(doc);
     const auto diff = ce::ComputeDiff("top\nbottom", "top\nins1\nins2\nins3\nbottom");
     auto left_pres = ce::buildSideBySidePanePresentation(diff, true, true, true, true, true, false, 3, 4);
@@ -285,7 +285,7 @@ TEST_CASE("EditorCore layout renders EOF removals, collapsed banners, spacers, a
   }
 
   SECTION("buildHunkReplacementEdit handles replace, insert, delete, and EOF delete") {
-    auto doc = std::make_shared<ce::LineArrayDocument>("a\nb\nc");
+    auto doc = std::make_shared<ce::CoreDocument>("a\nb\nc");
     editor.loadDocument(doc);
 
     // Replace middle line

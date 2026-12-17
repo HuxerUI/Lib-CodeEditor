@@ -28,19 +28,45 @@ namespace huxerui::codeeditor {
     resetMeasurer();
   }
 
-  void TextLayout::loadDocument(const SharedPtr<DocumentStorage>& document) {
+  void TextLayout::loadDocument(const SharedPtr<CoreDocument>& document) {
     m_document_ = document;
-    m_content_metrics_dirty_ = true;
-    m_prefix_dirty_from_ = 0;
-    m_line_prefix_y_.clear();
+    clearLayoutCache_();
+    m_max_line_width_ = 0.0;
+    m_max_width_line_ = SIZE_MAX;
+    m_max_width_dirty_ = false;
+    if (m_document_ != nullptr) {
+      syncNonDefaultRows_();
+      // Seed initial max width estimate from the first screenful of lines in O(1) so immediate
+      // horizontal setScroll / gotoPosition calls before the first render frame are not clamped to 0.
+      const size_t sample_count = std::min<size_t>(32, m_document_->getLineCount());
+      const double char_adv = static_cast<double>(std::max(1.0f, m_number_width_ > 0.0f ? m_number_width_ : 8.0f));
+      for (size_t i = 0; i < sample_count; ++i) {
+        const double est_w = static_cast<double>(m_document_->getLineColumns(i)) * char_adv;
+        if (est_w > m_max_line_width_) {
+          m_max_line_width_ = est_w;
+          m_max_width_line_ = i;
+        }
+      }
+    } else {
+      m_height_tree_.clear();
+    }
+  }
+
+  void TextLayout::setDiffPresentation(const DiffPresentation* diff_state) {
+    m_diff_state_ = diff_state;
+    clearLayoutCache_();
+    if (m_document_ != nullptr) {
+      syncNonDefaultRows_();
+    }
   }
 
   void TextLayout::setViewport(const Size& viewport) {
     if (m_viewport_.width != viewport.width) {
-      m_content_metrics_dirty_ = true;
-      m_prefix_dirty_from_ = 0;
-    } else if (m_viewport_.height != viewport.height) {
-      m_content_metrics_dirty_ = true;
+      if (m_wrap_mode_ != WrapMode::NONE) {
+        invalidateAllLines(true);
+      } else {
+        clearLayoutCache_();
+      }
     }
     m_viewport_ = viewport;
   }
@@ -51,36 +77,23 @@ namespace huxerui::codeeditor {
 
   void TextLayout::setWrapMode(WrapMode mode) {
     if (m_wrap_mode_ != mode) {
-      m_content_metrics_dirty_ = true;
-      m_prefix_dirty_from_ = 0;
+      m_wrap_mode_ = mode;
+      invalidateAllLines(true);
     }
-    m_wrap_mode_ = mode;
   }
 
   void TextLayout::setRenderLineBreaks(bool enabled) {
     if (m_render_line_breaks_ != enabled) {
-      m_content_metrics_dirty_ = true;
-      m_prefix_dirty_from_ = 0;
-      if (m_document_ != nullptr) {
-        for (auto& ll : m_document_->getLogicalLines()) {
-          ll.is_layout_dirty = true;
-        }
-      }
+      m_render_line_breaks_ = enabled;
+      clearLayoutCache_();
     }
-    m_render_line_breaks_ = enabled;
   }
 
   void TextLayout::setTabSize(uint32_t tab_size) {
     if (tab_size < 1) tab_size = 1;
     if (m_tab_size_ != tab_size) {
       m_tab_size_ = tab_size;
-      m_content_metrics_dirty_ = true;
-      m_prefix_dirty_from_ = 0;
-      if (m_document_ != nullptr) {
-        for (auto& ll : m_document_->getLogicalLines()) {
-          ll.is_layout_dirty = true;
-        }
-      }
+      invalidateAllLines(m_wrap_mode_ != WrapMode::NONE);
     }
   }
 
@@ -88,61 +101,391 @@ namespace huxerui::codeeditor {
     return m_tab_size_;
   }
 
-  void TextLayout::layoutLine(size_t index, LogicalLine& logical_line) {
-    // Use prefix index to get line start y, and sync to LogicalLine.start_y (derived cache)
-    ensurePrefixIndexUpTo(index);
-    logical_line.start_y = (index < m_line_prefix_y_.size()) ? m_line_prefix_y_[index] : 0.0f;
+  const CachedLineLayout* TextLayout::findCachedLine_(size_t line) {
+    auto it = m_layout_index_.find(line);
+    if (it == m_layout_index_.end()) {
+      return nullptr;
+    }
+    m_layout_lru_.splice(m_layout_lru_.begin(), m_layout_lru_, it->second);
+    return &it->second->second;
+  }
 
-    // Fold-hidden or diff-collapsed-hidden line: height is 0, and no visual lines are generated
-    const bool diff_collapsed_hidden = m_diff_state_ != nullptr && m_diff_state_->isLineCollapsedHidden(index);
-    if (logical_line.is_fold_hidden || diff_collapsed_hidden) {
-      if (logical_line.height != 0) {
-        m_content_metrics_dirty_ = true;
-        invalidatePrefixFrom(index + 1);
+  CachedLineLayout& TextLayout::storeCachedLine_(size_t line, CachedLineLayout&& entry) {
+    auto it = m_layout_index_.find(line);
+    if (it != m_layout_index_.end()) {
+      it->second->second = std::move(entry);
+      m_layout_lru_.splice(m_layout_lru_.begin(), m_layout_lru_, it->second);
+      return it->second->second;
+    }
+    m_layout_lru_.emplace_front(line, std::move(entry));
+    m_layout_index_.emplace(line, m_layout_lru_.begin());
+    if (m_layout_lru_.size() > kLayoutCacheCapacity) {
+      const size_t evicted = m_layout_lru_.back().first;
+      m_layout_index_.erase(evicted);
+      m_layout_lru_.pop_back();
+    }
+    return m_layout_lru_.front().second;
+  }
+
+  void TextLayout::clearLayoutCache_() {
+    m_layout_index_.clear();
+    m_layout_lru_.clear();
+  }
+
+  bool TextLayout::isLineHidden_(size_t line) const {
+    if (m_document_ == nullptr) {
+      return false;
+    }
+    return m_document_->getDecorations().isLineHidden(line)
+           || (m_diff_state_ != nullptr && m_diff_state_->isLineCollapsedHidden(line));
+  }
+
+  uint32_t TextLayout::estimateDefaultVisualRows_(size_t line) const {
+    if (m_document_ == nullptr || line >= m_document_->getLineCount()) {
+      return 0;
+    }
+    if (isLineHidden_(line)) {
+      return 0;
+    }
+    if (m_diff_state_ != nullptr && m_diff_state_->collapsed_at_line.contains(line)) {
+      return 1;
+    }
+    uint32_t rows = 1;
+    if (!m_document_->getDecorations().getLineCodeLens(line).empty()) {
+      ++rows;
+    }
+    if (m_diff_state_ != nullptr) {
+      if (const auto it = m_diff_state_->removed_before_line.find(line);
+          it != m_diff_state_->removed_before_line.end()) {
+        rows += static_cast<uint32_t>(it->second.size());
       }
-      logical_line.height = 0;
-      logical_line.visual_lines.clear();
-      logical_line.is_layout_dirty = false;
+      if (const auto it = m_diff_state_->spacers_before_line.find(line);
+          it != m_diff_state_->spacers_before_line.end()) {
+        rows += static_cast<uint32_t>(it->second);
+      }
+      if (line + 1 == m_document_->getLineCount()) {
+        rows += static_cast<uint32_t>(m_diff_state_->removed_after_last_line.size());
+        rows += static_cast<uint32_t>(m_diff_state_->spacers_after_last_line);
+      }
+    }
+    return rows;
+  }
+
+  void TextLayout::syncNonDefaultRows_() {
+    if (m_document_ == nullptr) {
+      m_height_tree_.clear();
+      return;
+    }
+    const size_t line_count = m_document_->getLineCount();
+    m_height_tree_.resetUniform(line_count, 1);
+    if (line_count == 0) {
       return;
     }
 
-    if (!logical_line.is_layout_dirty) {
-      // Even if relayout is not needed, still update line number and y in visual_lines
-      // (insert/delete in previous lines may change current line index and y)
-      float line_height = getLineHeight();
-      for (VisualLine& vl : logical_line.visual_lines) {
-        vl.logical_line = index;
-        float vl_y = logical_line.start_y + vl.wrap_index * line_height;
-        vl.line_number_position.y = vl_y;
-        for (VisualRun& run : vl.runs) {
-          run.y = vl_y;
+    const Decorations& decorations = m_document_->getDecorations();
+    for (const CollapsedFoldInterval& iv : decorations.getCollapsedIntervals()) {
+      if (iv.hidden_start < line_count) {
+        const size_t end = std::min(iv.hidden_end, line_count - 1);
+        m_height_tree_.setRangeRows(iv.hidden_start, end - iv.hidden_start + 1, 0);
+      }
+    }
+
+    if (m_diff_state_ != nullptr) {
+      for (const auto& [start_line, banner] : m_diff_state_->collapsed_at_line) {
+        if (banner.end_line > start_line && start_line + 1 < line_count) {
+          const size_t hidden_end = std::min(banner.end_line, line_count - 1);
+          m_height_tree_.setRangeRows(start_line + 1, hidden_end - start_line, 0);
         }
       }
+      for (const auto& [line, removed] : m_diff_state_->removed_before_line) {
+        if (line < line_count && !removed.empty()) {
+          m_height_tree_.setLineRows(line, estimateDefaultVisualRows_(line));
+        }
+      }
+      for (const auto& [line, spacers] : m_diff_state_->spacers_before_line) {
+        if (line < line_count && spacers > 0) {
+          m_height_tree_.setLineRows(line, estimateDefaultVisualRows_(line));
+        }
+      }
+      if (m_diff_state_->removed_after_last_line.size() > 0 || m_diff_state_->spacers_after_last_line > 0) {
+        m_height_tree_.setLineRows(line_count - 1, estimateDefaultVisualRows_(line_count - 1));
+      }
+    }
+
+    decorations.forEachCodeLens([&](size_t line, const Vector<CodeLensItem>& items) {
+      if (line < line_count && !items.empty()) {
+        m_height_tree_.setLineRows(line, estimateDefaultVisualRows_(line));
+      }
+    });
+  }
+
+  void TextLayout::observeLineWidth_(size_t line, double width) {
+    if (width > m_max_line_width_) {
+      m_max_line_width_ = width;
+      m_max_width_line_ = line;
+      m_max_width_dirty_ = false;
+    } else if (line == m_max_width_line_ && width < m_max_line_width_) {
+      m_max_width_dirty_ = true;
+    }
+  }
+
+  void TextLayout::recomputeMaxWidthFromCache_() {
+    double best = 0.0;
+    size_t best_line = SIZE_MAX;
+    for (const auto& [line, cached] : m_layout_lru_) {
+      if (cached.measured_width > best) {
+        best = cached.measured_width;
+        best_line = line;
+      }
+    }
+    m_max_line_width_ = best;
+    m_max_width_line_ = best_line;
+    m_max_width_dirty_ = false;
+  }
+
+  // Ultra-long lines (> kLongLineColumnThreshold) cache only an overscanned slice around the current
+  // viewport (+-256 columns horizontally in NONE mode, or +-4 wrapped chunks vertically in wrap mode).
+  // Re-layout is triggered only once scrolling leaves the cached overscan window.
+  bool TextLayout::isCachedLongLineWindowValid_(const CachedLineLayout& cached, size_t line) const {
+    if (!cached.is_long_line) {
+      return true;
+    }
+    const float char_adv = std::max(1.0f, cached.char_advance);
+    if (!cached.is_virtual_wrap) {
+      const double vis_start_f = std::max(0.0, m_view_state_.scroll_x / char_adv);
+      const double vis_end_f =
+          std::min(static_cast<double>(cached.total_columns),
+                   (m_view_state_.scroll_x + std::max(1.0f, m_viewport_.width)) / char_adv);
+      const size_t vis_start = static_cast<size_t>(std::floor(vis_start_f));
+      const size_t vis_end = static_cast<size_t>(std::ceil(vis_end_f));
+      return vis_start >= cached.window_start_col && vis_end <= cached.window_end_col;
+    }
+    const double line_h = std::max(1.0, static_cast<double>(getLineHeight()));
+    const double line_start_y = getLineStartY(line);
+    const double prefix_h = static_cast<double>(cached.wrap_prefix_rows) * line_h;
+    const size_t total_chunks = std::max<size_t>(1, (cached.total_columns + cached.wrap_chunk_cols - 1) / cached.wrap_chunk_cols);
+    const double rel_top = std::max(0.0, m_view_state_.scroll_y - line_start_y - prefix_h);
+    const double rel_bot = std::max(0.0, (m_view_state_.scroll_y + m_viewport_.height) - line_start_y - prefix_h);
+    const size_t req_first = std::min(total_chunks - 1, static_cast<size_t>(std::floor(rel_top / line_h)));
+    const size_t req_last = std::min(total_chunks - 1, static_cast<size_t>(std::ceil(rel_bot / line_h)));
+    return req_first >= cached.wrap_first_chunk && req_last <= cached.wrap_last_chunk;
+  }
+
+  void TextLayout::layoutLongLine_(size_t index, size_t total_cols, CachedLineLayout& out_cached) {
+    const float line_height = getLineHeight();
+    const float char_adv = std::max(1.0f, m_number_width_ > 0.0f ? m_number_width_ : 8.0f);
+    out_cached.is_long_line = true;
+    out_cached.total_columns = total_cols;
+    out_cached.char_advance = char_adv;
+
+    // Build prefix diff/CodeLens lines (same as normal lines)
+    float local_y = 0.0f;
+    size_t prefix_rows = 0;
+    if (m_diff_state_ != nullptr) {
+      if (const auto cit = m_diff_state_->collapsed_at_line.find(index);
+          cit != m_diff_state_->collapsed_at_line.end()) {
+        layoutLineIntoVisualLines(index, {}, out_cached.visual_lines);
+        out_cached.visual_rows = static_cast<uint32_t>(std::max<size_t>(1, out_cached.visual_lines.size()));
+        out_cached.measured_width = 0.0;
+        for (const auto& vl : out_cached.visual_lines) {
+          double w = 0.0;
+          for (const auto& r : vl.runs) w += r.width;
+          out_cached.measured_width = std::max(out_cached.measured_width, w);
+        }
+        return;
+      }
+      if (const auto it = m_diff_state_->removed_before_line.find(index);
+          it != m_diff_state_->removed_before_line.end()) {
+        for (size_t idx = 0; idx < it->second.size(); ++idx) {
+          VisualLine diff_vl;
+          buildRemovedDiffVisualLine(index, prefix_rows++, local_y, it->second[idx], diff_vl);
+          out_cached.visual_lines.push_back(std::move(diff_vl));
+          local_y += line_height;
+        }
+      }
+      if (const auto sit = m_diff_state_->spacers_before_line.find(index);
+          sit != m_diff_state_->spacers_before_line.end()) {
+        for (size_t sp = 0; sp < sit->second; ++sp) {
+          VisualLine spacer_vl = {index, prefix_rows++};
+          spacer_vl.line_number_position = {m_layout_metrics_.line_number_margin, local_y};
+          spacer_vl.kind = VisualLineKind::DIFF_SPACER;
+          spacer_vl.owns_gutter_semantics = false;
+          spacer_vl.line_number = -1;
+          spacer_vl.secondary_line_number = -1;
+          spacer_vl.interaction_position = {index, 0};
+          out_cached.visual_lines.push_back(std::move(spacer_vl));
+          local_y += line_height;
+        }
+      }
+    }
+
+    auto filterDecorationsForSlice = [&](size_t slice_start, size_t slice_end) -> LineLayoutDecorations {
+      LineLayoutDecorations raw = m_document_->getDecorations().getLineLayoutDecorations(index);
+      LineLayoutDecorations filtered;
+      for (const auto& s : raw.spans) {
+        const size_t s_start = s.column;
+        const size_t s_end = static_cast<size_t>(s.column) + s.length;
+        const size_t clip_s = std::max(s_start, slice_start);
+        const size_t clip_e = std::min(s_end, slice_end);
+        if (clip_e > clip_s) {
+          filtered.spans.push_back({static_cast<uint32_t>(clip_s - slice_start),
+                                    static_cast<uint32_t>(clip_e - clip_s), s.style_id});
+        }
+      }
+      for (const auto& l : raw.links) {
+        const size_t l_start = l.column;
+        const size_t l_end = static_cast<size_t>(l.column) + l.length;
+        const size_t clip_s = std::max(l_start, slice_start);
+        const size_t clip_e = std::min(l_end, slice_end);
+        if (clip_e > clip_s) {
+          filtered.links.push_back({static_cast<uint32_t>(clip_s - slice_start),
+                                    static_cast<uint32_t>(clip_e - clip_s), l.target});
+        }
+      }
+      for (const auto& h : raw.inlay_hints) {
+        if (h.column >= slice_start && h.column <= slice_end) {
+          InlayHint copy = h;
+          copy.column = static_cast<uint32_t>(h.column - slice_start);
+          filtered.inlay_hints.push_back(std::move(copy));
+        }
+      }
+      return filtered;
+    };
+
+    if (m_wrap_mode_ == WrapMode::NONE) {
+      out_cached.is_virtual_wrap = false;
+      const double vis_start_f = std::max(0.0, (m_view_state_.scroll_x / char_adv) - 256.0);
+      const size_t req_start = std::min(total_cols, static_cast<size_t>(std::floor(vis_start_f)));
+      const size_t req_span = static_cast<size_t>(std::ceil(std::max(1.0f, m_viewport_.width) / char_adv)) + 512;
+      const size_t req_end = std::min(total_cols, req_start + req_span);
+
+      const U16String slice_text = m_document_->getLineSliceU16(index, req_start, req_end - req_start);
+      LineLayoutDecorations slice_deco = filterDecorationsForSlice(req_start, req_end);
+      Vector<VisualRun> runs;
+      buildLineRuns(index, slice_text, slice_deco, runs);
+      float local_x = 0.0f;
+      for (VisualRun& run : runs) {
+        run.column += req_start;
+        run.x = local_x;
+        local_x += run.width;
+      }
+
+      VisualLine vl = {index, prefix_rows};
+      vl.line_number_position = {m_layout_metrics_.line_number_margin, local_y};
+      vl.kind = VisualLineKind::CONTENT;
+      vl.owns_gutter_semantics = true;
+      vl.runs = std::move(runs);
+      out_cached.visual_lines.push_back(std::move(vl));
+
+      out_cached.window_start_col = req_start;
+      out_cached.window_end_col = req_end;
+      out_cached.window_base_x = static_cast<double>(req_start) * static_cast<double>(char_adv);
+      out_cached.measured_width =
+          std::max(out_cached.window_base_x + static_cast<double>(local_x),
+                   static_cast<double>(total_cols) * static_cast<double>(char_adv));
+      out_cached.visual_rows = static_cast<uint32_t>(out_cached.visual_lines.size());
       return;
     }
-    logical_line.visual_lines.clear();
-    const U16String& line_text = m_document_->getLineU16TextRef(index);
-    float single_line_height = getLineHeight();
 
-    layoutLineIntoVisualLines(index, line_text, logical_line.start_y, logical_line.visual_lines);
+    // Virtual chunked soft-wrap for ultra-long lines: O(viewport_rows) instead of O(line_len).
+    out_cached.is_virtual_wrap = true;
+    out_cached.wrap_prefix_rows = prefix_rows;
+    const float text_area_w = std::max(char_adv * 16.0f, m_viewport_.width - m_layout_metrics_.textAreaX());
+    const size_t chunk_cols = std::max<size_t>(32, static_cast<size_t>(std::floor(text_area_w / char_adv)));
+    const size_t total_chunks = std::max<size_t>(1, (total_cols + chunk_cols - 1) / chunk_cols);
+    out_cached.wrap_chunk_cols = chunk_cols;
+    out_cached.visual_rows = static_cast<uint32_t>(prefix_rows + total_chunks);
 
-    // Collapsed first line: append fold placeholder + tail-line content
-    if (m_document_->getDecorations().getFoldStateForLine(index) == 2 && !logical_line.visual_lines.empty()) {
-      appendFoldTailRuns(index, line_text, logical_line);
+    // Update height tree BEFORE reading `getLineStartY` so the document vertical position and
+    // scroll range reflect this line's full virtual wrapped height immediately.
+    m_height_tree_.setLineRows(index, out_cached.visual_rows);
+
+    const double line_start_y = getLineStartY(index);
+    const double prefix_h = static_cast<double>(prefix_rows) * static_cast<double>(line_height);
+    const double rel_top = std::max(0.0, m_view_state_.scroll_y - line_start_y - prefix_h);
+    const double rel_bot = std::max(0.0, (m_view_state_.scroll_y + m_viewport_.height) - line_start_y - prefix_h);
+    const size_t vis_first = std::min(total_chunks - 1, static_cast<size_t>(std::floor(rel_top / line_height)));
+    const size_t vis_last = std::min(total_chunks - 1, static_cast<size_t>(std::ceil(rel_bot / line_height)));
+    const size_t pad = 4;
+    const size_t first_chunk = (vis_first > pad) ? (vis_first - pad) : 0;
+    const size_t last_chunk = std::min(total_chunks - 1, vis_last + pad);
+
+    out_cached.wrap_first_chunk = first_chunk;
+    out_cached.wrap_last_chunk = last_chunk;
+    out_cached.measured_width = text_area_w;
+
+    for (size_t chunk_idx = first_chunk; chunk_idx <= last_chunk; ++chunk_idx) {
+      const size_t c_start = chunk_idx * chunk_cols;
+      const size_t c_end = std::min(total_cols, c_start + chunk_cols);
+      const U16String slice_text = m_document_->getLineSliceU16(index, c_start, c_end - c_start);
+      LineLayoutDecorations slice_deco = filterDecorationsForSlice(c_start, c_end);
+      Vector<VisualRun> runs;
+      buildLineRuns(index, slice_text, slice_deco, runs);
+      float local_x = 0.0f;
+      for (VisualRun& run : runs) {
+        run.column += c_start;
+        run.x = local_x;
+        local_x += run.width;
+      }
+
+      VisualLine vl = {index, prefix_rows + chunk_idx};
+      vl.line_number_position = {m_layout_metrics_.line_number_margin,
+                                 static_cast<float>(prefix_rows + chunk_idx) * line_height};
+      vl.kind = VisualLineKind::CONTENT;
+      vl.owns_gutter_semantics = (chunk_idx == 0);
+      vl.runs = std::move(runs);
+      out_cached.visual_lines.push_back(std::move(vl));
+    }
+  }
+
+  const CachedLineLayout& TextLayout::layoutLine(size_t index) {
+    if (m_document_ == nullptr || index >= m_document_->getLineCount()) {
+      return m_empty_cached_layout_;
     }
 
-    if (m_render_line_breaks_) {
-      appendLineBreakRun(index, logical_line);
+    if (isLineHidden_(index)) {
+      m_height_tree_.setLineRows(index, 0);
+      invalidateLine(index, false);
+      return m_empty_cached_layout_;
     }
 
-    float new_height = single_line_height * logical_line.visual_lines.size();
-    if (logical_line.height != new_height) {
-      m_content_metrics_dirty_ = true;
-      invalidatePrefixFrom(index + 1);
+    if (const CachedLineLayout* cached = findCachedLine_(index)) {
+      if (isCachedLongLineWindowValid_(*cached, index)) {
+        return *cached;
+      }
     }
-    logical_line.height = new_height;
 
-    logical_line.is_layout_dirty = false;
+    CachedLineLayout entry;
+    const size_t line_cols = m_document_->getLineColumns(index);
+    if (line_cols > kLongLineColumnThreshold) {
+      layoutLongLine_(index, line_cols, entry);
+    } else {
+      const U16String& line_text = m_document_->getLineU16TextRef(index);
+      layoutLineIntoVisualLines(index, line_text, entry.visual_lines);
+
+      if (m_document_->getDecorations().getFoldStateForLine(index) == 2 && !entry.visual_lines.empty()) {
+        appendFoldTailRuns(index, line_text.length(), entry);
+      }
+
+      if (m_render_line_breaks_) {
+        appendLineBreakRun(index, entry);
+      }
+
+      entry.visual_rows = static_cast<uint32_t>(entry.visual_lines.size());
+      double max_w = 0.0;
+      for (const VisualLine& vl : entry.visual_lines) {
+        double w = 0.0;
+        for (const VisualRun& run : vl.runs) {
+          w += run.width;
+        }
+        max_w = std::max(max_w, w);
+      }
+      entry.measured_width = max_w;
+    }
+
+    m_height_tree_.setLineRows(index, entry.visual_rows);
+    observeLineWidth_(index, entry.measured_width);
+    return storeCachedLine_(index, std::move(entry));
   }
 
   VisibleLineInfo TextLayout::layoutVisibleLines(EditorRenderModel& model) {
@@ -150,54 +493,65 @@ namespace huxerui::codeeditor {
     if (!isValidViewportSize(m_viewport_) || m_document_ == nullptr) {
       return {};
     }
-    Vector<LogicalLine>& logical_lines = m_document_->getLogicalLines();
-    if (logical_lines.empty()) {
+    if (m_document_->getLineCount() == 0) {
       return {};
     }
-    // Compute line number and optional diff gutter column widths
     m_layout_metrics_.line_number_width = computeLineNumberWidth();
     const bool show_dual_numbers = m_diff_state_ != nullptr && m_diff_state_->show_dual_line_numbers;
     const bool show_diff_markers = m_diff_state_ != nullptr && m_diff_state_->show_gutter_markers;
     m_layout_metrics_.secondary_line_number_width =
         show_dual_numbers ? (m_layout_metrics_.line_number_width + m_number_width_ * 0.8f) : 0.0f;
     m_layout_metrics_.diff_marker_width = show_diff_markers ? (m_number_width_ * 1.4f) : 0.0f;
-    // Layout dirty lines while resolving visible line range
+
     VisibleLineInfo visible_line_info = resolveVisibleLines();
-    const float scroll_x = m_view_state_.scroll_x;
-    const float scroll_y = m_view_state_.scroll_y;
-    // Build visual lines (scan visible area only)
+    const double scroll_x = m_view_state_.scroll_x;
+    const double scroll_y = m_view_state_.scroll_y;
     const bool is_wrap_mode = (m_wrap_mode_ != WrapMode::NONE);
-    // Center offset for line spacing (when line height > font height)
     const float line_height = getLineHeight();
     const float top_padding = (line_height - m_layout_metrics_.font_height) * 0.5f;
     const float split_x = m_layout_metrics_.gutterWidth();
     const bool gutter_sticky = m_layout_metrics_.gutter_sticky;
-    const float gutter_offset = gutter_sticky ? 0.0f : -scroll_x;
-    for (size_t i = visible_line_info.first_line; i <= visible_line_info.last_line; ++i) {
-      LogicalLine& logical_line = logical_lines[i];
-      // Crop recomposed VisualLine by horizontal viewport, then map to screen coords
-      for (const VisualLine& src_line : logical_line.visual_lines) {
+    const float gutter_offset = gutter_sticky ? 0.0f : static_cast<float>(-scroll_x);
+
+    for (size_t i = visible_line_info.first_line; i <= visible_line_info.last_line;) {
+      if (isLineHidden_(i)) {
+        // Jump across an entire collapsed fold/diff band in O(log K) instead of stepping line-by-line.
+        const uint64_t cur_row = m_height_tree_.prefixVisualRows(i);
+        if (cur_row >= m_height_tree_.totalVisualRows()) {
+          break;
+        }
+        const size_t next_vis = m_height_tree_.findLineAtVisualRow(cur_row).line;
+        if (next_vis <= i) {
+          break;
+        }
+        i = next_vis;
+        continue;
+      }
+      const CachedLineLayout& cached = layoutLine(i);
+      const double line_start_y = getLineStartY(i);
+      for (const VisualLine& src_line : cached.visual_lines) {
+        // Cached visual lines store line-local Y offsets (0, line_height, ...) so edits above never
+        // invalidate cached geometry; convert to small viewport-local float only after subtracting scroll_y.
+        const double abs_y = line_start_y + static_cast<double>(src_line.line_number_position.y);
+        const float screen_y = static_cast<float>(abs_y - scroll_y);
+        if (screen_y + line_height < 0.0f || screen_y > m_viewport_.height) {
+          continue;
+        }
         VisualLine visual_line = src_line;
-        // Convert absolute coords to screen coords (wrapLineRuns already sets each subline y)
-        float abs_y = visual_line.line_number_position.y;
-        float screen_y = abs_y - scroll_y;
-        // Text draw y should be baseline (line top + top_padding + font_ascent)
-        float baseline_y = screen_y + top_padding + m_layout_metrics_.font_ascent;
+        const float baseline_y = screen_y + top_padding + m_layout_metrics_.font_ascent;
         visual_line.line_number_position.x += gutter_offset;
         visual_line.line_number_position.y = baseline_y;
         for (VisualRun& run : visual_line.runs) {
           run.y = baseline_y;
         }
         if (!is_wrap_mode) {
-          cropVisualLineRuns(visual_line, scroll_x);
+          cropVisualLineRuns(visual_line, scroll_x, cached.window_base_x);
         } else {
-          // In wrap mode, no horizontal crop is needed; just set run.x to screen coord
           const float text_area_x = m_layout_metrics_.textAreaX();
           for (VisualRun& run : visual_line.runs) {
             run.x += text_area_x;
           }
         }
-        // Fill gutter state only for the line that explicitly owns logical-line gutter semantics.
         if (visual_line.owns_gutter_semantics) {
           visual_line.line_number = static_cast<int32_t>(i + 1);
           if (m_diff_state_ != nullptr) {
@@ -230,7 +584,6 @@ namespace huxerui::codeeditor {
           }
           if (m_layout_metrics_.gutter_visible) {
             buildGutterIconRenderItems(i, screen_y, gutter_offset, model.gutter_icons);
-            // Set fold state (used by platform to draw fold/unfold arrow)
             int fs = m_document_->getDecorations().getFoldStateForLine(i);
             visual_line.fold_state = static_cast<FoldState>(fs);
             FoldMarkerRenderItem fold_marker;
@@ -244,6 +597,7 @@ namespace huxerui::codeeditor {
         }
         model.lines.push_back(std::move(visual_line));
       }
+      ++i;
     }
     model.split_x = split_x + gutter_offset;
     model.max_gutter_icons = m_layout_metrics_.max_gutter_icons;
@@ -284,37 +638,35 @@ namespace huxerui::codeeditor {
     if (m_document_ == nullptr || m_wrap_mode_ == WrapMode::NONE) {
       return hit;
     }
-
-    Vector<LogicalLine>& logical_lines = m_document_->getLogicalLines();
-    if (logical_lines.empty()) {
+    const size_t line_count = m_document_->getLineCount();
+    if (line_count == 0) {
       return hit;
     }
-    const float abs_y = screen_point.y + m_view_state_.scroll_y;
+    const double abs_y = static_cast<double>(screen_point.y) + m_view_state_.scroll_y;
     const size_t hit_line = findHitLine(abs_y);
-    if (hit_line >= logical_lines.size()) {
+    if (hit_line >= line_count) {
       return hit;
     }
-    LogicalLine& logical_line = logical_lines[hit_line];
-    layoutLine(hit_line, logical_line);
-    if (logical_line.visual_lines.empty()) {
+    const CachedLineLayout& cached = layoutLine(hit_line);
+    if (cached.visual_lines.empty()) {
       return hit;
     }
-    const size_t wrap_index = findHitWrapIndex(logical_line, abs_y, getLineHeight());
-    if (wrap_index >= logical_line.visual_lines.size()) {
+    const double line_start_y = getLineStartY(hit_line);
+    const size_t wrap_index = findHitWrapIndex(cached, abs_y, line_start_y, getLineHeight());
+    if (wrap_index >= cached.visual_lines.size()) {
       return hit;
     }
 
     size_t column_min = SIZE_MAX;
     size_t column_max = 0;
     float width = 0;
-    if (!getVisualLineTextColumnExtent(logical_line.visual_lines[wrap_index], hit.position.line, column_min, column_max,
+    if (!getVisualLineTextColumnExtent(cached.visual_lines[wrap_index], hit.position.line, column_min, column_max,
                                        width)) {
       return hit;
     }
-    // A wrap boundary has one logical position but two visual caret locations.
     if (wrap_index > 0 && hit.position.column == column_min) {
       hit.affinity = CaretAffinity::DOWNSTREAM;
-    } else if (wrap_index + 1 < logical_line.visual_lines.size() && hit.position.column == column_max) {
+    } else if (wrap_index + 1 < cached.visual_lines.size() && hit.position.column == column_max) {
       hit.affinity = CaretAffinity::UPSTREAM;
     }
     return hit;
@@ -322,57 +674,41 @@ namespace huxerui::codeeditor {
 
   TextPosition TextLayout::hitTestPositionInternal(const PointF& screen_point, bool text_boundary) {
     PERF_TIMER("hitTest");
-    if (m_document_ == nullptr) {
-      return {0, 0};
-    }
-    Vector<LogicalLine>& logical_lines = m_document_->getLogicalLines();
-    if (logical_lines.empty()) {
+    if (m_document_ == nullptr || m_document_->getLineCount() == 0) {
       return {0, 0};
     }
 
-    const float scroll_x = m_view_state_.scroll_x;
-    const float scroll_y = m_view_state_.scroll_y;
+    const double scroll_x = m_view_state_.scroll_x;
+    const double scroll_y = m_view_state_.scroll_y;
     const float split_x = m_layout_metrics_.gutterWidth();
     const float text_area_x = m_layout_metrics_.textAreaX();
     const float line_height = getLineHeight();
 
-    // Convert screen coords to absolute document coords
-    const float abs_x = screen_point.x - text_area_x + scroll_x;
-    const float abs_y = screen_point.y + scroll_y;
+    const double abs_x = static_cast<double>(screen_point.x - text_area_x) + scroll_x;
+    const double abs_y = static_cast<double>(screen_point.y) + scroll_y;
 
-    // Find hit logical line (skip fold-hidden lines)
-    size_t hit_line = findHitLine(abs_y);
-
-    const LogicalLine& ll = logical_lines[hit_line];
-    const U16String& line_text = ll.cached_u16_text;
-
-    // In wrap mode, find the exact VisualLine (subline)
-    size_t target_wrap = findHitWrapIndex(ll, abs_y, line_height);
-
-    const VisualLine& vl = ll.visual_lines[target_wrap];
+    const size_t hit_line = findHitLine(abs_y);
+    const CachedLineLayout& cached = layoutLine(hit_line);
+    if (cached.visual_lines.empty()) {
+      return {hit_line, 0};
+    }
+    const double line_start_y = getLineStartY(hit_line);
+    const size_t target_wrap = findHitWrapIndex(cached, abs_y, line_start_y, line_height);
+    const VisualLine& vl = cached.visual_lines[target_wrap];
 
     const auto& semantics = getVisualLineSemantics(vl.kind);
     if (text_boundary && semantics.text_boundary != TextBoundaryPolicy::CONTENT) {
       return mapVisualLineToTextBoundary(hit_line, vl);
     }
 
-    // Click on the left of text area (line number area): go to line start
-    const bool in_line_number_area = (screen_point.x < split_x);
-    if (in_line_number_area) {
+    if (screen_point.x < split_x) {
       return {hit_line, 0};
     }
 
-    // In both wrap and non-wrap modes, run.x is relative to the line
-    // Compute relative click x inside the line
-    float click_x;
-    if (m_wrap_mode_ != WrapMode::NONE) {
-      click_x = screen_point.x - text_area_x;
-    } else {
-      click_x = abs_x;
-    }
+    double click_x_doc = (m_wrap_mode_ != WrapMode::NONE) ? static_cast<double>(screen_point.x - text_area_x) : abs_x;
+    const float click_x = static_cast<float>(click_x_doc - cached.window_base_x);
 
-    // If click is left of line start, return column of first TEXT/TAB run in this VisualLine
-    if (click_x <= 0 || vl.runs.empty()) {
+    if (click_x_doc <= 0.0 || vl.runs.empty()) {
       if (!vl.runs.empty()) {
         for (const VisualRun& run : vl.runs) {
           if (isSourceTextRun(run)) {
@@ -390,10 +726,14 @@ namespace huxerui::codeeditor {
       return mapVisualLineToPointerTarget(hit_line, vl);
     }
 
-    // Iterate runs to find the hit character
-    float run_x = 0;
+    if (cached.is_long_line && !cached.is_virtual_wrap && click_x < 0.0f) {
+      const size_t est = static_cast<size_t>(std::max(0.0, std::floor(click_x_doc / std::max(1.0f, cached.char_advance))));
+      return {hit_line, std::min(est, cached.total_columns)};
+    }
+
+    float run_x = 0.0f;
     for (const VisualRun& run : vl.runs) {
-      float run_right = run_x + run.width;
+      const float run_right = run_x + run.width;
 
       if (run.type == VisualRunType::INLAY_HINT || run.type == VisualRunType::PHANTOM_TEXT
           || run.type == VisualRunType::FOLD_PLACEHOLDER || run.type == VisualRunType::CODELENS) {
@@ -438,58 +778,48 @@ namespace huxerui::codeeditor {
           }
           U16String grapheme = run.text.substr(cluster_start, cluster_end - cluster_start);
           float char_width = measureWidth(grapheme, run.style.font_style);
-
-          // If click is left of cluster center, place on this cluster; else next cluster boundary.
           if (click_x < char_x + char_width * 0.5f) {
             return {source_line, run.column + cluster_start};
           }
           char_x += char_width;
           cluster_start = cluster_end;
         }
-        // Click after run end
         return {source_line, run.column + cluster_start};
       }
       run_x = run_right;
     }
 
-    // Click after line end
     for (auto it = vl.runs.rbegin(); it != vl.runs.rend(); ++it) {
       if (isSourceTextRun(*it)) {
         return {runSourceLine(vl, *it), it->column + it->length};
       }
     }
-    return {hit_line, line_text.length()};
+    return {hit_line, m_document_->getLineColumns(hit_line)};
   }
 
   HitTarget TextLayout::hitTestDecoration(const PointF& screen_point) {
-    if (m_document_ == nullptr) {
+    if (m_document_ == nullptr || m_document_->getLineCount() == 0) {
       return {};
     }
     if (screen_point.x < 0.0f || screen_point.y < 0.0f || screen_point.x >= m_viewport_.width
         || screen_point.y >= m_viewport_.height) {
       return {};
     }
-    Vector<LogicalLine>& logical_lines = m_document_->getLogicalLines();
-    if (logical_lines.empty()) {
-      return {};
-    }
 
-    const float scroll_x = m_view_state_.scroll_x;
-    const float scroll_y = m_view_state_.scroll_y;
+    const double scroll_x = m_view_state_.scroll_x;
+    const double scroll_y = m_view_state_.scroll_y;
     const float split_x = m_layout_metrics_.gutterWidth();
     const float text_area_x = m_layout_metrics_.textAreaX();
     const float line_height = getLineHeight();
-    const float abs_y = screen_point.y + scroll_y;
+    const double abs_y = static_cast<double>(screen_point.y) + scroll_y;
 
-    // Find hit logical line (skip fold-hidden lines)
-    size_t hit_line = findHitLine(abs_y);
+    const size_t hit_line = findHitLine(abs_y);
+    const CachedLineLayout& cached = layoutLine(hit_line);
+    const double line_start_y = getLineStartY(hit_line);
 
-    const LogicalLine& ll = logical_lines[hit_line];
-
-    // Check full-row interactive diff banners (collapsed unchanged region) before gutter split.
-    if (!ll.visual_lines.empty()) {
-      const size_t pre_wrap = findHitWrapIndex(ll, abs_y, line_height);
-      const VisualLine& pre_vl = ll.visual_lines[pre_wrap];
+    if (!cached.visual_lines.empty()) {
+      const size_t pre_wrap = findHitWrapIndex(cached, abs_y, line_start_y, line_height);
+      const VisualLine& pre_vl = cached.visual_lines[pre_wrap];
       if (pre_vl.kind == VisualLineKind::DIFF_COLLAPSED) {
         return HitTarget{HitTargetType::DIFF_COLLAPSED_REGION, hit_line,
                          static_cast<size_t>(std::max(0, pre_vl.diff_region_id))};
@@ -501,14 +831,12 @@ namespace huxerui::codeeditor {
       }
     }
 
-    // Detect click in gutter area (line number area)
     if (screen_point.x < split_x) {
-      const float line_top_screen = getGutterOwnerTopScreen(ll, scroll_y);
+      const float line_top_screen = getGutterOwnerTopScreen(cached, line_start_y, scroll_y);
       const float icon_size = m_layout_metrics_.font_height;
       const float marker_height = m_layout_metrics_.font_height;
       const float item_top = line_top_screen + std::max(0.0f, (line_height - marker_height) * 0.5f);
 
-      // Fold marker hit-test
       const bool show_fold_arrows = m_layout_metrics_.shouldShowFoldArrows();
       const int fold_state = m_document_->getDecorations().getFoldStateForLine(hit_line);
       if (show_fold_arrows && fold_state != 0) {
@@ -522,7 +850,6 @@ namespace huxerui::codeeditor {
         }
       }
 
-      // Gutter icon hit-test
       const Vector<GutterIcon>& gutter_icons = m_document_->getDecorations().getLineGutterIcons(hit_line);
       if (!gutter_icons.empty() && icon_size > 0 && screen_point.y >= item_top
           && screen_point.y < item_top + icon_size) {
@@ -548,30 +875,26 @@ namespace huxerui::codeeditor {
         }
       }
 
-      // If fold arrows are hidden, keep legacy behavior: click in gutter toggles fold line
       if (!show_fold_arrows && fold_state != 0) {
         return HitTarget{HitTargetType::FOLD_GUTTER, hit_line, 0};
       }
       return {};
     }
 
-    // Find hit VisualLine (wrapped subline)
-    size_t target_wrap = findHitWrapIndex(ll, abs_y, line_height);
-
-    const VisualLine& vl = ll.visual_lines[target_wrap];
-
-    // Compute relative click x inside the line
-    float click_x;
-    if (m_wrap_mode_ != WrapMode::NONE) {
-      click_x = screen_point.x - text_area_x;
-    } else {
-      click_x = screen_point.x - text_area_x + scroll_x;
+    if (cached.visual_lines.empty()) {
+      return {};
     }
+    const size_t target_wrap = findHitWrapIndex(cached, abs_y, line_start_y, line_height);
+    const VisualLine& vl = cached.visual_lines[target_wrap];
 
-    // Iterate runs to check hit on InlayHint, FoldPlaceholder, CodeLens, or Link.
-    float run_x = 0;
+    const double click_doc_x = (m_wrap_mode_ != WrapMode::NONE)
+                                   ? static_cast<double>(screen_point.x - text_area_x)
+                                   : (static_cast<double>(screen_point.x - text_area_x) + scroll_x);
+    const float click_x = static_cast<float>(click_doc_x - cached.window_base_x);
+
+    float run_x = 0.0f;
     for (const VisualRun& run : vl.runs) {
-      float run_right = run_x + run.width;
+      const float run_right = run_x + run.width;
 
       if (run.type == VisualRunType::FOLD_PLACEHOLDER) {
         if (click_x >= run_x && click_x < run_right) {
@@ -594,8 +917,8 @@ namespace huxerui::codeeditor {
       } else if (run.type == VisualRunType::LINK) {
         if (click_x >= run_x && click_x < run_right) {
           const size_t source_line = runSourceLine(vl, run);
-          LineLayoutDecorations decorations = m_document_->getDecorations().getLineLayoutDecorations(source_line);
-          for (const LinkSpan& link : decorations.links) {
+          const Vector<LinkSpan>& links = m_document_->getDecorations().getLineLinks(source_line);
+          for (const LinkSpan& link : links) {
             if (run.column >= link.column && run.column < static_cast<size_t>(link.column) + link.length) {
               return HitTarget{HitTargetType::LINK, source_line, link.column};
             }
@@ -610,86 +933,118 @@ namespace huxerui::codeeditor {
   }
 
   PointF TextLayout::getPositionScreenCoord(const TextPosition& position, CaretAffinity affinity) {
-    if (m_document_ == nullptr) {
-      return {0, 0};
-    }
-    Vector<LogicalLine>& logical_lines = m_document_->getLogicalLines();
-    if (position.line >= logical_lines.size()) {
+    if (m_document_ == nullptr || position.line >= m_document_->getLineCount()) {
       return {0, 0};
     }
 
-    const float scroll_x = m_view_state_.scroll_x;
-    const float scroll_y = m_view_state_.scroll_y;
+    const double scroll_x = m_view_state_.scroll_x;
+    const double scroll_y = m_view_state_.scroll_y;
     const float text_area_x = m_layout_metrics_.textAreaX();
+    const size_t line_count = m_document_->getLineCount();
 
-    const U16String& source_text = m_document_->getLineU16TextRef(position.line);
-    size_t target_col = std::min(position.column, source_text.length());
+    const size_t line_cols = m_document_->getLineColumns(position.line);
+    const size_t target_col = std::min(position.column, line_cols);
     size_t owner_line = position.line;
     if (!resolveSourceVisualOwnerLine(position.line, target_col, target_col, true, owner_line)) {
       const FoldRegion* fold_region = m_document_->getDecorations().getFoldRegionForLine(position.line);
-      if (fold_region != nullptr && fold_region->start_line < logical_lines.size()) {
+      if (fold_region != nullptr && fold_region->start_line < line_count) {
         return getPositionScreenCoord({fold_region->start_line, m_document_->getLineColumns(fold_region->start_line)});
       }
       return {0, 0};
     }
 
-    LogicalLine& owner_ll = logical_lines[owner_line];
-    layoutLine(owner_line, owner_ll);
+    const CachedLineLayout& owner_cached = layoutLine(owner_line);
+    const double owner_start_y = getLineStartY(owner_line);
     const bool projected = owner_line != position.line;
-    const float scroll_offset = (m_wrap_mode_ == WrapMode::NONE) ? scroll_x : 0.0f;
+    const double scroll_offset = (m_wrap_mode_ == WrapMode::NONE) ? scroll_x : 0.0;
+
+    if (owner_cached.is_long_line) {
+      if (!owner_cached.is_virtual_wrap) {
+        if (target_col >= owner_cached.window_start_col && target_col <= owner_cached.window_end_col) {
+          for (const VisualLine& vl : owner_cached.visual_lines) {
+            float x_offset = 0;
+            if (columnToVisualLineX(vl, position.line, target_col, true, x_offset)) {
+              const float sx = static_cast<float>(static_cast<double>(text_area_x)
+                                                  + (owner_cached.window_base_x + x_offset) - scroll_offset);
+              const float sy = static_cast<float>((owner_start_y + vl.line_number_position.y) - scroll_y);
+              return {sx, sy};
+            }
+          }
+        }
+        const float sx = static_cast<float>(static_cast<double>(text_area_x)
+                                            + static_cast<double>(target_col) * owner_cached.char_advance - scroll_offset);
+        const float sy = getGutterOwnerTopScreen(owner_cached, owner_start_y, scroll_y);
+        return {sx, sy};
+      } else {
+        const size_t chunk_cols = std::max<size_t>(1, owner_cached.wrap_chunk_cols);
+        const size_t total_chunks = std::max<size_t>(1, (owner_cached.total_columns + chunk_cols - 1) / chunk_cols);
+        const size_t target_chunk = std::min(total_chunks - 1, target_col / chunk_cols);
+        for (const VisualLine& vl : owner_cached.visual_lines) {
+          if (vl.kind == VisualLineKind::CONTENT && vl.wrap_index == owner_cached.wrap_prefix_rows + target_chunk) {
+            float x_offset = 0;
+            if (columnToVisualLineX(vl, position.line, target_col, true, x_offset)) {
+              const float sy = static_cast<float>((owner_start_y + vl.line_number_position.y) - scroll_y);
+              return {text_area_x + x_offset, sy};
+            }
+          }
+        }
+        const size_t col_in_chunk = target_col - target_chunk * chunk_cols;
+        const double abs_y = owner_start_y
+                             + static_cast<double>(owner_cached.wrap_prefix_rows + target_chunk) * getLineHeight();
+        return {text_area_x + static_cast<float>(col_in_chunk) * owner_cached.char_advance,
+                static_cast<float>(abs_y - scroll_y)};
+      }
+    }
 
     if (target_col > 0 || projected) {
-      for (const VisualLine& vl : owner_ll.visual_lines) {
+      for (const VisualLine& vl : owner_cached.visual_lines) {
         float x_offset = 0;
         const bool allow_line_end = m_wrap_mode_ == WrapMode::NONE || affinity == CaretAffinity::UPSTREAM;
         if (columnToVisualLineX(vl, position.line, target_col, allow_line_end, x_offset)) {
-          return {text_area_x + x_offset - scroll_offset, vl.line_number_position.y - scroll_y};
+          return {static_cast<float>(static_cast<double>(text_area_x) + x_offset - scroll_offset),
+                  static_cast<float>((owner_start_y + vl.line_number_position.y) - scroll_y)};
         }
       }
 
-      for (auto it = owner_ll.visual_lines.rbegin(); it != owner_ll.visual_lines.rend(); ++it) {
+      for (auto it = owner_cached.visual_lines.rbegin(); it != owner_cached.visual_lines.rend(); ++it) {
         size_t vl_col_min = SIZE_MAX;
         size_t vl_col_max = 0;
         float vl_width = 0;
         if (getVisualLineTextColumnExtent(*it, position.line, vl_col_min, vl_col_max, vl_width)) {
-          return {text_area_x + vl_width - scroll_offset, it->line_number_position.y - scroll_y};
+          return {static_cast<float>(static_cast<double>(text_area_x) + vl_width - scroll_offset),
+                  static_cast<float>((owner_start_y + it->line_number_position.y) - scroll_y)};
         }
       }
 
-      if (!owner_ll.visual_lines.empty()) {
-        const VisualLine& last_vl = owner_ll.visual_lines.back();
+      if (!owner_cached.visual_lines.empty()) {
+        const VisualLine& last_vl = owner_cached.visual_lines.back();
         float vl_width = 0;
         for (const VisualRun& run : last_vl.runs) {
           vl_width += run.width;
         }
-        return {text_area_x + vl_width - scroll_offset, last_vl.line_number_position.y - scroll_y};
+        return {static_cast<float>(static_cast<double>(text_area_x) + vl_width - scroll_offset),
+                static_cast<float>((owner_start_y + last_vl.line_number_position.y) - scroll_y)};
       }
     }
 
-    float screen_y = getGutterOwnerTopScreen(owner_ll, scroll_y);
-    return {text_area_x - (m_wrap_mode_ == WrapMode::NONE ? scroll_x : 0), screen_y};
+    const float screen_y = getGutterOwnerTopScreen(owner_cached, owner_start_y, scroll_y);
+    return {static_cast<float>(static_cast<double>(text_area_x) - scroll_offset), screen_y};
   }
 
   void TextLayout::resolveColumnXRange(size_t line, size_t col_start, size_t col_end, float& out_x_start,
                                        float& out_x_end) {
-    if (m_document_ == nullptr) {
-      out_x_start = out_x_end = 0;
-      return;
-    }
-    Vector<LogicalLine>& logical_lines = m_document_->getLogicalLines();
-    if (line >= logical_lines.size()) {
+    if (m_document_ == nullptr || line >= m_document_->getLineCount()) {
       out_x_start = out_x_end = 0;
       return;
     }
 
-    const float scroll_x = m_view_state_.scroll_x;
+    const double scroll_x = m_view_state_.scroll_x;
     const float text_area_x = m_layout_metrics_.textAreaX();
-    const float scroll_offset = (m_wrap_mode_ == WrapMode::NONE) ? scroll_x : 0.0f;
+    const double scroll_offset = (m_wrap_mode_ == WrapMode::NONE) ? scroll_x : 0.0;
 
-    const U16String& line_text = m_document_->getLineU16TextRef(line);
-    size_t safe_start = std::min(col_start, line_text.length());
-    size_t safe_end = std::min(col_end, line_text.length());
-
+    const size_t line_cols = m_document_->getLineColumns(line);
+    size_t safe_start = std::min(col_start, line_cols);
+    size_t safe_end = std::min(col_end, line_cols);
     if (safe_start > safe_end) std::swap(safe_start, safe_end);
 
     size_t owner_line = line;
@@ -698,15 +1053,31 @@ namespace huxerui::codeeditor {
       return;
     }
 
-    LogicalLine& ll = logical_lines[owner_line];
-    layoutLine(owner_line, ll);
+    const CachedLineLayout& cached = layoutLine(owner_line);
+    if (cached.is_long_line && !cached.is_virtual_wrap) {
+      auto resolveLongCol = [&](size_t col) -> double {
+        if (col >= cached.window_start_col && col <= cached.window_end_col) {
+          for (const VisualLine& vl : cached.visual_lines) {
+            float local_x = 0.0f;
+            if (columnToVisualLineX(vl, line, col, true, local_x)) {
+              return cached.window_base_x + local_x;
+            }
+          }
+        }
+        return static_cast<double>(col) * static_cast<double>(cached.char_advance);
+      };
+      out_x_start = static_cast<float>(static_cast<double>(text_area_x) + resolveLongCol(safe_start) - scroll_offset);
+      out_x_end = static_cast<float>(static_cast<double>(text_area_x) + resolveLongCol(safe_end) - scroll_offset);
+      return;
+    }
+
     const bool projected = owner_line != line;
     bool found_start = (!projected && safe_start == 0);
     bool found_end = (!projected && safe_end == 0);
     float x_start = 0;
     float x_end = 0;
     float last_x = 0;
-    for (const VisualLine& vl : ll.visual_lines) {
+    for (const VisualLine& vl : cached.visual_lines) {
       size_t vl_col_min = SIZE_MAX;
       size_t vl_col_max = 0;
       float vl_width = 0;
@@ -726,8 +1097,8 @@ namespace huxerui::codeeditor {
     if (!found_start) x_start = last_x;
     if (!found_end) x_end = last_x;
 
-    out_x_start = text_area_x + x_start - scroll_offset;
-    out_x_end = text_area_x + x_end - scroll_offset;
+    out_x_start = static_cast<float>(static_cast<double>(text_area_x) + x_start - scroll_offset);
+    out_x_end = static_cast<float>(static_cast<double>(text_area_x) + x_end - scroll_offset);
   }
 
   void TextLayout::getColumnScreenRange(size_t line, size_t col_start, size_t col_end, float& out_x_start,
@@ -738,13 +1109,11 @@ namespace huxerui::codeeditor {
 
   void TextLayout::getColumnSelectionRects(size_t line, size_t col_start, size_t col_end, float rect_height,
                                            Vector<Rect>& out_rects) {
-    if (m_document_ == nullptr) return;
-    Vector<LogicalLine>& logical_lines = m_document_->getLogicalLines();
-    if (line >= logical_lines.size()) return;
+    if (m_document_ == nullptr || line >= m_document_->getLineCount()) return;
 
-    const U16String& line_text = m_document_->getLineU16TextRef(line);
-    size_t safe_start = std::min(col_start, line_text.length());
-    size_t safe_end = std::min(col_end, line_text.length());
+    const size_t line_cols = m_document_->getLineColumns(line);
+    size_t safe_start = std::min(col_start, line_cols);
+    size_t safe_end = std::min(col_end, line_cols);
     if (safe_start > safe_end) std::swap(safe_start, safe_end);
     if (safe_start == safe_end) return;
 
@@ -753,15 +1122,14 @@ namespace huxerui::codeeditor {
       return;
     }
 
-    LogicalLine& ll = logical_lines[owner_line];
-    layoutLine(owner_line, ll);
-
-    const float scroll_x = m_view_state_.scroll_x;
-    const float scroll_y = m_view_state_.scroll_y;
+    const CachedLineLayout& cached = layoutLine(owner_line);
+    const double owner_start_y = getLineStartY(owner_line);
+    const double scroll_x = m_view_state_.scroll_x;
+    const double scroll_y = m_view_state_.scroll_y;
     const float text_area_x = m_layout_metrics_.textAreaX();
-    const float scroll_offset = (m_wrap_mode_ == WrapMode::NONE) ? scroll_x : 0.0f;
+    const double scroll_offset = (m_wrap_mode_ == WrapMode::NONE) ? scroll_x : 0.0;
 
-    for (const VisualLine& vl : ll.visual_lines) {
+    for (const VisualLine& vl : cached.visual_lines) {
       size_t vl_col_min = SIZE_MAX;
       size_t vl_col_max = 0;
       float vl_width = 0;
@@ -780,8 +1148,8 @@ namespace huxerui::codeeditor {
       if (!found_end) x_end = vl_width;
 
       Rect rect;
-      rect.x = text_area_x + x_start - scroll_offset;
-      rect.y = vl.line_number_position.y - scroll_y;
+      rect.x = static_cast<float>(static_cast<double>(text_area_x) + cached.window_base_x + x_start - scroll_offset);
+      rect.y = static_cast<float>((owner_start_y + vl.line_number_position.y) - scroll_y);
       rect.width = x_end - x_start;
       rect.height = rect_height;
       out_rects.push_back(rect);
@@ -792,87 +1160,18 @@ namespace huxerui::codeeditor {
     return m_layout_metrics_.font_height * m_layout_metrics_.line_spacing_mult + m_layout_metrics_.line_spacing_add;
   }
 
-  TextLayout::ContentMetrics TextLayout::computeContentMetrics_() {
-    if (!m_content_metrics_dirty_) {
-      return m_content_metrics_cache_;
+  double TextLayout::getContentHeight() {
+    if (m_document_ == nullptr) {
+      return 0.0;
     }
-    ContentMetrics metrics;
-    if (m_document_ == nullptr) return metrics;
-    Vector<LogicalLine>& lines = m_document_->getLogicalLines();
-    if (lines.empty()) return metrics;
-
-    // max_line_width needs all lines (runs only when dirty; cached between updates)
-    float max_width = 0;
-    for (size_t i = 0; i < lines.size(); ++i) {
-      layoutLine(i, lines[i]);
-      for (const VisualLine& vl : lines[i].visual_lines) {
-        float line_width = 0;
-        for (const VisualRun& run : vl.runs) {
-          line_width += run.width;
-        }
-        max_width = std::max(max_width, line_width);
-      }
-    }
-
-    // content_height comes from prefix index (layoutLine already ensures valid line heights)
-    const size_t last_idx = lines.size() - 1;
-    metrics.content_height = m_line_prefix_y_[last_idx] + lines[last_idx].height;
-    metrics.max_line_width = max_width;
-
-    m_content_metrics_cache_ = metrics;
-    m_content_metrics_dirty_ = false;
-    return metrics;
+    return static_cast<double>(m_height_tree_.totalVisualRows()) * static_cast<double>(getLineHeight());
   }
 
-  TextLayout::ContentMetrics TextLayout::estimateContentMetrics_() {
-    PERF_TIMER("estimateContentMetrics_");
-    // Cache is clean, return the exact cached value directly
-    if (!m_content_metrics_dirty_) {
-      return m_content_metrics_cache_;
+  double TextLayout::getMaxLineWidth() {
+    if (m_max_width_dirty_) {
+      recomputeMaxWidthFromCache_();
     }
-    size_t line_count = m_document_ ? m_document_->getLogicalLines().size() : 0;
-    LOGW("estimateContentMetrics_: dirty=1 lines=%zu prefixDirtyFrom=%zu", line_count, m_prefix_dirty_from_);
-    ContentMetrics metrics;
-    if (m_document_ == nullptr) return metrics;
-    Vector<LogicalLine>& lines = m_document_->getLogicalLines();
-    if (lines.empty()) return metrics;
-
-    // content_height: O(1) lookup via prefix index (unlaid-out lines use estimated height)
-    const size_t last_idx = lines.size() - 1;
-    PERF_BEGIN(prefix);
-    ensurePrefixIndexUpTo(last_idx);
-    PERF_END(prefix, "estimateContentMetrics_::ensurePrefixIndexUpTo");
-    float last_h = estimateLogicalLineHeight(last_idx);
-    metrics.content_height = m_line_prefix_y_[last_idx] + last_h;
-
-    // max_line_width: scan already-laid-out lines (non-empty visual_lines) for max width,
-    // O(number of laid-out lines). No new layoutLine calls; also takes max with cached value as fallback
-    PERF_BEGIN(width_scan);
-    float max_width = m_content_metrics_cache_.max_line_width;
-    size_t scanned = 0;
-    for (size_t i = 0; i < lines.size(); ++i) {
-      if (lines[i].visual_lines.empty()) continue;
-      ++scanned;
-      for (const VisualLine& vl : lines[i].visual_lines) {
-        float line_width = 0;
-        for (const VisualRun& run : vl.runs) {
-          line_width += run.width;
-        }
-        max_width = std::max(max_width, line_width);
-      }
-    }
-    PERF_END(width_scan, "estimateContentMetrics_::widthScan");
-    LOGW("estimateContentMetrics_: scanned %zu/%zu lines for max_width", scanned, lines.size());
-    metrics.max_line_width = max_width;
-    return metrics;
-  }
-
-  float TextLayout::getContentHeight() {
-    return computeContentMetrics_().content_height;
-  }
-
-  float TextLayout::getMaxLineWidth() {
-    return computeContentMetrics_().max_line_width;
+    return m_max_line_width_;
   }
 
   ScrollBounds TextLayout::getScrollBounds() {
@@ -884,29 +1183,29 @@ namespace huxerui::codeeditor {
       return bounds;
     }
 
-    ContentMetrics metrics = estimateContentMetrics_();
-    bounds.content_height = metrics.content_height;
-    bounds.max_scroll_y = std::max(0.0f, bounds.content_height - m_viewport_.height * 0.25f);
+    bounds.content_height = getContentHeight();
+    bounds.max_scroll_y = std::max(0.0, bounds.content_height - static_cast<double>(m_viewport_.height) * 0.25);
 
     if (m_wrap_mode_ == WrapMode::NONE) {
-      bounds.content_width = metrics.max_line_width;
-      float extra = m_layout_metrics_.gutter_sticky ? 0.0f : bounds.text_area_x;
+      const double max_w = getMaxLineWidth();
+      bounds.content_width = max_w;
+      const double extra = m_layout_metrics_.gutter_sticky ? 0.0 : static_cast<double>(bounds.text_area_x);
       bounds.max_scroll_x =
-          std::max(0.0f, metrics.max_line_width - bounds.text_area_width + getLineHeight() * 2 + extra);
+          std::max(0.0, max_w - static_cast<double>(bounds.text_area_width) + static_cast<double>(getLineHeight()) * 2.0 + extra);
     } else {
-      bounds.content_width = bounds.text_area_width;
-      bounds.max_scroll_x = 0;
+      bounds.content_width = static_cast<double>(bounds.text_area_width);
+      bounds.max_scroll_x = 0.0;
     }
 
     return bounds;
   }
 
-  void TextLayout::clampScroll(float& scroll_x, float& scroll_y) {
+  void TextLayout::clampScroll(double& scroll_x, double& scroll_y) {
     if (m_document_ == nullptr || !isValidViewportSize(m_viewport_)) return;
 
     ScrollBounds bounds = getScrollBounds();
-    scroll_y = std::clamp(scroll_y, 0.0f, bounds.max_scroll_y);
-    scroll_x = std::clamp(scroll_x, 0.0f, bounds.max_scroll_x);
+    scroll_y = std::clamp(scroll_y, 0.0, bounds.max_scroll_y);
+    scroll_x = std::clamp(scroll_x, 0.0, bounds.max_scroll_x);
   }
 
   void TextLayout::normalizeViewState(ViewState& view_state) {
@@ -917,37 +1216,34 @@ namespace huxerui::codeeditor {
   void TextLayout::resetMeasurer() {
     PERF_TIMER("resetMeasurer");
     m_text_widths_.clear();
-    m_content_metrics_dirty_ = true;
-    m_prefix_dirty_from_ = 0;
+    m_prev_text_widths_.clear();
+    clearLayoutCache_();
+    m_max_line_width_ = 0.0;
+    m_max_width_line_ = SIZE_MAX;
+    m_max_width_dirty_ = false;
     CoreFontMetrics metrics = m_measurer_->getFontMetrics();
     m_layout_metrics_.font_height = metrics.descent - metrics.ascent;
-    // ascent is negative on most platforms (up is negative); use abs value for baseline-to-top distance
     m_layout_metrics_.font_ascent = -metrics.ascent;
     static constexpr std::string_view test_chars = "iIl1!.,;:W0@";
     static constexpr size_t test_chars_len = test_chars.size();
     float widths[test_chars_len];
     float sum = 0;
-    // Measure width of each character
     for (size_t i = 0; i < test_chars_len; i++) {
       widths[i] = m_measurer_->measureWidth(test_chars.substr(i, 1), FONT_STYLE_NORMAL);
       sum += widths[i];
     }
-    // Compute average width and standard deviation
     float average = sum / test_chars_len;
     float variance = 0;
     for (float w : widths) {
       variance += pow(w - average, 2);
     }
     float std_dev = sqrt(variance / test_chars_len);
-    // If std deviation is very small, treat chars as same width
     float tolerance = 0.5f;
     m_is_monospace_ = std_dev < tolerance;
     LOGD("m_is_monospace_: %s", m_is_monospace_ ? "true" : "false");
     m_number_width_ = m_measurer_->measureWidth("9", FONT_STYLE_NORMAL);
     m_space_width_ = m_measurer_->measureWidth(" ", FONT_STYLE_NORMAL);
-    // InlayHint background padding: based on font-height ratio
     m_layout_metrics_.inlay_hint_padding = std::round(m_layout_metrics_.font_height * 0.15f);
-    // InlayHint margin: spacing from previous/next run
     m_layout_metrics_.inlay_hint_margin = std::round(m_layout_metrics_.font_height * 0.1f);
   }
 
@@ -955,18 +1251,99 @@ namespace huxerui::codeeditor {
     return m_layout_metrics_;
   }
 
+  void TextLayout::invalidateLine(size_t line, bool refresh_height) {
+    auto it = m_layout_index_.find(line);
+    if (it != m_layout_index_.end()) {
+      m_layout_lru_.erase(it->second);
+      m_layout_index_.erase(it);
+    }
+    if (line == m_max_width_line_) {
+      m_max_width_dirty_ = true;
+    }
+    if (refresh_height && m_document_ != nullptr && line < m_document_->getLineCount()) {
+      m_height_tree_.setLineRows(line, estimateDefaultVisualRows_(line));
+    }
+  }
+
+  void TextLayout::invalidateAllLines(bool reset_heights) {
+    clearLayoutCache_();
+    m_max_line_width_ = 0.0;
+    m_max_width_line_ = SIZE_MAX;
+    m_max_width_dirty_ = false;
+    if (reset_heights && m_document_ != nullptr) {
+      syncNonDefaultRows_();
+    }
+  }
+
+  void TextLayout::adjustForEdit(const TextRange& old_range, const TextPosition& new_end) {
+    if (m_document_ == nullptr) {
+      return;
+    }
+    const size_t old_start = old_range.start.line;
+    const size_t old_end = old_range.end.line;
+    const size_t new_end_line = new_end.line;
+    const int64_t line_delta = static_cast<int64_t>(new_end_line) - static_cast<int64_t>(old_end);
+
+    m_height_tree_.adjustForEdit(old_start, old_end, new_end_line);
+    if (old_start < m_document_->getLineCount()) {
+      m_height_tree_.setLineRows(old_start, estimateDefaultVisualRows_(old_start));
+    }
+    for (size_t l = old_start + 1; l <= new_end_line && l < m_document_->getLineCount(); ++l) {
+      m_height_tree_.setLineRows(l, estimateDefaultVisualRows_(l));
+    }
+
+    if (line_delta == 0 && old_start == old_end) {
+      invalidateLine(old_start, false);
+    } else {
+      // Shift / invalidate only the <= 2048 entries in the hot-line LRU cache.
+      std::list<std::pair<size_t, CachedLineLayout>> kept;
+      m_layout_index_.clear();
+      for (auto& [line, cached] : m_layout_lru_) {
+        if (line >= old_start && line <= old_end) {
+          continue;
+        }
+        size_t next_line = line;
+        if (line > old_end) {
+          next_line = static_cast<size_t>(static_cast<int64_t>(line) + line_delta);
+          for (VisualLine& vl : cached.visual_lines) {
+            vl.logical_line = next_line;
+          }
+        }
+        kept.emplace_back(next_line, std::move(cached));
+        m_layout_index_.emplace(next_line, std::prev(kept.end()));
+      }
+      m_layout_lru_ = std::move(kept);
+      if (m_max_width_line_ != SIZE_MAX) {
+        if (m_max_width_line_ >= old_start && m_max_width_line_ <= old_end) {
+          m_max_width_dirty_ = true;
+        } else if (m_max_width_line_ > old_end) {
+          m_max_width_line_ = static_cast<size_t>(static_cast<int64_t>(m_max_width_line_) + line_delta);
+        }
+      }
+    }
+  }
+
+  void TextLayout::syncFoldHiddenRanges() {
+    clearLayoutCache_();
+    syncNonDefaultRows_();
+  }
+
   void TextLayout::invalidateContentMetrics(size_t from_line) {
-    m_content_metrics_dirty_ = true;
-    invalidatePrefixFrom(from_line);
+    if (m_document_ != nullptr && from_line < m_document_->getLineCount()) {
+      invalidateLine(from_line, true);
+    }
   }
 
   bool TextLayout::buildFoldTailProjection(const FoldRegion& region, FoldTailProjection& out_projection) {
     if (m_document_ == nullptr) {
       return false;
     }
-    const auto& lines = m_document_->getLogicalLines();
-    if (!region.collapsed || region.end_line <= region.start_line || region.start_line >= lines.size()
-        || region.end_line >= lines.size()) {
+    const size_t line_count = m_document_->getLineCount();
+    if (!region.collapsed || region.end_line <= region.start_line || region.start_line >= line_count
+        || region.end_line >= line_count) {
+      return false;
+    }
+    if (m_document_->getLineColumns(region.end_line) > kLongLineColumnThreshold) {
       return false;
     }
 
@@ -990,48 +1367,45 @@ namespace huxerui::codeeditor {
     if (m_document_ == nullptr) {
       return false;
     }
-    const auto& lines = m_document_->getLogicalLines();
-    if (owner_line >= lines.size() || lines[owner_line].is_fold_hidden) {
+    const size_t line_count = m_document_->getLineCount();
+    if (owner_line >= line_count || m_document_->getDecorations().isLineHidden(owner_line)) {
       return false;
     }
 
-    for (const FoldRegion& region : m_document_->getDecorations().getFoldRegions()) {
-      if (region.start_line != owner_line) {
-        continue;
+    bool found = false;
+    m_document_->getDecorations().forEachFoldStartingAt(owner_line, [&](const FoldRegion& region) {
+      if (!found && buildFoldTailProjection(region, out_projection)) {
+        found = true;
       }
-      if (buildFoldTailProjection(region, out_projection)) {
-        return true;
-      }
-    }
-    return false;
+    });
+    return found;
   }
 
   bool TextLayout::resolveFoldTailProjectionForSourceLine(size_t source_line, FoldTailProjection& out_projection) {
     if (m_document_ == nullptr) {
       return false;
     }
-    const auto& lines = m_document_->getLogicalLines();
-    if (source_line >= lines.size() || !lines[source_line].is_fold_hidden) {
+    const size_t line_count = m_document_->getLineCount();
+    const Decorations& decorations = m_document_->getDecorations();
+    if (source_line >= line_count || !decorations.isLineHidden(source_line)) {
       return false;
     }
 
     bool found = false;
     FoldTailProjection best_projection;
-    for (const FoldRegion& region : m_document_->getDecorations().getFoldRegions()) {
-      if (region.end_line != source_line || region.start_line >= lines.size()
-          || lines[region.start_line].is_fold_hidden) {
-        continue;
+    decorations.forEachCollapsedFoldEndingAt(source_line, [&](const FoldRegion& region) {
+      if (region.start_line >= line_count || decorations.isLineHidden(region.start_line)) {
+        return;
       }
-
       FoldTailProjection candidate;
       if (!buildFoldTailProjection(region, candidate)) {
-        continue;
+        return;
       }
       if (!found || candidate.owner_line > best_projection.owner_line) {
         best_projection = candidate;
         found = true;
       }
-    }
+    });
     if (!found) {
       return false;
     }
@@ -1042,22 +1416,18 @@ namespace huxerui::codeeditor {
 
   bool TextLayout::resolveSourceVisualOwnerLine(size_t source_line, size_t range_start, size_t range_end,
                                                 bool include_empty_end, size_t& out_owner_line) {
-    if (m_document_ == nullptr) {
-      return false;
-    }
-    const auto& lines = m_document_->getLogicalLines();
-    if (source_line >= lines.size()) {
+    if (m_document_ == nullptr || source_line >= m_document_->getLineCount()) {
       return false;
     }
 
-    const U16String& line_text = m_document_->getLineU16TextRef(source_line);
-    size_t safe_start = std::min(range_start, line_text.size());
-    size_t safe_end = std::min(range_end, line_text.size());
+    const size_t line_cols = m_document_->getLineColumns(source_line);
+    size_t safe_start = std::min(range_start, line_cols);
+    size_t safe_end = std::min(range_end, line_cols);
     if (safe_start > safe_end) {
       std::swap(safe_start, safe_end);
     }
 
-    if (!lines[source_line].is_fold_hidden) {
+    if (!m_document_->getDecorations().isLineHidden(source_line)) {
       out_owner_line = source_line;
       return true;
     }
@@ -1107,158 +1477,69 @@ namespace huxerui::codeeditor {
     return true;
   }
 
-  void TextLayout::ensurePrefixIndexUpTo(size_t up_to_line) {
-    if (m_document_ == nullptr) return;
-    Vector<LogicalLine>& lines = m_document_->getLogicalLines();
-    if (lines.empty()) return;
-
-    // Limit up_to_line to document line count
-    if (up_to_line >= lines.size()) {
-      up_to_line = lines.size() - 1;
+  double TextLayout::getLineStartY(size_t line) const {
+    if (m_document_ == nullptr || m_height_tree_.empty()) {
+      return 0.0;
     }
-
-    // Ensure array capacity (resize when document line count grows)
-    if (m_line_prefix_y_.size() != lines.size()) {
-      m_line_prefix_y_.resize(lines.size(), 0.0f);
-      // If array size changed, rebuild from old dirty start or new range start
-      if (m_prefix_dirty_from_ > lines.size()) {
-        m_prefix_dirty_from_ = 0;
-      }
-    }
-
-    // Rebuild prefix from dirty start
-    size_t start = m_prefix_dirty_from_;
-    if (start > up_to_line) return; // No dirty data in target range
-
-    // Use default line height as estimated height for never-laid-out lines,
-    // to avoid full-document layoutLine just for exact heights.
-    // When a line is actually laid out and height changes,
-    // invalidatePrefixFrom marks following prefixes dirty.
-    const float default_height = getLineHeight();
-
-    // Track long runs of equal-height lines with multiplication.
-    // When consecutive lines share the same height (typically default_height for
-    // unlaid-out lines after markAllLinesDirty), we compute prefix_y as
-    //   run_base_y + run_count * height
-    // instead of repeated addition (prefix[i-1] + height).
-    // This eliminates O(N) float accumulation error that otherwise grows to
-    // ~120 px at line 14000 with non-power-of-two line heights, causing visible
-    // viewport jitter during pinch-to-zoom.
-    float run_base_y = 0.0f; // prefix_y where the current same-height run started
-    float run_height = 0.0f; // height value of the current run
-    size_t run_count = 0;    // how many lines of run_height have been accumulated
-
-    for (size_t i = start; i <= up_to_line; ++i) {
-      if (i == 0) {
-        m_line_prefix_y_[0] = 0.0f;
-        // Reset run tracking; line 0's height feeds into line 1
-        run_base_y = 0.0f;
-        run_height = 0.0f;
-        run_count = 0;
-      } else {
-        float h = estimateLogicalLineHeight(i - 1);
-        if (h == run_height && run_count > 0) {
-          // Same height as current run: extend and use multiplication
-          run_count++;
-          m_line_prefix_y_[i] = run_base_y + static_cast<float>(run_count) * run_height;
-        } else {
-          // Height changed: start a new run from the previous prefix value
-          run_base_y = m_line_prefix_y_[i - 1];
-          run_height = h;
-          run_count = 1;
-          m_line_prefix_y_[i] = run_base_y + h;
-        }
-      }
-    }
-
-    if (m_prefix_dirty_from_ <= up_to_line) {
-      m_prefix_dirty_from_ = up_to_line + 1;
-    }
+    return static_cast<double>(m_height_tree_.prefixVisualRows(line)) * static_cast<double>(getLineHeight());
   }
 
-  float TextLayout::estimateLogicalLineHeight(size_t index) const {
-    if (m_document_ == nullptr) return getLineHeight();
-    const Vector<LogicalLine>& lines = m_document_->getLogicalLines();
-    if (index >= lines.size()) return 0.0f;
-    const LogicalLine& line = lines[index];
-    if (line.is_fold_hidden || (m_diff_state_ != nullptr && m_diff_state_->isLineCollapsedHidden(index))) {
-      return 0.0f;
+  double TextLayout::getLineHeightAt(size_t line) const {
+    if (m_document_ == nullptr || m_height_tree_.empty()) {
+      return 0.0;
     }
-    if (line.height >= 0.0f) {
-      return line.height;
-    }
-    const float default_height = getLineHeight();
-    if (m_diff_state_ != nullptr && m_diff_state_->collapsed_at_line.contains(index)) {
-      return default_height;
-    }
-    size_t rows = 1;
-    if (!m_document_->getDecorations().getLineCodeLens(index).empty()) {
-      ++rows;
-    }
-    if (m_diff_state_ != nullptr) {
-      if (const auto it = m_diff_state_->removed_before_line.find(index);
-          it != m_diff_state_->removed_before_line.end()) {
-        rows += it->second.size();
-      }
-      if (const auto it = m_diff_state_->spacers_before_line.find(index);
-          it != m_diff_state_->spacers_before_line.end()) {
-        rows += it->second;
-      }
-      if (index + 1 == lines.size()) {
-        rows += m_diff_state_->removed_after_last_line.size();
-        rows += m_diff_state_->spacers_after_last_line;
-      }
-    }
-    return default_height * static_cast<float>(rows);
+    return static_cast<double>(m_height_tree_.getLineRows(line)) * static_cast<double>(getLineHeight());
   }
 
-  float TextLayout::getLineStartY(size_t line) {
-    ensurePrefixIndexUpTo(line);
-    if (line < m_line_prefix_y_.size()) {
-      return m_line_prefix_y_[line];
+  size_t TextLayout::findLineAtDocumentY(double abs_y) const {
+    if (m_document_ == nullptr || m_height_tree_.empty()) {
+      return 0;
     }
-    return 0.0f;
+    const double line_h = std::max(1.0, static_cast<double>(getLineHeight()));
+    const uint64_t target_row = abs_y <= 0.0 ? 0ULL : static_cast<uint64_t>(std::floor(abs_y / line_h));
+    return m_height_tree_.findLineAtVisualRow(target_row).line;
   }
 
   LineVerticalRange TextLayout::getLineBandRange(size_t start_line, size_t line_count, bool viewport_space) {
     LineVerticalRange range;
     if (m_document_ == nullptr) return range;
-    Vector<LogicalLine>& lines = m_document_->getLogicalLines();
-    const size_t total = lines.size();
+    const size_t total = m_document_->getLineCount();
     if (total == 0) return range;
 
-    const float line_height = getLineHeight();
-    const float scroll_offset = viewport_space ? m_view_state_.scroll_y : 0.0f;
+    const double line_height = static_cast<double>(getLineHeight());
+    const double scroll_offset = viewport_space ? m_view_state_.scroll_y : 0.0;
 
-    auto contentTopY = [&](size_t idx) -> float {
-      layoutLine(idx, lines[idx]);
-      for (const VisualLine& vl : lines[idx].visual_lines) {
+    auto contentTopY = [&](size_t idx) -> double {
+      const CachedLineLayout& cached = layoutLine(idx);
+      const double start_y = getLineStartY(idx);
+      for (const VisualLine& vl : cached.visual_lines) {
         if (vl.kind == VisualLineKind::CONTENT || vl.kind == VisualLineKind::DIFF_COLLAPSED) {
-          return vl.line_number_position.y;
+          return start_y + static_cast<double>(vl.line_number_position.y);
         }
       }
-      return lines[idx].start_y;
+      return start_y;
     };
 
-    auto contentBottomY = [&](size_t idx) -> float {
-      layoutLine(idx, lines[idx]);
-      float bottom = lines[idx].start_y;
+    auto contentBottomY = [&](size_t idx) -> double {
+      const CachedLineLayout& cached = layoutLine(idx);
+      const double start_y = getLineStartY(idx);
+      double bottom = start_y;
       bool found = false;
-      for (const VisualLine& vl : lines[idx].visual_lines) {
-        if (vl.kind == VisualLineKind::CONTENT || vl.kind == VisualLineKind::PHANTOM ||
-            vl.kind == VisualLineKind::DIFF_COLLAPSED) {
-          bottom = vl.line_number_position.y + line_height;
+      for (const VisualLine& vl : cached.visual_lines) {
+        if (vl.kind == VisualLineKind::CONTENT || vl.kind == VisualLineKind::PHANTOM
+            || vl.kind == VisualLineKind::DIFF_COLLAPSED) {
+          bottom = start_y + static_cast<double>(vl.line_number_position.y) + line_height;
           found = true;
         }
       }
       if (!found) {
-        return lines[idx].start_y + lines[idx].height;
+        return start_y + getLineHeightAt(idx);
       }
       return bottom;
     };
 
     if (line_count == 0) {
-      float anchor_y = 0.0f;
+      double anchor_y = 0.0;
       if (start_line < total) {
         anchor_y = contentTopY(start_line);
       } else {
@@ -1279,67 +1560,65 @@ namespace huxerui::codeeditor {
     return range;
   }
 
-  void TextLayout::invalidatePrefixFrom(size_t from_line) {
-    m_prefix_dirty_from_ = std::min(m_prefix_dirty_from_, from_line);
-  }
-
   float TextLayout::measureWidth(const U16String& text, int32_t font_style) {
+    // Two-generation cache bounds memory to <= 2 * kMaxTextWidthEntries while promoting hot glyphs
+    // from the previous generation instead of suffering cold-cache stalls on a hard clear().
     TextWidthKey key{text, font_style};
-    const auto it = m_text_widths_.find(key);
-    if (it != m_text_widths_.end()) {
+    if (const auto it = m_text_widths_.find(key); it != m_text_widths_.end()) {
       return it->second;
     }
+    if (const auto pit = m_prev_text_widths_.find(key); pit != m_prev_text_widths_.end()) {
+      const float width = pit->second;
+      m_text_widths_.emplace(std::move(key), width);
+      return width;
+    }
+    if (m_text_widths_.size() >= kMaxTextWidthEntries) {
+      m_prev_text_widths_ = std::move(m_text_widths_);
+      m_text_widths_.clear();
+    }
     StrUtil::convertUTF16ToUTF8(text, m_measure_utf8_buf_);
-    float width = m_measurer_->measureWidth(m_measure_utf8_buf_, font_style);
+    const float width = m_measurer_->measureWidth(m_measure_utf8_buf_, font_style);
     m_text_widths_.emplace(std::move(key), width);
     return width;
   }
 
   VisibleLineInfo TextLayout::resolveVisibleLines() {
     PERF_TIMER("resolveVisibleLines");
-    Vector<LogicalLine>& logical_lines = m_document_->getLogicalLines();
-    if (logical_lines.empty()) {
+    if (m_document_ == nullptr) {
       return {};
     }
-    const size_t size = logical_lines.size();
-    const float scroll_y = m_view_state_.scroll_y;
-    const float viewport_bottom = scroll_y + m_viewport_.height;
-
-    // Ensure prefix index covers whole document (no layout trigger; use estimated heights)
-    ensurePrefixIndexUpTo(size - 1);
-
-    // Binary search first visible line: smallest i with prefix_y[i] + height[i] > scroll_y
-    // Note: prefix index uses estimated heights, so result may be slightly off,
-    // and later exact layout will self-correct.
-    const float default_height = getLineHeight();
-    size_t first_line = 0;
-    {
-      size_t lo = 0, hi = size;
-      while (lo < hi) {
-        size_t mid = lo + (hi - lo) / 2;
-        float h = estimateLogicalLineHeight(mid);
-        float line_bottom = m_line_prefix_y_[mid] + h;
-        if (line_bottom <= scroll_y) {
-          lo = mid + 1;
-        } else {
-          hi = mid;
-        }
-      }
-      first_line = lo < size ? lo : size - 1;
+    const size_t size = m_document_->getLineCount();
+    if (size == 0) {
+      return {};
     }
+    const double scroll_y = m_view_state_.scroll_y;
+    const double viewport_bottom = scroll_y + static_cast<double>(m_viewport_.height);
 
-    // Layout first_line exactly (layoutLine will fix start_y and height)
-    layoutLine(first_line, logical_lines[first_line]);
-    float first_y = m_line_prefix_y_[first_line] - scroll_y;
+    const size_t first_line = std::min(findLineAtDocumentY(scroll_y), size - 1);
+    layoutLine(first_line);
+    const float first_y = static_cast<float>(getLineStartY(first_line) - scroll_y);
 
-    // Scan forward from first_line and lay out only visible lines exactly
-    size_t last_line = size - 1;
-    for (size_t i = first_line; i < size; ++i) {
-      layoutLine(i, logical_lines[i]);
-      if (m_line_prefix_y_[i] > viewport_bottom) {
-        last_line = i > 0 ? i - 1 : 0;
+    size_t last_line = first_line;
+    for (size_t i = first_line; i < size;) {
+      if (isLineHidden_(i)) {
+        const uint64_t cur_row = m_height_tree_.prefixVisualRows(i);
+        if (cur_row >= m_height_tree_.totalVisualRows()) {
+          break;
+        }
+        const size_t next_vis = m_height_tree_.findLineAtVisualRow(cur_row).line;
+        if (next_vis <= i) {
+          break;
+        }
+        i = next_vis;
+        continue;
+      }
+      layoutLine(i);
+      const double line_top = getLineStartY(i);
+      if (line_top > viewport_bottom) {
         return {first_line, last_line, first_y};
       }
+      last_line = i;
+      ++i;
     }
 
     return {first_line, last_line, first_y};
@@ -1431,10 +1710,11 @@ namespace huxerui::codeeditor {
     }
   }
 
-  void TextLayout::layoutLineIntoVisualLines(size_t line_index, const U16String& line_text, float start_y,
+  void TextLayout::layoutLineIntoVisualLines(size_t line_index, const U16String& line_text,
                                              Vector<VisualLine>& out_visual_lines) {
     float line_height = getLineHeight();
-    const float base_start_y = start_y; // Save original start_y for phantom continuation y calculation
+    float start_y = 0.0f;
+    const float base_start_y = 0.0f;
 
     // Collapsed unchanged diff region banner replaces the start line of the collapsed span.
     if (m_diff_state_ != nullptr) {
@@ -1903,38 +2183,32 @@ namespace huxerui::codeeditor {
     }
   }
 
-  void TextLayout::cropVisualLineRuns(VisualLine& visual_line, float scroll_x) {
+  void TextLayout::cropVisualLineRuns(VisualLine& visual_line, double scroll_x, double window_base_x) {
     const float text_area_x = m_layout_metrics_.textAreaX();
-    // Expand crop bounds outward to keep a few extra chars, so crop points stay under
-    // line-number background cover and avoid render jitter from char-level cropping
-    const float crop_margin = text_area_x;
-    const float visible_left = scroll_x - crop_margin;
-    const float visible_right = scroll_x + m_viewport_.width - text_area_x + crop_margin;
-    float current_x = 0; // Logical x relative to text area start
+    const double crop_margin = static_cast<double>(text_area_x);
+    const double visible_left = scroll_x - crop_margin;
+    const double visible_right = scroll_x + static_cast<double>(m_viewport_.width - text_area_x) + crop_margin;
+    double current_x = window_base_x;
 
     auto run_it = visual_line.runs.begin();
     while (run_it != visual_line.runs.end()) {
       VisualRun& run = *run_it;
-      const float run_left = current_x;
-      const float run_right = current_x + run.width;
+      const double run_left = current_x;
+      const double run_right = current_x + static_cast<double>(run.width);
 
-      // Whole run is left of visible area; remove it
       if (run_right <= visible_left) {
         current_x = run_right;
         run_it = visual_line.runs.erase(run_it);
         continue;
       }
 
-      // Whole run is right of visible area; remove all following runs
       if (run_left >= visible_right) {
         visual_line.runs.erase(run_it, visual_line.runs.end());
         break;
       }
 
-      // Set screen x (can be negative; overflow is covered by platform line-number background)
-      run.x = text_area_x + run_left - scroll_x;
+      run.x = static_cast<float>(static_cast<double>(text_area_x) + (run_left - scroll_x));
 
-      // Decorator and marker runs are atomic for viewport cropping.
       if (run.type == VisualRunType::INLAY_HINT || run.type == VisualRunType::TAB || run.type == VisualRunType::CODELENS
           || run.type == VisualRunType::NEWLINE) {
         current_x = run_right;
@@ -1942,7 +2216,6 @@ namespace huxerui::codeeditor {
         continue;
       }
 
-      // TEXT / PHANTOM_TEXT: crop only when run clearly crosses bounds, keep margin
       bool need_crop_left = (run_left < visible_left);
       bool need_crop_right = (run_right > visible_right);
       const bool updates_source_range = isSourceTextRun(run) && run.length > 0;
@@ -1958,7 +2231,7 @@ namespace huxerui::codeeditor {
               if (skip_left > run.length) skip_left = run.length;
             }
             if (need_crop_right) {
-              float right_excess = run_right - visible_right;
+              double right_excess = run_right - visible_right;
               skip_right = static_cast<size_t>(right_excess / char_width);
               if (skip_right > run.length - skip_left) skip_right = run.length - skip_left;
             }
@@ -1978,7 +2251,7 @@ namespace huxerui::codeeditor {
             if (visible_start > 0 || visible_len < run.length) {
               float crop_offset =
                   visible_start > 0 ? measureWidth(run.text.substr(0, visible_start), run.style.font_style) : 0;
-              run.x = text_area_x + (run_left + crop_offset) - scroll_x;
+              run.x = static_cast<float>(static_cast<double>(text_area_x) + (run_left + crop_offset - scroll_x));
               if (updates_source_range) {
                 run.column += visible_start;
                 run.length = visible_len;
@@ -1988,12 +2261,11 @@ namespace huxerui::codeeditor {
             }
           }
         } else {
-          // Non-monospace font: crop grapheme by grapheme
           size_t start_u16_index = 0;
           size_t end_u16_index = run.text.length();
           size_t current_u16_index = 0;
-          float char_x = run_left;
-          float crop_start_x = run_left;
+          double char_x = run_left;
+          double crop_start_x = run_left;
           bool found_start = !need_crop_left;
 
           while (current_u16_index < run.text.length()) {
@@ -2026,7 +2298,7 @@ namespace huxerui::codeeditor {
           }
 
           if (start_u16_index > 0 || end_u16_index < run.text.length()) {
-            run.x = text_area_x + crop_start_x - scroll_x;
+            run.x = static_cast<float>(static_cast<double>(text_area_x) + (crop_start_x - scroll_x));
             if (updates_source_range) {
               run.column += start_u16_index;
               run.length = end_u16_index - start_u16_index;
@@ -2595,20 +2867,18 @@ namespace huxerui::codeeditor {
     out_lines.push_back(std::move(current_line));
   }
 
-  void TextLayout::appendFoldTailRuns(size_t index, const U16String& line_text, LogicalLine& logical_line) {
-    VisualLine& last_vl = logical_line.visual_lines.back();
+  void TextLayout::appendFoldTailRuns(size_t index, size_t line_columns, CachedLineLayout& cached) {
+    VisualLine& last_vl = cached.visual_lines.back();
     last_vl.fold_state = FoldState::COLLAPSED;
 
-    // Calculate placeholder start x (after existing runs)
     float fold_x = 0;
     for (const VisualRun& run : last_vl.runs) {
       fold_x += run.width;
     }
 
-    // Append fold placeholder.
     VisualRun fold_run;
     fold_run.type = VisualRunType::FOLD_PLACEHOLDER;
-    fold_run.column = line_text.length();
+    fold_run.column = line_columns;
     fold_run.length = 0;
     fold_run.x = fold_x;
 
@@ -2620,35 +2890,29 @@ namespace huxerui::codeeditor {
     fold_run.width += fold_run.padding * 2 + fold_run.margin * 2;
     last_vl.runs.push_back(std::move(fold_run));
 
-    // Append projected tail-line VisualRuns while preserving source styles.
     FoldTailProjection projection;
     if (!resolveFoldTailProjectionForOwnerLine(index, projection)) return;
 
     const size_t end_line_idx = projection.source_line;
     const U16String& end_text = m_document_->getLineU16TextRef(end_line_idx);
 
-    // Use buildLineRuns to get complete runs for the tail line (with highlight styles)
     LineLayoutDecorations end_decorations = m_document_->getDecorations().getLineLayoutDecorations(end_line_idx);
     Vector<VisualRun> end_runs;
     buildLineRuns(end_line_idx, end_text, end_decorations, end_runs);
 
-    // Sum widths of all runs in last_vl as the starting x for appended runs
     float append_x = 0;
     for (const VisualRun& r : last_vl.runs) {
       append_x += r.width;
     }
 
-    // Iterate tail-line runs, skip leading whitespace region, append the rest
     for (VisualRun& end_run : end_runs) {
       if (!isSourceTextRun(end_run)) continue;
 
       size_t run_start = end_run.column;
       size_t run_end = end_run.column + end_run.length;
 
-      // Entire run is within the trim region, skip it
       if (run_end <= projection.visible_start) continue;
 
-      // Partially within trim region, clip leading portion
       if (run_start < projection.visible_start) {
         size_t skip_chars = projection.visible_start - run_start;
         end_run.text = end_run.text.substr(skip_chars);
@@ -2665,22 +2929,22 @@ namespace huxerui::codeeditor {
     }
   }
 
-  void TextLayout::appendLineBreakRun(size_t owner_line, LogicalLine& logical_line) {
-    if (m_document_ == nullptr || logical_line.visual_lines.empty()) return;
-    auto& lines = m_document_->getLogicalLines();
-    if (owner_line >= lines.size()) return;
+  void TextLayout::appendLineBreakRun(size_t owner_line, CachedLineLayout& cached) {
+    if (m_document_ == nullptr || cached.visual_lines.empty()) return;
+    const size_t line_count = m_document_->getLineCount();
+    if (owner_line >= line_count) return;
 
     size_t source_line = owner_line;
     FoldTailProjection projection;
     if (resolveFoldTailProjectionForOwnerLine(owner_line, projection)) {
       source_line = projection.source_line;
     }
-    if (source_line >= lines.size() || lines[source_line].line_ending == LineEnding::NONE) {
+    if (source_line >= line_count || m_document_->getLineEnding(source_line) == LineEnding::NONE) {
       return;
     }
 
     VisualLine* target_line = nullptr;
-    for (auto it = logical_line.visual_lines.rbegin(); it != logical_line.visual_lines.rend(); ++it) {
+    for (auto it = cached.visual_lines.rbegin(); it != cached.visual_lines.rend(); ++it) {
       if (it->kind == VisualLineKind::CONTENT) {
         target_line = &(*it);
         break;
@@ -2696,7 +2960,7 @@ namespace huxerui::codeeditor {
     static const U16String kLineBreakText = CHAR16("\u21B5");
     VisualRun run;
     run.type = VisualRunType::NEWLINE;
-    run.column = m_document_->getLineU16TextRef(source_line).length();
+    run.column = m_document_->getLineColumns(source_line);
     run.length = 0;
     run.source_line = source_line == target_line->logical_line ? kVisualRunOwnerLine : source_line;
     run.x = marker_x;
@@ -2706,7 +2970,7 @@ namespace huxerui::codeeditor {
   }
 
   float TextLayout::computeLineNumberWidth() const {
-    size_t line_count = std::max(static_cast<size_t>(1), m_document_->getLogicalLines().size());
+    size_t line_count = std::max(static_cast<size_t>(1), m_document_->getLineCount());
     if (m_diff_state_ != nullptr && m_diff_state_->show_dual_line_numbers) {
       line_count = std::max(line_count, m_diff_state_->diff_result.original_line_count);
     }
@@ -2774,8 +3038,8 @@ namespace huxerui::codeeditor {
     return true;
   }
 
-  const VisualLine* TextLayout::findGutterOwnerLine(const LogicalLine& logical_line) const {
-    for (const VisualLine& visual_line : logical_line.visual_lines) {
+  const VisualLine* TextLayout::findGutterOwnerLine(const CachedLineLayout& cached) const {
+    for (const VisualLine& visual_line : cached.visual_lines) {
       if (visual_line.owns_gutter_semantics) {
         return &visual_line;
       }
@@ -2783,58 +3047,38 @@ namespace huxerui::codeeditor {
     return nullptr;
   }
 
-  float TextLayout::getGutterOwnerTopScreen(const LogicalLine& logical_line, float scroll_y) const {
-    const VisualLine* gutter_owner = findGutterOwnerLine(logical_line);
-    const float abs_y = gutter_owner != nullptr ? gutter_owner->line_number_position.y : logical_line.start_y;
-    return abs_y - scroll_y;
+  float TextLayout::getGutterOwnerTopScreen(const CachedLineLayout& cached, double line_start_y,
+                                            double scroll_y) const {
+    const VisualLine* gutter_owner = findGutterOwnerLine(cached);
+    const double local_y = gutter_owner != nullptr ? static_cast<double>(gutter_owner->line_number_position.y) : 0.0;
+    return static_cast<float>((line_start_y + local_y) - scroll_y);
   }
 
-  size_t TextLayout::findHitLine(float abs_y) {
-    Vector<LogicalLine>& logical_lines = m_document_->getLogicalLines();
-    const size_t size = logical_lines.size();
-    if (size == 0) return 0;
-
-    // Ensure prefix index covers whole document (no layout trigger; use estimated heights)
-    ensurePrefixIndexUpTo(size - 1);
-
-    // Binary search: find the last line with prefix_y[i] <= abs_y
-    const float default_height = getLineHeight();
-    size_t hit_line = size - 1;
-    {
-      size_t lo = 0, hi = size;
-      while (lo < hi) {
-        size_t mid = lo + (hi - lo) / 2;
-        float h = estimateLogicalLineHeight(mid);
-        float line_bottom = m_line_prefix_y_[mid] + h;
-        if (line_bottom <= abs_y) {
-          lo = mid + 1;
-        } else {
-          hi = mid;
-        }
-      }
-      hit_line = lo < size ? lo : size - 1;
+  size_t TextLayout::findHitLine(double abs_y) {
+    if (m_document_ == nullptr) {
+      return 0;
     }
-
-    // Layout hit line exactly (ensure later visual_lines data is valid)
-    layoutLine(hit_line, logical_lines[hit_line]);
-
-    // Skip fold-hidden or diff-collapsed-hidden lines: search backward for nearest visible line
-    while (hit_line < size &&
-           (logical_lines[hit_line].is_fold_hidden ||
-            (m_diff_state_ != nullptr && m_diff_state_->isLineCollapsedHidden(hit_line)))) {
+    const size_t size = m_document_->getLineCount();
+    if (size == 0) {
+      return 0;
+    }
+    size_t hit_line = std::min(findLineAtDocumentY(abs_y), size - 1);
+    layoutLine(hit_line);
+    while (hit_line < size && isLineHidden_(hit_line)) {
       if (hit_line == 0) break;
       --hit_line;
     }
-
     return hit_line;
   }
 
-  size_t TextLayout::findHitWrapIndex(const LogicalLine& ll, float abs_y, float line_height) const {
+  size_t TextLayout::findHitWrapIndex(const CachedLineLayout& cached, double abs_y, double line_start_y,
+                                      float line_height) const {
+    const double local_y = abs_y - line_start_y;
     size_t target_wrap = 0;
-    if (ll.visual_lines.size() > 1) {
-      for (size_t vi = 0; vi < ll.visual_lines.size(); ++vi) {
-        float vl_y = ll.visual_lines[vi].line_number_position.y;
-        if (abs_y < vl_y + line_height) {
+    if (cached.visual_lines.size() > 1) {
+      for (size_t vi = 0; vi < cached.visual_lines.size(); ++vi) {
+        const double vl_y = static_cast<double>(cached.visual_lines[vi].line_number_position.y);
+        if (local_y < vl_y + static_cast<double>(line_height)) {
           target_wrap = vi;
           break;
         }
@@ -2926,18 +3170,13 @@ namespace huxerui::codeeditor {
   }
 
   TextPosition TextLayout::previousVisibleLineEnd(size_t logical_line) const {
-    if (m_document_ == nullptr) {
-      return {0, 0};
-    }
-    const auto& logical_lines = m_document_->getLogicalLines();
-    if (logical_line == 0 || logical_lines.empty()) {
+    if (m_document_ == nullptr || logical_line == 0 || m_document_->getLineCount() == 0) {
       return {0, 0};
     }
     size_t line = logical_line;
     while (line > 0) {
       --line;
-      if (!logical_lines[line].is_fold_hidden &&
-          !(m_diff_state_ != nullptr && m_diff_state_->isLineCollapsedHidden(line))) {
+      if (!isLineHidden_(line)) {
         return {line, m_document_->getLineColumns(line)};
       }
     }

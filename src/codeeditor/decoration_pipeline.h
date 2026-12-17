@@ -16,7 +16,7 @@ class DecorationBatch {
 
   DecorationBatch(IntRange visible, std::vector<std::set<DecorationType>> capabilities);
   void Accept(std::size_t provider, DecorationResult result);
-  void Apply(EditorCore& core, const DocumentStorage& document, const Dispatch& dispatch);
+  void Apply(EditorCore& core, const CoreDocument& document, const Dispatch& dispatch);
 
   static void Clear(DecorationType type, EditorCore& core, const Dispatch& dispatch);
 

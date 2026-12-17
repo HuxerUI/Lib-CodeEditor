@@ -418,8 +418,8 @@ namespace huxerui::codeeditor {
       return result;
     }
 
-    const float scroll_x_before = m_context_.view_state->scroll_x;
-    const float scroll_y_before = m_context_.view_state->scroll_y;
+    const double scroll_x_before = m_context_.view_state->scroll_x;
+    const double scroll_y_before = m_context_.view_state->scroll_y;
     m_context_.view_state->scroll_x -= dx;
     m_context_.view_state->scroll_y -= dy;
     m_context_.view_state->scroll_x = std::round(m_context_.view_state->scroll_x);
@@ -673,15 +673,16 @@ namespace huxerui::codeeditor {
       vertical.thumb_active = m_pointer_interaction_.owner == PointerInteractionOwner::SCROLLBAR_VERTICAL;
       vertical.track = {vertical_track_x, 0.0f, scrollbar_thickness, vertical_track_height};
 
-      const float viewport = std::max(1.0f, viewport_h);
-      const float content_span = std::max(viewport, bounds.content_height);
-      float thumb_height = std::max(scrollbar_min_thumb, vertical_track_height * viewport / content_span);
+      const double viewport = std::max(1.0, static_cast<double>(viewport_h));
+      const double content_span = std::max(viewport, bounds.content_height);
+      float thumb_height =
+          std::max(scrollbar_min_thumb, static_cast<float>(static_cast<double>(vertical_track_height) * viewport / content_span));
       thumb_height = std::min(thumb_height, vertical_track_height);
       const float travel = std::max(0.0f, vertical_track_height - thumb_height);
-      const float ratio = bounds.max_scroll_y <= 0.0f
-                              ? 0.0f
-                              : std::clamp(m_context_.view_state->scroll_y / bounds.max_scroll_y, 0.0f, 1.0f);
-      const float thumb_y = travel <= 0.0f ? 0.0f : travel * ratio;
+      const double ratio = bounds.max_scroll_y <= 0.0
+                               ? 0.0
+                               : std::clamp(m_context_.view_state->scroll_y / bounds.max_scroll_y, 0.0, 1.0);
+      const float thumb_y = travel <= 0.0f ? 0.0f : static_cast<float>(static_cast<double>(travel) * ratio);
       vertical.thumb = {vertical_track_x, thumb_y, scrollbar_thickness, thumb_height};
     }
 
@@ -694,15 +695,17 @@ namespace huxerui::codeeditor {
       horizontal.thumb_active = m_pointer_interaction_.owner == PointerInteractionOwner::SCROLLBAR_HORIZONTAL;
       horizontal.track = {horizontal_track_x, horizontal_track_y, horizontal_track_width, scrollbar_thickness};
 
-      const float viewport = std::max(1.0f, bounds.text_area_width);
-      const float content_span = std::max(viewport, bounds.content_width);
-      float thumb_width = std::max(scrollbar_min_thumb, horizontal_track_width * viewport / content_span);
+      const double viewport = std::max(1.0, static_cast<double>(bounds.text_area_width));
+      const double content_span = std::max(viewport, bounds.content_width);
+      float thumb_width =
+          std::max(scrollbar_min_thumb, static_cast<float>(static_cast<double>(horizontal_track_width) * viewport / content_span));
       thumb_width = std::min(thumb_width, horizontal_track_width);
       const float travel = std::max(0.0f, horizontal_track_width - thumb_width);
-      const float ratio = bounds.max_scroll_x <= 0.0f
-                              ? 0.0f
-                              : std::clamp(m_context_.view_state->scroll_x / bounds.max_scroll_x, 0.0f, 1.0f);
-      const float thumb_x = horizontal_track_x + (travel <= 0.0f ? 0.0f : travel * ratio);
+      const double ratio = bounds.max_scroll_x <= 0.0
+                               ? 0.0
+                               : std::clamp(m_context_.view_state->scroll_x / bounds.max_scroll_x, 0.0, 1.0);
+      const float thumb_x =
+          horizontal_track_x + (travel <= 0.0f ? 0.0f : static_cast<float>(static_cast<double>(travel) * ratio));
       horizontal.thumb = {thumb_x, horizontal_track_y, thumb_width, scrollbar_thickness};
     }
   }
@@ -830,7 +833,7 @@ namespace huxerui::codeeditor {
         m_pointer_interaction_.start_point = point;
         m_pointer_interaction_.start_scroll_y = m_context_.view_state->scroll_y;
         m_pointer_interaction_.travel_y = std::max(0.0f, vertical.track.height - vertical.thumb.height);
-        m_pointer_interaction_.max_scroll_y = std::max(0.0f, bounds.max_scroll_y);
+        m_pointer_interaction_.max_scroll_y = std::max(0.0, bounds.max_scroll_y);
         m_interaction_lifecycle_.pointer_viewport_gesture_active = true;
         markScrollbarControlInteraction();
         return finish(GestureType::UNDEFINED);
@@ -842,7 +845,7 @@ namespace huxerui::codeeditor {
         m_pointer_interaction_.start_point = point;
         m_pointer_interaction_.start_scroll_x = m_context_.view_state->scroll_x;
         m_pointer_interaction_.travel_x = std::max(0.0f, horizontal.track.width - horizontal.thumb.width);
-        m_pointer_interaction_.max_scroll_x = std::max(0.0f, bounds.max_scroll_x);
+        m_pointer_interaction_.max_scroll_x = std::max(0.0, bounds.max_scroll_x);
         m_interaction_lifecycle_.pointer_viewport_gesture_active = true;
         markScrollbarControlInteraction();
         return finish(GestureType::UNDEFINED);
@@ -897,23 +900,23 @@ namespace huxerui::codeeditor {
       }
       const PointF& point = event.points[0];
       if (m_pointer_interaction_.owner == PointerInteractionOwner::SCROLLBAR_VERTICAL) {
-        float target_y = m_pointer_interaction_.start_scroll_y;
-        if (m_pointer_interaction_.travel_y > 0.0f && m_pointer_interaction_.max_scroll_y > 0.0f) {
-          const float delta = point.y - m_pointer_interaction_.start_point.y;
-          target_y += delta * m_pointer_interaction_.max_scroll_y / m_pointer_interaction_.travel_y;
+        double target_y = m_pointer_interaction_.start_scroll_y;
+        if (m_pointer_interaction_.travel_y > 0.0f && m_pointer_interaction_.max_scroll_y > 0.0) {
+          const double delta = static_cast<double>(point.y - m_pointer_interaction_.start_point.y);
+          target_y += delta * m_pointer_interaction_.max_scroll_y / static_cast<double>(m_pointer_interaction_.travel_y);
         }
-        m_context_.view_state->scroll_y = std::clamp(target_y, 0.0f, bounds.max_scroll_y);
+        m_context_.view_state->scroll_y = std::clamp(target_y, 0.0, bounds.max_scroll_y);
         m_context_.text_layout->normalizeViewState(*m_context_.view_state);
         markScrollbarControlInteraction();
         return finish(GestureType::SCROLL);
       }
       if (m_pointer_interaction_.owner == PointerInteractionOwner::SCROLLBAR_HORIZONTAL) {
-        float target_x = m_pointer_interaction_.start_scroll_x;
-        if (m_pointer_interaction_.travel_x > 0.0f && m_pointer_interaction_.max_scroll_x > 0.0f) {
-          const float delta = point.x - m_pointer_interaction_.start_point.x;
-          target_x += delta * m_pointer_interaction_.max_scroll_x / m_pointer_interaction_.travel_x;
+        double target_x = m_pointer_interaction_.start_scroll_x;
+        if (m_pointer_interaction_.travel_x > 0.0f && m_pointer_interaction_.max_scroll_x > 0.0) {
+          const double delta = static_cast<double>(point.x - m_pointer_interaction_.start_point.x);
+          target_x += delta * m_pointer_interaction_.max_scroll_x / static_cast<double>(m_pointer_interaction_.travel_x);
         }
-        m_context_.view_state->scroll_x = std::clamp(target_x, 0.0f, bounds.max_scroll_x);
+        m_context_.view_state->scroll_x = std::clamp(target_x, 0.0, bounds.max_scroll_x);
         m_context_.text_layout->normalizeViewState(*m_context_.view_state);
         markScrollbarControlInteraction();
         return finish(GestureType::SCROLL);

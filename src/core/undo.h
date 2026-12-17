@@ -5,6 +5,7 @@
 #define HUXERUI_CODEEDITOR_CORE_UNDO_MANAGER_H
 
 #include "core/document.h"
+#include "core/editor_types.h"
 #include <chrono>
 
 namespace huxerui::codeeditor {

@@ -25,7 +25,8 @@
 
 namespace huxerui::codeeditor {
 
-class DocumentStorage;
+class CoreDocument;
+class DocumentSnapshot;
 
 /// @brief Decorations grouped by zero-based logical line.
 /// @tparam T Decoration type stored on each line.
@@ -57,36 +58,114 @@ struct LanguageConfiguration {
 
 namespace detail {
 struct DocumentAccess;
+struct DocumentSnapshotData;
 struct EditorControllerState;
 }  // namespace detail
 
 /// @brief Shared handle to editable document storage.
 ///
 /// Copies observe edits to the same document. Access a document on its editor's
-/// UI thread once it is loaded. Use GetText() for an independent text snapshot.
+/// UI thread once it is loaded. Use CreateSnapshot() for an O(1) thread-safe
+/// immutable snapshot, or GetText() to materialize a full UTF-8 copy.
 class Document {
  public:
   /// @brief Creates an in-memory document.
   /// @param text Initial UTF-8 contents.
   explicit Document(std::string text = {});
+
   /// @brief Opens a file-backed UTF-8 document with in-memory edits.
   /// @param file Readable local file accessible by path on the current platform.
   /// @return A document backed by the file mapping for its lifetime.
   static Document FromFile(const File& file);
 
+  /// Captures an O(1), immutable, thread-safe snapshot of the current document revision.
+  DocumentSnapshot CreateSnapshot() const;
+
   /// Returns the number of logical lines, including an empty trailing line.
   std::size_t GetLineCount() const;
+
+  /// Returns the total UTF-8 byte length of the document.
+  std::size_t GetByteLength() const;
+
+  /// @brief Returns the UTF-16 column count of a logical line without its line ending.
+  /// @param line Zero-based line index. Values past the end use the last line.
+  std::size_t GetLineColumns(std::size_t line) const;
+
   /// @brief Copies a logical line as UTF-8 without its line ending.
   /// @param line Zero-based line index. Values past the end use the last line.
   std::string GetLineText(std::size_t line) const;
+
+  /// @brief Copies a UTF-16 column slice of a logical line as UTF-8.
+  /// @param line Zero-based line index. Values past the end use the last line.
+  /// @param start_column Zero-based starting UTF-16 column.
+  /// @param max_columns Maximum UTF-16 code units to extract.
+  std::string GetLineSlice(std::size_t line, std::size_t start_column, std::size_t max_columns) const;
+
   /// Returns an owned UTF-8 copy of the entire document.
   std::string GetText() const;
 
   bool operator==(const Document&) const = default;
 
  private:
-  explicit Document(std::shared_ptr<DocumentStorage> core);
-  std::shared_ptr<DocumentStorage> core_;
+  explicit Document(std::shared_ptr<CoreDocument> core);
+
+  std::shared_ptr<CoreDocument> core_;
+
+  friend struct detail::DocumentAccess;
+};
+
+/// @brief Immutable, thread-safe snapshot of a document revision.
+///
+/// Capturing a snapshot is O(1) and shares unchanged storage blocks with the
+/// live document through copy-on-write trees. Snapshots can be read safely on
+/// worker threads without synchronizing with UI-thread edits.
+class DocumentSnapshot {
+ public:
+  DocumentSnapshot() = default;
+  DocumentSnapshot(const DocumentSnapshot&) = default;
+  DocumentSnapshot(DocumentSnapshot&&) noexcept = default;
+  DocumentSnapshot& operator=(const DocumentSnapshot&) = default;
+  DocumentSnapshot& operator=(DocumentSnapshot&&) noexcept = default;
+  ~DocumentSnapshot() = default;
+
+  /// Reports whether this snapshot references a valid document revision.
+  bool IsValid() const noexcept;
+
+  /// Returns the number of logical lines, including an empty trailing line.
+  std::size_t GetLineCount() const;
+
+  /// Returns the total UTF-8 byte length of this snapshot.
+  std::size_t GetByteLength() const;
+
+  /// @brief Returns the UTF-16 column count of a logical line without its line ending.
+  /// @param line Zero-based line index. Values past the end use the last line.
+  std::size_t GetLineColumns(std::size_t line) const;
+
+  /// @brief Copies a logical line as UTF-8 without its line ending.
+  /// @param line Zero-based line index. Values past the end use the last line.
+  std::string GetLineText(std::size_t line) const;
+
+  /// @brief Copies a UTF-16 column slice of a logical line as UTF-8.
+  /// @param line Zero-based line index. Values past the end use the last line.
+  /// @param start_column Zero-based starting UTF-16 column.
+  /// @param max_columns Maximum UTF-16 code units to extract.
+  std::string GetLineSlice(std::size_t line, std::size_t start_column, std::size_t max_columns) const;
+
+  /// @brief Copies a text range across one or more lines as UTF-8.
+  /// @param range Inclusive start and exclusive end positions.
+  std::string GetRangeText(const TextRange& range) const;
+
+  /// Returns an owned UTF-8 copy of the entire snapshot.
+  std::string GetText() const;
+
+  bool operator==(const DocumentSnapshot&) const = default;
+
+ private:
+  explicit DocumentSnapshot(std::shared_ptr<const detail::DocumentSnapshotData> data);
+
+  std::shared_ptr<const detail::DocumentSnapshotData> data_;
+
+  friend class Document;
   friend struct detail::DocumentAccess;
 };
 

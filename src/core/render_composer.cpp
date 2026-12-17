@@ -154,7 +154,7 @@ namespace huxerui::codeeditor {
 
   void RenderModelComposer::composeDiffWordEffects(EditorRenderModel& model, const RenderModelInput& input,
                                                    float line_height) const {
-    const EditorDiffPresentation* diff = m_text_layout_.getDiffPresentation();
+    const DiffPresentation* diff = m_text_layout_.getDiffPresentation();
     if (diff == nullptr || diff->inline_word_spans.empty()) return;
 
     const CoreRenderStyles& styles = m_settings_.render_styles;
@@ -245,8 +245,7 @@ namespace huxerui::codeeditor {
     size_t loop_end = std::min(sel_end.line, vis_last);
 
     for (size_t line = loop_start; line <= loop_end && line < input.document.getLineCount(); ++line) {
-      const auto& ll = input.document.getLogicalLines()[line];
-      if (ll.is_fold_hidden) continue;
+      if (input.document.getDecorations().isLineHidden(line)) continue;
 
       size_t col_begin = (line == sel_start.line) ? sel_start.column : 0;
       uint32_t line_cols = input.document.getLineColumns(line);
@@ -397,7 +396,7 @@ namespace huxerui::codeeditor {
     };
 
     const auto is_hidden = [&](size_t line) {
-      return line >= input.document.getLineCount() || input.document.getLogicalLines()[line].is_fold_hidden;
+      return line >= input.document.getLineCount() || decorations.isLineHidden(line);
     };
 
     for (const IndentGuide& guide : decorations.getIndentGuides()) {
@@ -548,78 +547,141 @@ namespace huxerui::codeeditor {
       size_t line_count = input.document.getLineCount();
       if (cursor_line >= line_count) return;
 
-      const U16String& line_text = input.document.getLineU16TextRef(cursor_line);
-
-      auto checkChar = [&](size_t line, size_t col) -> bool {
-        if (col >= line_text.length()) return false;
-        char16_t ch = line_text[col];
-        for (const BracketPair& pair : input.bracket_pairs) {
-          if (static_cast<char16_t>(pair.open) == ch) {
-            open_pos = {line, col};
-            size_t depth = 1;
-            size_t scanned = 0;
-            size_t scan_line = line;
-            size_t scan_col = col + 1;
-            while (depth > 0 && scanned < kMaxBracketScanChars && scan_line < line_count) {
-              const U16String& scan_text = scan_line == line ? line_text : input.document.getLineU16TextRef(scan_line);
-              while (scan_col < scan_text.length() && scanned < kMaxBracketScanChars) {
-                char16_t sc = scan_text[scan_col];
-                if (sc == static_cast<char16_t>(pair.open))
+      const size_t cursor_line_cols = input.document.getLineColumns(cursor_line);
+      static constexpr size_t kBracketLongLineLimit = 4096;
+      // On ultra-long single lines (e.g. 10 MB minified JSON), scan a bounded +-4096-col local
+      // slice around the caret so bracket matching stays O(log N) without materializing the full line.
+      if (cursor_line_cols > kBracketLongLineLimit) {
+        const size_t win_start = cursor_col > kBracketLongLineLimit ? cursor_col - kBracketLongLineLimit : 0;
+        const size_t win_len = (cursor_col - win_start) + kBracketLongLineLimit + 2;
+        const U16String window = input.document.getLineSliceU16(cursor_line, win_start, win_len);
+        auto checkWindowChar = [&](size_t col) -> bool {
+          if (col < win_start || col - win_start >= window.size()) return false;
+          const size_t local = col - win_start;
+          const char16_t ch = window[local];
+          for (const BracketPair& pair : input.bracket_pairs) {
+            if (static_cast<char16_t>(pair.open) == ch) {
+              open_pos = {cursor_line, col};
+              size_t depth = 1;
+              for (size_t i = local + 1; i < window.size() && (i - local) <= kBracketLongLineLimit; ++i) {
+                if (window[i] == static_cast<char16_t>(pair.open)) {
                   ++depth;
-                else if (sc == static_cast<char16_t>(pair.close)) {
-                  --depth;
-                  if (depth == 0) {
-                    close_pos = {scan_line, scan_col};
+                } else if (window[i] == static_cast<char16_t>(pair.close)) {
+                  if (--depth == 0) {
+                    close_pos = {cursor_line, win_start + i};
                     return true;
                   }
                 }
-                ++scan_col;
-                ++scanned;
               }
-              ++scan_line;
-              scan_col = 0;
+              return false;
             }
-            return false;
-          }
-          if (static_cast<char16_t>(pair.close) == ch) {
-            close_pos = {line, col};
-            size_t depth = 1;
-            size_t scanned = 0;
-            int64_t scan_line_s = static_cast<int64_t>(line);
-            int64_t scan_col_s = static_cast<int64_t>(col) - 1;
-            while (depth > 0 && scanned < kMaxBracketScanChars && scan_line_s >= 0) {
-              const U16String& scan_text = (static_cast<size_t>(scan_line_s) == line)
-                                               ? line_text
-                                               : input.document.getLineU16TextRef(static_cast<size_t>(scan_line_s));
-              while (scan_col_s >= 0 && scanned < kMaxBracketScanChars) {
-                char16_t sc = scan_text[static_cast<size_t>(scan_col_s)];
-                if (sc == static_cast<char16_t>(pair.close))
+            if (static_cast<char16_t>(pair.close) == ch) {
+              close_pos = {cursor_line, col};
+              size_t depth = 1;
+              for (size_t step = 1; step <= local && step <= kBracketLongLineLimit; ++step) {
+                const size_t i = local - step;
+                if (window[i] == static_cast<char16_t>(pair.close)) {
                   ++depth;
-                else if (sc == static_cast<char16_t>(pair.open)) {
-                  --depth;
-                  if (depth == 0) {
-                    open_pos = {static_cast<size_t>(scan_line_s), static_cast<size_t>(scan_col_s)};
+                } else if (window[i] == static_cast<char16_t>(pair.open)) {
+                  if (--depth == 0) {
+                    open_pos = {cursor_line, win_start + i};
                     return true;
                   }
                 }
-                --scan_col_s;
-                ++scanned;
               }
-              --scan_line_s;
-              if (scan_line_s >= 0) {
-                const U16String& prev_text = input.document.getLineU16TextRef(static_cast<size_t>(scan_line_s));
-                scan_col_s = static_cast<int64_t>(prev_text.length()) - 1;
-              }
+              return false;
             }
-            return false;
           }
+          return false;
+        };
+        found = checkWindowChar(cursor_col);
+        if (!found && cursor_col > 0) {
+          found = checkWindowChar(cursor_col - 1);
         }
-        return false;
-      };
+      } else {
+        const U16String& line_text = input.document.getLineU16TextRef(cursor_line);
 
-      found = checkChar(cursor_line, cursor_col);
-      if (!found && cursor_col > 0) {
-        found = checkChar(cursor_line, cursor_col - 1);
+        auto checkChar = [&](size_t line, size_t col) -> bool {
+          if (col >= line_text.length()) return false;
+          char16_t ch = line_text[col];
+          for (const BracketPair& pair : input.bracket_pairs) {
+            if (static_cast<char16_t>(pair.open) == ch) {
+              open_pos = {line, col};
+              size_t depth = 1;
+              size_t scanned = 0;
+              size_t scan_line = line;
+              size_t scan_col = col + 1;
+              while (depth > 0 && scanned < kMaxBracketScanChars && scan_line < line_count) {
+                if (scan_line != line && input.document.getLineColumns(scan_line) > kBracketLongLineLimit) {
+                  return false;
+                }
+                const U16String& scan_text = scan_line == line ? line_text : input.document.getLineU16TextRef(scan_line);
+                while (scan_col < scan_text.length() && scanned < kMaxBracketScanChars) {
+                  char16_t sc = scan_text[scan_col];
+                  if (sc == static_cast<char16_t>(pair.open))
+                    ++depth;
+                  else if (sc == static_cast<char16_t>(pair.close)) {
+                    --depth;
+                    if (depth == 0) {
+                      close_pos = {scan_line, scan_col};
+                      return true;
+                    }
+                  }
+                  ++scan_col;
+                  ++scanned;
+                }
+                ++scan_line;
+                scan_col = 0;
+              }
+              return false;
+            }
+            if (static_cast<char16_t>(pair.close) == ch) {
+              close_pos = {line, col};
+              size_t depth = 1;
+              size_t scanned = 0;
+              int64_t scan_line_s = static_cast<int64_t>(line);
+              int64_t scan_col_s = static_cast<int64_t>(col) - 1;
+              while (depth > 0 && scanned < kMaxBracketScanChars && scan_line_s >= 0) {
+                if (static_cast<size_t>(scan_line_s) != line &&
+                    input.document.getLineColumns(static_cast<size_t>(scan_line_s)) > kBracketLongLineLimit) {
+                  return false;
+                }
+                const U16String& scan_text = (static_cast<size_t>(scan_line_s) == line)
+                                                 ? line_text
+                                                 : input.document.getLineU16TextRef(static_cast<size_t>(scan_line_s));
+                while (scan_col_s >= 0 && scanned < kMaxBracketScanChars) {
+                  char16_t sc = scan_text[static_cast<size_t>(scan_col_s)];
+                  if (sc == static_cast<char16_t>(pair.close))
+                    ++depth;
+                  else if (sc == static_cast<char16_t>(pair.open)) {
+                    --depth;
+                    if (depth == 0) {
+                      open_pos = {static_cast<size_t>(scan_line_s), static_cast<size_t>(scan_col_s)};
+                      return true;
+                    }
+                  }
+                  --scan_col_s;
+                  ++scanned;
+                }
+                --scan_line_s;
+                if (scan_line_s >= 0) {
+                  if (input.document.getLineColumns(static_cast<size_t>(scan_line_s)) > kBracketLongLineLimit) {
+                    return false;
+                  }
+                  const U16String& prev_text = input.document.getLineU16TextRef(static_cast<size_t>(scan_line_s));
+                  scan_col_s = static_cast<int64_t>(prev_text.length()) - 1;
+                }
+              }
+              return false;
+            }
+          }
+          return false;
+        };
+
+        found = checkChar(cursor_line, cursor_col);
+        if (!found && cursor_col > 0) {
+          found = checkChar(cursor_line, cursor_col - 1);
+        }
       }
     }
 
@@ -638,7 +700,7 @@ namespace huxerui::codeeditor {
   void RenderModelComposer::composeScrollbars(EditorRenderModel& model, const RenderModelInput& input) const {
     m_interaction_.computeScrollbarModels(model.vertical_scrollbar, model.horizontal_scrollbar);
     model.vertical_scrollbar_markers.clear();
-    const EditorDiffPresentation* diff = m_text_layout_.getDiffPresentation();
+    const DiffPresentation* diff = m_text_layout_.getDiffPresentation();
     if (diff == nullptr || !diff->show_overview_markers || diff->overview_entries.empty()) {
       return;
     }

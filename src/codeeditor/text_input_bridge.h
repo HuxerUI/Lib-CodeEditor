@@ -13,7 +13,7 @@ class TextInputBridge final : public TextInputClient {
   using HitTest = std::function<std::optional<Hit>(Point)>;
   using RangeRects = std::function<std::vector<Rect>(const TextRange&)>;
 
-  TextInputBridge(std::shared_ptr<EditorCore> core, std::shared_ptr<DocumentStorage> document,
+  TextInputBridge(std::shared_ptr<EditorCore> core, std::shared_ptr<CoreDocument> document,
                   Dispatch dispatch, TextKey key, HitTest hit_test, RangeRects range_rects);
   void Detach();
   void OnAction(const EditorActionResult& result);
@@ -36,7 +36,7 @@ class TextInputBridge final : public TextInputClient {
   bool Matches(TextInputSessionId session) const noexcept;
 
   std::shared_ptr<EditorCore> core_;
-  std::shared_ptr<DocumentStorage> document_;
+  std::shared_ptr<CoreDocument> document_;
   Dispatch dispatch_;
   TextKey key_;
   HitTest hit_test_;

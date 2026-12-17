@@ -4,7 +4,16 @@
 #include "core/document.h"
 #include "core/editor_core.h"
 #include "core/keymap.h"
+#include "core/line_height_tree.h"
+#include "core/sparse_line_tree.hpp"
 #include "core/utility.h"
+
+#include <atomic>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <random>
+#include <thread>
 
 namespace ce = huxerui::codeeditor;
 
@@ -58,8 +67,8 @@ TEST_CASE("Core UTF-8 and UTF-16 codec handles ASCII, CJK, emoji, and invalid by
   REQUIRE(static_cast<uint16_t>(invalid_u16[1]) == 0xFFFDu);
 }
 
-TEST_CASE("Core LineArrayDocument and PieceTableDocument preserve offsets and edits", "[core][document]") {
-  auto verify = [](ce::DocumentStorage& doc) {
+TEST_CASE("Core CoreDocument preserves offsets and edits", "[core][document]") {
+  auto verify = [](ce::CoreDocument& doc) {
     REQUIRE(doc.getLineCount() == 3);
     REQUIRE(doc.getU8Text() == "alpha\nbeta\ngamma");
     REQUIRE(doc.getCharIndexFromPosition({1, 2}) == 8);
@@ -70,10 +79,10 @@ TEST_CASE("Core LineArrayDocument and PieceTableDocument preserve offsets and ed
     REQUIRE(doc.getU8Text() == "alpha\nBETA\nDELTA\ngamma");
   };
 
-  ce::LineArrayDocument line_doc("alpha\nbeta\ngamma");
+  ce::CoreDocument line_doc("alpha\nbeta\ngamma");
   verify(line_doc);
 
-  ce::PieceTableDocument piece_doc(std::make_unique<ce::U8StringBuffer>("alpha\nbeta\ngamma"));
+  ce::CoreDocument piece_doc(std::make_unique<ce::StringTextBuffer>("alpha\nbeta\ngamma"));
   verify(piece_doc);
 }
 
@@ -117,7 +126,7 @@ TEST_CASE("Core batch edits reject conflicts and apply valid edits atomically wi
   auto measurer = std::make_shared<FixedWidthMeasurer>();
   ce::EditorCore editor(measurer, ce::CoreOptions{});
   editor.setViewport({400.0F, 240.0F});
-  auto doc = std::make_shared<ce::LineArrayDocument>("one two three");
+  auto doc = std::make_shared<ce::CoreDocument>("one two three");
   editor.loadDocument(doc);
 
   // Overlapping edits must be rejected without modifying the document.
@@ -149,7 +158,7 @@ TEST_CASE("Core search supports literal, regex, capture replacement, and error r
   auto measurer = std::make_shared<FixedWidthMeasurer>();
   ce::EditorCore editor(measurer, ce::CoreOptions{});
   editor.setViewport({400.0F, 240.0F});
-  auto doc = std::make_shared<ce::LineArrayDocument>("foo_1 foo_2 bar_3");
+  auto doc = std::make_shared<ce::CoreDocument>("foo_1 foo_2 bar_3");
   editor.loadDocument(doc);
 
   const auto regex_res = editor.search({
@@ -175,7 +184,7 @@ TEST_CASE("Core snippet expansion and linked editing navigate tab stops", "[core
   auto measurer = std::make_shared<FixedWidthMeasurer>();
   ce::EditorCore editor(measurer, ce::CoreOptions{});
   editor.setViewport({400.0F, 240.0F});
-  auto doc = std::make_shared<ce::LineArrayDocument>("");
+  auto doc = std::make_shared<ce::CoreDocument>("");
   editor.loadDocument(doc);
 
   REQUIRE(editor.insertSnippet("for (int ${1:i} = 0; ${1:i} < ${2:n}; ++${1:i}) { $0 }").handled);
@@ -201,7 +210,7 @@ TEST_CASE("Core render model materializes UTF-8 runs, string IDs, and reuses cap
   auto measurer = std::make_shared<FixedWidthMeasurer>();
   ce::EditorCore editor(measurer, ce::CoreOptions{});
   editor.setViewport({400.0F, 240.0F});
-  editor.loadDocument(std::make_shared<ce::LineArrayDocument>("int main() {\n  return 0;\n}\n"));
+  editor.loadDocument(std::make_shared<ce::CoreDocument>("int main() {\n  return 0;\n}\n"));
   editor.setMaxGutterIcons(1);
   editor.setLineGutterIcons(0, {ce::GutterIcon{"breakpoint"}});
   editor.setLineCodeLens(0, {ce::CodeLensItem{0, "action.run", "Run Main"}});
@@ -255,7 +264,7 @@ TEST_CASE("Core hit testing returns distinct string command_id and icon_id", "[c
   auto measurer = std::make_shared<FixedWidthMeasurer>();
   ce::EditorCore editor(measurer, ce::CoreOptions{});
   editor.setViewport({400.0F, 240.0F});
-  editor.loadDocument(std::make_shared<ce::LineArrayDocument>("class Foo {}\n"));
+  editor.loadDocument(std::make_shared<ce::CoreDocument>("class Foo {}\n"));
   editor.setMaxGutterIcons(1);
   editor.setLineGutterIcons(0, {ce::GutterIcon{"class.symbol"}});
   editor.setLineCodeLens(0, {ce::CodeLensItem{0, "cmd.run_foo", "Run"}});
@@ -306,7 +315,7 @@ TEST_CASE("Core inline diff highlights added lines and inserts removed virtual r
   colors.diff_added_line_background = static_cast<int32_t>(0xFF1B3025);
   colors.diff_removed_line_background = static_cast<int32_t>(0xFF342126);
   editor.setRenderStyles(colors);
-  editor.loadDocument(std::make_shared<ce::LineArrayDocument>("keep\nadded\nend\n"));
+  editor.loadDocument(std::make_shared<ce::CoreDocument>("keep\nadded\nend\n"));
   editor.computeDiff("keep\nremoved\nend\n");
 
   ce::EditorRenderModel model;
@@ -336,4 +345,1021 @@ TEST_CASE("Core inline diff highlights added lines and inserts removed virtual r
     REQUIRE(line.kind != ce::VisualLineKind::DIFF_REMOVED);
     REQUIRE(line.line_background_color == 0);
   }
+}
+
+TEST_CASE("Core SparseLineTree matches std::map across randomized edits and line shifts", "[core][sparse_tree]") {
+  ce::SparseLineTree<int> tree;
+  std::map<size_t, int> ref;
+  std::mt19937 rng(0xC0DE1234u);
+
+  auto verify_equal = [&] {
+    REQUIRE(tree.verifyInvariants());
+    REQUIRE(tree.size() == ref.size());
+    std::vector<std::pair<size_t, int>> actual;
+    tree.forEach([&](size_t line, const int& val) { actual.emplace_back(line, val); });
+    REQUIRE(actual.size() == ref.size());
+    size_t idx = 0;
+    for (const auto& [k, v] : ref) {
+      REQUIRE(actual[idx].first == k);
+      REQUIRE(actual[idx].second == v);
+      const int* found = tree.find(k);
+      REQUIRE(found != nullptr);
+      REQUIRE(*found == v);
+      ++idx;
+    }
+  };
+
+  for (int step = 0; step < 500; ++step) {
+    const int op = static_cast<int>(rng() % 100);
+    if (op < 45) {
+      const size_t line = rng() % 4000;
+      const int val = static_cast<int>(rng() % 10000);
+      tree.set(line, val);
+      ref[line] = val;
+    } else if (op < 65) {
+      const size_t line = rng() % 4000;
+      REQUIRE(tree.erase(line) == (ref.erase(line) > 0));
+    } else if (op < 80) {
+      const size_t a = rng() % 3500;
+      const size_t b = a + (rng() % 300);
+      tree.eraseRange(a, b);
+      ref.erase(ref.lower_bound(a), ref.upper_bound(b));
+    } else {
+      const size_t old_start = rng() % 3000;
+      const size_t deleted_lines = rng() % 40;
+      const size_t added_lines = rng() % 40;
+      const size_t old_end = old_start + deleted_lines;
+      const int64_t delta = static_cast<int64_t>(added_lines) - static_cast<int64_t>(deleted_lines);
+      tree.adjustLinesForEdit(old_start, old_end, delta);
+
+      std::map<size_t, int> next_ref;
+      for (const auto& [k, v] : ref) {
+        if (k <= old_start) {
+          next_ref[k] = v;
+        } else if (k > old_end) {
+          next_ref[static_cast<size_t>(static_cast<int64_t>(k) + delta)] = v;
+        }
+      }
+      ref = std::move(next_ref);
+    }
+
+    if (step % 25 == 0) {
+      verify_equal();
+      const size_t lo = rng() % 3500;
+      const size_t hi = lo + (rng() % 500);
+      std::vector<std::pair<size_t, int>> range_actual;
+      tree.forEachInRange(lo, hi, [&](size_t l, const int& v) { range_actual.emplace_back(l, v); });
+      std::vector<std::pair<size_t, int>> range_expected;
+      for (auto it = ref.lower_bound(lo); it != ref.end() && it->first <= hi; ++it) {
+        range_expected.emplace_back(it->first, it->second);
+      }
+      REQUIRE(range_actual == range_expected);
+    }
+  }
+  verify_equal();
+}
+
+TEST_CASE("Core LineHeightTree matches flat vector across folds, wraps, and edits", "[core][line_height_tree]") {
+  ce::LineHeightTree big;
+  big.resetUniform(1'000'000, 1);
+  REQUIRE(big.verifyInvariants());
+  REQUIRE(big.totalLines() == 1'000'000);
+  REQUIRE(big.totalVisualRows() == 1'000'000);
+  REQUIRE(big.prefixVisualRows(999'999) == 999'999);
+  const auto lookup = big.findLineAtVisualRow(999'999);
+  REQUIRE(lookup.line == 999'999);
+  REQUIRE(lookup.line_start_row == 999'999);
+  REQUIRE(lookup.line_rows == 1);
+
+  ce::LineHeightTree tree;
+  std::vector<uint32_t> ref(200, 1);
+  tree.resetUniform(ref.size(), 1);
+  std::mt19937 rng(0x5150FACEu);
+
+  auto verify = [&] {
+    REQUIRE(tree.verifyInvariants());
+    REQUIRE(tree.totalLines() == ref.size());
+    uint64_t running = 0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+      REQUIRE(tree.getLineRows(i) == ref[i]);
+      REQUIRE(tree.prefixVisualRows(i) == running);
+      if (ref[i] > 0) {
+        const auto hit = tree.findLineAtVisualRow(running);
+        REQUIRE(hit.line == i);
+        REQUIRE(hit.line_start_row == running);
+        REQUIRE(hit.line_rows == ref[i]);
+      }
+      running += ref[i];
+    }
+    REQUIRE(tree.totalVisualRows() == running);
+  };
+
+  for (int step = 0; step < 300; ++step) {
+    const int op = static_cast<int>(rng() % 100);
+    if (op < 35 && !ref.empty()) {
+      const size_t idx = rng() % ref.size();
+      const uint32_t rows = static_cast<uint32_t>(rng() % 5);
+      tree.setLineRows(idx, rows);
+      ref[idx] = rows;
+    } else if (op < 55 && !ref.empty()) {
+      const size_t start = rng() % ref.size();
+      const size_t cnt = 1 + (rng() % std::min<size_t>(40, ref.size() - start));
+      const uint32_t rows = (rng() % 2 == 0) ? 0u : static_cast<uint32_t>(1 + (rng() % 3));
+      tree.setRangeRows(start, cnt, rows);
+      for (size_t i = start; i < start + cnt; ++i) ref[i] = rows;
+    } else if (op < 75) {
+      const size_t pos = rng() % (ref.size() + 1);
+      const size_t cnt = 1 + (rng() % 15);
+      const uint32_t rows = static_cast<uint32_t>(1 + (rng() % 3));
+      tree.insertLines(pos, cnt, rows);
+      ref.insert(ref.begin() + static_cast<ptrdiff_t>(pos), cnt, rows);
+    } else if (op < 90 && ref.size() > 5) {
+      const size_t start = rng() % ref.size();
+      const size_t cnt = 1 + (rng() % std::min<size_t>(15, ref.size() - start));
+      tree.eraseLines(start, cnt);
+      ref.erase(ref.begin() + static_cast<ptrdiff_t>(start),
+                ref.begin() + static_cast<ptrdiff_t>(start + cnt));
+    } else if (!ref.empty()) {
+      const size_t old_start = rng() % ref.size();
+      const size_t max_span = std::min<size_t>(10, ref.size() - 1 - old_start);
+      const size_t old_end = old_start + (max_span > 0 ? rng() % (max_span + 1) : 0);
+      const size_t new_end = old_start + (rng() % 10);
+      tree.adjustForEdit(old_start, old_end, new_end);
+      if (old_end > old_start) {
+        ref.erase(ref.begin() + static_cast<ptrdiff_t>(old_start + 1),
+                  ref.begin() + static_cast<ptrdiff_t>(old_end + 1));
+      }
+      if (new_end > old_start) {
+        ref.insert(ref.begin() + static_cast<ptrdiff_t>(old_start + 1), new_end - old_start, 1u);
+      }
+    }
+    if (step % 20 == 0) {
+      verify();
+    }
+  }
+  verify();
+}
+
+TEST_CASE("Core CoreDocument handles CRLF boundaries, Unicode slices, fuzz edits, and concurrent CoW snapshots",
+          "[core][piece_tree]") {
+  // 1. Chunk-boundary CRLF and 4-byte UTF-8 emoji placement around 64 KB.
+  {
+    std::string raw(65535, 'x');
+    raw += "\r\n";               // straddles 65535..65536
+    raw += "mid\xF0\x9F\x99\x82"; // 4-byte emoji
+    raw.append(65530, 'y');
+    raw += "\xF0\x9F\x99\x82\r\nend";
+    ce::CoreDocument doc(raw);
+    REQUIRE(doc.verifyInvariants());
+    REQUIRE(doc.getU8Text() == raw);
+    REQUIRE(doc.getLineCount() == 3);
+    REQUIRE(doc.getLineEnding(0) == ce::LineEnding::CRLF);
+    REQUIRE(doc.getLineEnding(1) == ce::LineEnding::CRLF);
+    REQUIRE(doc.getLineEnding(2) == ce::LineEnding::NONE);
+    REQUIRE(doc.getLineSliceU8(1, 0, 5) == "mid\xF0\x9F\x99\x82");
+    // Slicing mid-surrogate at UTF-16 column 4 (second unit of 🙂 at cols 3..4) must not corrupt output.
+    const ce::U16String mid_surrogate = doc.getLineSliceU16(1, 4, 2);
+    REQUIRE(mid_surrogate.size() == 2);
+    REQUIRE(mid_surrogate[1] == u'y');
+  }
+
+  // 2. CRLF split / merge invariants on edits.
+  {
+    ce::CoreDocument doc("a\r\nb");
+    REQUIRE(doc.verifyInvariants());
+    REQUIRE(doc.getLineCount() == 2);
+    REQUIRE(doc.getLineEnding(0) == ce::LineEnding::CRLF);
+    REQUIRE(doc.getCharIndexFromPosition({1, 0}) == 2);
+    REQUIRE(doc.getPositionFromCharIndex(2) == ce::TextPosition{1, 0});
+
+    doc.replaceU8Text({{0, 1}, {1, 0}}, "\r");
+    REQUIRE(doc.verifyInvariants());
+    REQUIRE(doc.getU8Text() == "a\rb");
+    REQUIRE(doc.getLineEnding(0) == ce::LineEnding::CR);
+    REQUIRE(doc.getCharIndexFromPosition({1, 0}) == 2);
+
+    doc.replaceU8Text({{0, 1}, {1, 0}}, "\r\n");
+    REQUIRE(doc.verifyInvariants());
+    REQUIRE(doc.getU8Text() == "a\r\nb");
+    REQUIRE(doc.getLineEnding(0) == ce::LineEnding::CRLF);
+    REQUIRE(doc.getCharIndexFromPosition({1, 0}) == 2);
+  }
+
+  // 3. Randomized fuzz edits vs naive string reference.
+  {
+    std::string ref = "hello\nworld\r\n\xE4\xB8\x96\xE7\x95\x8C\n\xF0\x9F\x99\x82!";
+    ce::CoreDocument doc(ref);
+    std::mt19937 rng(0xFEEDBACAu);
+    const std::vector<std::string> payloads = {
+        "a", "xyz", "\n", "\r\n", "\r", "\xE4\xB8\xAD\xE6\x96\x87", "\xF0\x9F\x99\x82", "line1\nline2\r\n"
+    };
+
+    auto logical_lines = [](const std::string& s) {
+      std::vector<std::string> lines;
+      size_t start = 0;
+      for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '\r') {
+          lines.push_back(s.substr(start, i - start));
+          if (i + 1 < s.size() && s[i + 1] == '\n') ++i;
+          start = i + 1;
+        } else if (s[i] == '\n') {
+          lines.push_back(s.substr(start, i - start));
+          start = i + 1;
+        }
+      }
+      lines.push_back(s.substr(start));
+      return lines;
+    };
+
+    for (int step = 0; step < 250; ++step) {
+      const size_t total_lines = doc.getLineCount();
+      const size_t l1 = rng() % total_lines;
+      const size_t l2 = rng() % total_lines;
+      const size_t s_line = std::min(l1, l2);
+      const size_t e_line = std::max(l1, l2);
+      const size_t s_col_max = doc.getLineColumns(s_line);
+      const size_t e_col_max = doc.getLineColumns(e_line);
+      size_t s_col = s_col_max > 0 ? rng() % (s_col_max + 1) : 0;
+      size_t e_col = e_col_max > 0 ? rng() % (e_col_max + 1) : 0;
+      // Avoid splitting surrogate pairs in test input range.
+      auto snap_to_bmp_boundary = [&](size_t line, size_t col) {
+        const ce::U16String u16 = doc.getLineU16Text(line);
+        if (col > 0 && col < u16.size() && u16[col] >= 0xDC00 && u16[col] <= 0xDFFF) {
+          return col - 1;
+        }
+        return col;
+      };
+      s_col = snap_to_bmp_boundary(s_line, s_col);
+      e_col = snap_to_bmp_boundary(e_line, e_col);
+      if (s_line == e_line && s_col > e_col) std::swap(s_col, e_col);
+
+      const ce::TextRange range{{s_line, s_col}, {e_line, e_col}};
+      const std::string& insert_text = (rng() % 3 == 0) ? std::string{} : payloads[rng() % payloads.size()];
+
+      // Compute exact byte offsets in ref via snapshot before mutating.
+      const ce::PieceTreeSnapshot pre_snap = doc.createSnapshot();
+      const size_t b_start = pre_snap.getByteOffsetFromPosition(range.start);
+      const size_t b_end = pre_snap.getByteOffsetFromPosition(range.end);
+
+      doc.replaceU8Text(range, insert_text);
+      ref.replace(b_start, b_end - b_start, insert_text);
+
+      REQUIRE(doc.verifyInvariants());
+      REQUIRE(doc.getU8Text() == ref);
+      if (step % 25 == 0) {
+        const auto expected_lines = logical_lines(ref);
+        REQUIRE(doc.getLineCount() == expected_lines.size());
+        for (size_t li = 0; li < expected_lines.size(); ++li) {
+          REQUIRE(doc.getLineU8Text(li) == expected_lines[li]);
+          const size_t cidx = doc.getCharIndexFromPosition({li, 0});
+          REQUIRE(doc.getPositionFromCharIndex(cidx) == ce::TextPosition{li, 0});
+        }
+      }
+    }
+  }
+
+  // 4. Concurrent CoW PieceTreeSnapshot immutability across > 64 KB of edits (including mid-page snapshots).
+  {
+    std::string initial;
+    for (int i = 0; i < 500; ++i) {
+      initial += "line_" + std::to_string(i) + "_payload\n";
+    }
+    ce::CoreDocument doc(initial);
+    const ce::PieceTreeSnapshot frozen = doc.createSnapshot();
+    const size_t expected_lines = frozen.getLineCount();
+
+    // Perform a few edits onto the first 64 KB edit page, then freeze a mid-page snapshot that
+    // shares the same backing edit page while the writer keeps appending past its used offset.
+    const std::string chunk(64, 'Z');
+    for (int i = 0; i < 20; ++i) {
+      doc.insertU8Text({static_cast<size_t>(i), 0}, chunk);
+    }
+    const ce::PieceTreeSnapshot mid_page_frozen = doc.createSnapshot();
+    const std::string expected_mid = mid_page_frozen.getU8Text();
+
+    std::atomic<bool> writer_done{false};
+    std::atomic<bool> reader_ok{true};
+    std::thread reader1([&] {
+      int checks = 0;
+      while (!writer_done.load(std::memory_order_acquire) || checks < 5) {
+        if (frozen.getLineCount() != expected_lines || frozen.getU8Text() != initial) {
+          reader_ok.store(false, std::memory_order_relaxed);
+          return;
+        }
+        ++checks;
+      }
+    });
+    std::thread reader2([&] {
+      int checks = 0;
+      while (!writer_done.load(std::memory_order_acquire) || checks < 5) {
+        if (mid_page_frozen.getByteLength() != expected_mid.size() || mid_page_frozen.getU8Text() != expected_mid) {
+          reader_ok.store(false, std::memory_order_relaxed);
+          return;
+        }
+        ++checks;
+      }
+    });
+
+    for (int i = 20; i < 1500; ++i) {
+      doc.insertU8Text({static_cast<size_t>(i % 400), 0}, chunk);
+    }
+    writer_done.store(true, std::memory_order_release);
+    reader1.join();
+    reader2.join();
+
+    REQUIRE(reader_ok.load());
+    REQUIRE(doc.verifyInvariants());
+    REQUIRE(frozen.getU8Text() == initial);
+    REQUIRE(mid_page_frozen.getU8Text() == expected_mid);
+    REQUIRE(doc.getByteLength() == initial.size() + 1500 * chunk.size());
+  }
+}
+
+TEST_CASE("Core handles ultra-long single line (>4096 cols) in NONE and wrap modes", "[core][long_line]") {
+  constexpr size_t kLineCols = 120'000;
+  std::string json;
+  json.reserve(kLineCols + 64);
+  for (size_t i = 0; json.size() < kLineCols; ++i) {
+    json += "{\"k\":";
+    json += std::to_string(i);
+    json += ",\"v\":\"abc\"},";
+  }
+
+  auto measurer = std::make_shared<FixedWidthMeasurer>();
+  ce::EditorCore editor(measurer, ce::CoreOptions{});
+  editor.setViewport({800.0F, 400.0F});
+  auto doc = std::make_shared<ce::CoreDocument>(json);
+  editor.loadDocument(doc);
+
+  ce::EditorRenderModel model;
+  editor.buildRenderModel(model);
+  REQUIRE(model.lines.size() == 1);
+  // Windowed horizontal layout should not materialize the entire 120,000-character string.
+  size_t materialized_chars = 0;
+  for (const auto& run : model.lines[0].runs) {
+    materialized_chars += run.utf8_text.size();
+  }
+  REQUIRE(materialized_chars > 0);
+  REQUIRE(materialized_chars < 4096);
+
+  // Pan far right (col ~60,000 => x ~480,000 px) and verify visible slice updates accurately.
+  editor.setScroll(60'000.0 * 8.0, 0.0);
+  editor.buildRenderModel(model);
+  REQUIRE(model.lines.size() == 1);
+  REQUIRE_FALSE(model.lines[0].runs.empty());
+  const std::string expected_window = doc->getLineSliceU8(0, 60'000, 16);
+  std::string rendered_text;
+  for (const auto& run : model.lines[0].runs) rendered_text += run.utf8_text;
+  REQUIRE(rendered_text.find(expected_window) != std::string::npos);
+
+  // Edit at column 60,000 on ultra-long line.
+  editor.setCursorPosition({0, 60'000});
+  REQUIRE(editor.insertText("MARKER").handled);
+  REQUIRE(doc->getLineSliceU8(0, 60'000, 6) == "MARKER");
+
+  // Switch to CHAR_BREAK virtual chunked wrapping and scroll deep into wrapped chunks.
+  editor.setWrapMode(ce::WrapMode::CHAR_BREAK);
+  editor.setScroll(0.0, 0.0);
+  editor.buildRenderModel(model);
+  REQUIRE(model.lines.size() >= 10);
+  REQUIRE(model.lines.size() <= 60);
+  const auto wrap_metrics = editor.getScrollMetrics();
+  REQUIRE(wrap_metrics.max_scroll_y > 10'000.0);
+
+  editor.setScroll(0.0, 5'000.0);
+  editor.buildRenderModel(model);
+  REQUIRE(model.lines.size() >= 10);
+  REQUIRE(model.lines.size() <= 60);
+}
+
+TEST_CASE("Core double-precision scroll retains exact 1px increments beyond float32 2^24 limit", "[core][scroll]") {
+  std::string text;
+  text.reserve(1'000'000 * 2);
+  for (int i = 0; i < 1'000'000; ++i) {
+    text.push_back('a');
+    text.push_back('\n');
+  }
+  auto measurer = std::make_shared<FixedWidthMeasurer>();
+  ce::EditorCore editor(measurer, ce::CoreOptions{});
+  editor.setViewport({800.0F, 600.0F});
+  editor.setLineSpacing(8.0F, 1.0F);  // line_height = 16 + 8 = 24 px => 1M lines = 24,000,000 px (> 2^24)
+  editor.loadDocument(std::make_shared<ce::CoreDocument>(std::move(text)));
+
+  constexpr double kDeepY = 20'000'000.0;
+  editor.setScroll(0.0, kDeepY);
+  const auto m1 = editor.getScrollMetrics();
+  REQUIRE(m1.scroll_y == Catch::Approx(kDeepY).margin(0.001));
+
+  editor.setScroll(0.0, kDeepY + 1.0);
+  const auto m2 = editor.getScrollMetrics();
+  REQUIRE(m2.scroll_y == Catch::Approx(kDeepY + 1.0).margin(0.001));
+  REQUIRE(m2.scroll_y - m1.scroll_y == Catch::Approx(1.0).margin(0.001));
+
+  ce::EditorRenderModel model;
+  editor.buildRenderModel(model);
+  REQUIRE_FALSE(model.lines.empty());
+  for (const auto& line : model.lines) {
+    REQUIRE(line.line_number_position.y > -200.0F);
+    REQUIRE(line.line_number_position.y < 800.0F);
+  }
+}
+
+TEST_CASE("Core deep B-Tree rebalance, height>=2 splits/merges, and boundary invariants", "[core][btree][deep]") {
+  // 1. SparseLineTree height >= 2: internal-node borrow/merge, cross-level carry_gap, shift to line 0.
+  {
+    ce::SparseLineTree<int> tree;
+    std::map<size_t, int> ref;
+    for (size_t i = 0; i < 2500; ++i) {
+      const size_t line = i * 3 + 5;
+      tree.set(line, static_cast<int>(i));
+      ref[line] = static_cast<int>(i);
+    }
+    REQUIRE(tree.verifyInvariants());
+
+    auto assert_matches = [&] {
+      REQUIRE(tree.verifyInvariants());
+      REQUIRE(tree.size() == ref.size());
+      std::vector<std::pair<size_t, int>> actual;
+      tree.forEach([&](size_t l, const int& v) { actual.emplace_back(l, v); });
+      REQUIRE(actual.size() == ref.size());
+      size_t idx = 0;
+      for (const auto& [k, v] : ref) {
+        REQUIRE(actual[idx].first == k);
+        REQUIRE(actual[idx].second == v);
+        ++idx;
+      }
+    };
+
+    // Erase rightmost entries repeatedly to force carry_gap propagation across leaf and internal boundaries.
+    for (size_t i = 2499; i >= 1800; --i) {
+      const size_t line = i * 3 + 5;
+      REQUIRE(tree.erase(line));
+      ref.erase(line);
+    }
+    assert_matches();
+
+    // Erase a large middle slice to force internal-node merges and sibling borrows.
+    tree.eraseRange(600, 4200);
+    ref.erase(ref.lower_bound(600), ref.upper_bound(4200));
+    assert_matches();
+
+    // Shift negatively all the way down to line 0 (tests leftmost_branch && idx == 0 allowing gap == 0).
+    tree.shiftAfter(0, -5);
+    {
+      std::map<size_t, int> shifted;
+      for (const auto& [k, v] : ref) shifted[k - 5] = v;
+      ref = std::move(shifted);
+    }
+    assert_matches();
+    REQUIRE(tree.find(0) != nullptr);
+    REQUIRE(*tree.find(0) == 0);
+
+    // Erase remaining entries down to empty and re-insert.
+    tree.eraseRange(0, 100000);
+    ref.clear();
+    assert_matches();
+    REQUIRE(tree.empty());
+    tree.set(42, 99);
+    ref[42] = 99;
+    assert_matches();
+  }
+
+  // 2. LineHeightTree height >= 2: > 1000 alternating runs exercising internal rebalanceChild and all-hidden case.
+  {
+    constexpr size_t kLines = 2000;
+    ce::LineHeightTree tree;
+    tree.resetUniform(kLines, 1);
+    std::vector<uint32_t> ref(kLines, 1);
+    for (size_t i = 1; i < kLines; i += 2) {
+      tree.setLineRows(i, 2);
+      ref[i] = 2;
+    }
+    REQUIRE(tree.verifyInvariants());
+    REQUIRE(tree.totalLines() == kLines);
+    REQUIRE(tree.totalVisualRows() == 3000);
+
+    auto verify_all = [&] {
+      REQUIRE(tree.verifyInvariants());
+      REQUIRE(tree.totalLines() == ref.size());
+      uint64_t running = 0;
+      for (size_t i = 0; i < ref.size(); ++i) {
+        REQUIRE(tree.getLineRows(i) == ref[i]);
+        REQUIRE(tree.prefixVisualRows(i) == running);
+        if (ref[i] > 0) {
+          const auto hit = tree.findLineAtVisualRow(running);
+          REQUIRE(hit.line == i);
+          REQUIRE(hit.line_start_row == running);
+          REQUIRE(hit.line_rows == ref[i]);
+        }
+        running += ref[i];
+      }
+      REQUIRE(tree.totalVisualRows() == running);
+    };
+
+    // Erase large spans across multiple internal nodes to trigger internal merge & fixChildren.
+    tree.eraseLines(200, 650);
+    ref.erase(ref.begin() + 200, ref.begin() + 850);
+    verify_all();
+
+    tree.setRangeRows(50, 400, 0);
+    for (size_t i = 50; i < 450; ++i) ref[i] = 0;
+    verify_all();
+
+    tree.eraseLines(600, 500);
+    ref.erase(ref.begin() + 600, ref.begin() + 1100);
+    verify_all();
+
+    // Collapse all 2000 alternating runs back to uniform 1 one-by-one (tests leaf-coalesce underflow in setLineRowsRec).
+    {
+      ce::LineHeightTree shrink_tree;
+      shrink_tree.resetUniform(2000, 1);
+      for (size_t i = 1; i < 2000; i += 2) shrink_tree.setLineRows(i, 2);
+      REQUIRE(shrink_tree.verifyInvariants());
+      for (size_t i = 1; i < 2000; i += 2) {
+        REQUIRE(shrink_tree.setLineRows(i, 1));
+      }
+      REQUIRE(shrink_tree.verifyInvariants());
+      REQUIRE(shrink_tree.totalLines() == 2000);
+      REQUIRE(shrink_tree.totalVisualRows() == 2000);
+    }
+
+    // All lines hidden (0 visual rows): findLineAtVisualRow must return empty safely.
+    tree.setRangeRows(0, tree.totalLines(), 0);
+    REQUIRE(tree.verifyInvariants());
+    REQUIRE(tree.totalVisualRows() == 0);
+    const auto empty_hit = tree.findLineAtVisualRow(0);
+    REQUIRE(empty_hit.line == 0);
+    REQUIRE(empty_hit.line_rows == 0);
+  }
+
+  // 3. PieceTree empty/delete-to-empty, deep height>=2 splits/concats, >64KB paste, 4KB coalesce & 64KB page rollover.
+  {
+    // Empty & delete-to-empty lifecycle.
+    ce::CoreDocument empty_doc("");
+    REQUIRE(empty_doc.verifyInvariants());
+    REQUIRE(empty_doc.getLineCount() == 1);
+    REQUIRE(empty_doc.getByteLength() == 0);
+    REQUIRE(empty_doc.getLineColumns(0) == 0);
+    REQUIRE(empty_doc.getLineEnding(0) == ce::LineEnding::NONE);
+    REQUIRE(empty_doc.getCharIndexFromPosition({0, 0}) == 0);
+    REQUIRE(empty_doc.getPositionFromCharIndex(0) == ce::TextPosition{0, 0});
+    REQUIRE(empty_doc.createSnapshot().isValid());
+
+    empty_doc.insertU8Text({0, 0}, "hello\nworld");
+    REQUIRE(empty_doc.getLineCount() == 2);
+    empty_doc.deleteU8Text({{0, 0}, {1, 5}});
+    REQUIRE(empty_doc.verifyInvariants());
+    REQUIRE(empty_doc.getByteLength() == 0);
+    REQUIRE(empty_doc.getLineCount() == 1);
+    REQUIRE(empty_doc.getU8Text().empty());
+    empty_doc.insertU8Text({0, 0}, "restored");
+    REQUIRE(empty_doc.getU8Text() == "restored");
+
+    // Deep height >= 2 tree (>1024 pieces via non-contiguous scattered inserts + >64KB paste + bulk deletes).
+    std::string ref;
+    ref.reserve(2000 * 10);
+    for (int i = 0; i < 2000; ++i) ref += "line_aaaa\n";
+    ce::CoreDocument doc(ref);
+    for (size_t i = 0; i < 1400; ++i) {
+      const size_t line = (i * 13) % 1990;
+      const ce::PieceTreeSnapshot pre = doc.createSnapshot();
+      const size_t byte_off = pre.getByteOffsetFromPosition({line, 5});
+      doc.insertU8Text({line, 5}, "Q");
+      ref.insert(byte_off, "Q");
+    }
+    REQUIRE(doc.verifyInvariants());
+    REQUIRE(doc.createSnapshot().root() != nullptr);
+    REQUIRE(doc.createSnapshot().root()->height >= 2);
+    REQUIRE(doc.getU8Text() == ref);
+
+    // > 64 KB single paste (dedicated edit page + asymmetric-height concat).
+    const std::string big_paste(80 * 1024, 'P');
+    {
+      const ce::PieceTreeSnapshot pre = doc.createSnapshot();
+      const size_t b_start = pre.getByteOffsetFromPosition({200, 0});
+      const size_t b_end = pre.getByteOffsetFromPosition({1200, 0});
+      doc.replaceU8Text({{200, 0}, {1200, 0}}, big_paste);
+      ref.replace(b_start, b_end - b_start, big_paste);
+    }
+    REQUIRE(doc.verifyInvariants());
+    REQUIRE(doc.getU8Text() == ref);
+
+    // 4 KB coalescing + 64 KB edit-page rollover via sequential appends, then backspace across boundaries.
+    ce::CoreDocument seq_doc("");
+    for (size_t i = 0; i < 70'000; ++i) {
+      seq_doc.insertU8Text({0, i}, "a");
+    }
+    REQUIRE(seq_doc.verifyInvariants());
+    REQUIRE(seq_doc.getByteLength() == 70'000);
+    seq_doc.deleteU8Text({{0, 60'000}, {0, 68'000}});
+    REQUIRE(seq_doc.verifyInvariants());
+    REQUIRE(seq_doc.getByteLength() == 62'000);
+    REQUIRE(seq_doc.getLineSliceU8(0, 59'995, 10) == "aaaaaaaaaa");
+
+    // MappedFileTextBuffer: 0-byte file and >150 KB multi-chunk mmap file edited in memory.
+    const auto empty_path = std::filesystem::temp_directory_path() / "codeeditor_test_empty.txt";
+    const auto multi_path = std::filesystem::temp_directory_path() / "codeeditor_test_multi.txt";
+    struct PathGuard {
+      std::filesystem::path p;
+      ~PathGuard() {
+        std::error_code ec;
+        std::filesystem::remove(p, ec);
+      }
+    } g1{empty_path}, g2{multi_path};
+
+    {
+      std::ofstream ofs(empty_path, std::ios::binary | std::ios::trunc);
+      REQUIRE(ofs.good());
+    }
+    {
+      auto buf = std::make_unique<ce::MappedFileTextBuffer>(empty_path.string());
+      ce::CoreDocument mapped_empty(std::move(buf));
+      REQUIRE(mapped_empty.verifyInvariants());
+      REQUIRE(mapped_empty.getLineCount() == 1);
+      REQUIRE(mapped_empty.getByteLength() == 0);
+      mapped_empty.insertU8Text({0, 0}, "typed");
+      REQUIRE(mapped_empty.getU8Text() == "typed");
+    }
+
+    std::string disk_text;
+    disk_text.reserve(160 * 1024);
+    for (int i = 0; i < 3200; ++i) disk_text += "row_" + std::to_string(i) + "_0123456789_0123456789_0123456789_0123\n";
+    {
+      std::ofstream ofs(multi_path, std::ios::binary | std::ios::trunc);
+      ofs.write(disk_text.data(), static_cast<std::streamsize>(disk_text.size()));
+      REQUIRE(ofs.good());
+    }
+    {
+      auto buf = std::make_unique<ce::MappedFileTextBuffer>(multi_path.string());
+      REQUIRE(buf->isValid());
+      ce::CoreDocument mapped_doc(std::move(buf));
+      REQUIRE(mapped_doc.verifyInvariants());
+      REQUIRE(mapped_doc.getU8Text() == disk_text);
+      const size_t b_start = mapped_doc.createSnapshot().getByteOffsetFromPosition({1000, 0});
+      const size_t b_end = mapped_doc.createSnapshot().getByteOffsetFromPosition({2200, 0});
+      mapped_doc.replaceU8Text({{1000, 0}, {2200, 0}}, "REPLACED\n");
+      std::string expected = disk_text;
+      expected.replace(b_start, b_end - b_start, "REPLACED\n");
+      REQUIRE(mapped_doc.verifyInvariants());
+      REQUIRE(mapped_doc.getU8Text() == expected);
+    }
+  }
+}
+
+TEST_CASE("Core CoreDocument enforces CRLF invariants across piece boundaries and batch edits",
+          "[core][piece_tree][crlf]") {
+  // 1. Cross-piece '\r' + '\n' collision: delete text between '\r' and '\n' in separate pieces.
+  {
+    ce::PieceTree tree("a\rX\nb");
+    tree.replaceBytes(2, 0, "Y");  // "a\rYX\nb" (forces separate pieces)
+    tree.replaceBytes(4, 0, "Z");  // "a\rYXZ\nb"
+    REQUIRE(tree.verifyInvariants());
+    REQUIRE(tree.snapshot().getLineCount() == 3);
+    // Delete "YXZ" so '\r' from left piece meets '\n' from right piece -> must coalesce into 1 CRLF piece.
+    tree.replaceBytes(2, 3, "");
+    const auto snap = tree.snapshot();
+    REQUIRE(snap.verifyInvariants());
+    REQUIRE(snap.getU8Text() == "a\r\nb");
+    REQUIRE(snap.getLineCount() == 2);
+    REQUIRE(snap.getLineEnding(0) == ce::LineEnding::CRLF);
+    REQUIRE(snap.getCharIndexFromPosition({1, 0}) == 2);
+    REQUIRE(snap.getPositionFromCharIndex(2) == ce::TextPosition{1, 0});
+  }
+
+  // 2. Delete only '\r' from CRLF -> LF; delete only '\n' -> CR; insert between '\r' and '\n' -> CR + LF.
+  {
+    ce::PieceTree t1("a\r\nb");
+    t1.replaceBytes(1, 1, "");  // remove '\r'
+    REQUIRE(t1.verifyInvariants());
+    REQUIRE(t1.snapshot().getU8Text() == "a\nb");
+    REQUIRE(t1.snapshot().getLineEnding(0) == ce::LineEnding::LF);
+    REQUIRE(t1.snapshot().getCharIndexFromPosition({1, 0}) == 2);
+
+    ce::PieceTree t2("a\r\nb");
+    t2.replaceBytes(2, 1, "");  // remove '\n'
+    REQUIRE(t2.verifyInvariants());
+    REQUIRE(t2.snapshot().getU8Text() == "a\rb");
+    REQUIRE(t2.snapshot().getLineEnding(0) == ce::LineEnding::CR);
+    REQUIRE(t2.snapshot().getCharIndexFromPosition({1, 0}) == 2);
+
+    ce::PieceTree t3("a\r\nb");
+    t3.replaceBytes(2, 0, "X");  // split CRLF with 'X'
+    REQUIRE(t3.verifyInvariants());
+    REQUIRE(t3.snapshot().getU8Text() == "a\rX\nb");
+    REQUIRE(t3.snapshot().getLineCount() == 3);
+    REQUIRE(t3.snapshot().getLineEnding(0) == ce::LineEnding::CR);
+    REQUIRE(t3.snapshot().getLineEnding(1) == ce::LineEnding::LF);
+  }
+
+  // 3. Standalone '\r' at EOF followed by appending '\n' -> becomes CRLF.
+  {
+    ce::CoreDocument doc("abc\r");
+    REQUIRE(doc.getLineCount() == 2);
+    REQUIRE(doc.getLineEnding(0) == ce::LineEnding::CR);
+    doc.insertU8Text({1, 0}, "\n");
+    REQUIRE(doc.verifyInvariants());
+    REQUIRE(doc.getU8Text() == "abc\r\n");
+    REQUIRE(doc.getLineCount() == 2);
+    REQUIRE(doc.getLineEnding(0) == ce::LineEnding::CRLF);
+    REQUIRE(doc.getCharIndexFromPosition({1, 0}) == 4);
+  }
+
+  // 4. Batch edits across mixed CRLF, LF, and 4-byte emoji lines.
+  {
+    ce::CoreDocument doc("one\r\n\xF0\x9F\x99\x82two\r\nthree\nfour");
+    doc.replaceU8TextBatch({
+        {{{0, 0}, {0, 3}}, "ONE"},
+        {{{1, 2}, {1, 5}}, "TWO"},
+        {{{2, 0}, {2, 5}}, "THREE\r\nEXTRA"},
+        {{{3, 0}, {3, 4}}, "FOUR"},
+    });
+    REQUIRE(doc.verifyInvariants());
+    REQUIRE(doc.getU8Text() == "ONE\r\n\xF0\x9F\x99\x82TWO\r\nTHREE\r\nEXTRA\nFOUR");
+    REQUIRE(doc.getLineCount() == 5);
+    REQUIRE(doc.getLineEnding(0) == ce::LineEnding::CRLF);
+    REQUIRE(doc.getLineEnding(1) == ce::LineEnding::CRLF);
+    REQUIRE(doc.getLineEnding(2) == ce::LineEnding::CRLF);
+    REQUIRE(doc.getLineEnding(3) == ce::LineEnding::LF);
+  }
+}
+
+TEST_CASE("Core nested and overlapping folds match brute-force reference and sync with EditorCore", "[core][fold]") {
+  // 1. Exhaustive Decorations fold index verification against brute-force reference.
+  {
+    ce::Decorations deco;
+    ce::Vector<ce::FoldRegion> regions = {
+        {10, 50, false},
+        {20, 30, false},
+        {22, 28, false},
+        {51, 60, false},
+        {100, 1100, false},
+        {1200, 1250, false},
+    };
+    deco.setFoldRegions(std::move(regions));
+
+    auto verify_against_brute_force = [&] {
+      const auto& all = deco.getFoldRegions();
+      for (size_t line = 0; line <= 1300; ++line) {
+        bool expected_hidden = false;
+        const ce::FoldRegion* expected_first = nullptr;
+        for (const auto& r : all) {
+          if (line >= r.start_line && line <= r.end_line && expected_first == nullptr) {
+            expected_first = &r;
+          }
+          if (r.collapsed && line > r.start_line && line <= r.end_line) {
+            expected_hidden = true;
+          }
+        }
+        REQUIRE(deco.isLineHidden(line) == expected_hidden);
+        REQUIRE(deco.getFoldRegionForLine(line) == expected_first);
+      }
+    };
+
+    verify_against_brute_force();
+
+    // Innermost enclosing fold selection when line is not a fold start.
+    REQUIRE(deco.foldAt(25));  // must fold innermost [22, 28]
+    REQUIRE(deco.getFoldStateForLine(22) == 2);
+    REQUIRE(deco.getFoldStateForLine(20) == 1);
+    REQUIRE(deco.getFoldStateForLine(10) == 1);
+    verify_against_brute_force();
+
+    // Collapse outer [10, 50] while inner [20, 30] is expanded and [22, 28] is collapsed.
+    REQUIRE(deco.foldAt(10));
+    REQUIRE(deco.foldAt(100));
+    verify_against_brute_force();
+
+    // Re-applying fold regions preserves existing collapsed states in O(log F).
+    ce::Vector<ce::FoldRegion> refreshed = {
+        {10, 50, false},
+        {20, 30, false},
+        {22, 28, false},
+        {51, 60, false},
+        {100, 1100, false},
+        {1200, 1260, false},  // end changed, start preserved
+    };
+    deco.setFoldRegions(std::move(refreshed));
+    REQUIRE(deco.getFoldStateForLine(10) == 2);
+    REQUIRE(deco.getFoldStateForLine(22) == 2);
+    REQUIRE(deco.getFoldStateForLine(100) == 2);
+    REQUIRE(deco.getFoldStateForLine(20) == 1);
+    verify_against_brute_force();
+
+    // Unfolding overlapping regions unfolds both outer [10, 50] and inner [22, 28] on edit at line 25.
+    REQUIRE(deco.unfoldRegionsOverlapping(25, 25));
+    REQUIRE(deco.getFoldStateForLine(10) == 1);
+    REQUIRE(deco.getFoldStateForLine(22) == 1);
+    REQUIRE(deco.getFoldStateForLine(100) == 2);
+    verify_against_brute_force();
+
+    deco.foldAll();
+    verify_against_brute_force();
+    deco.unfoldAll();
+    verify_against_brute_force();
+  }
+
+  // 2. EditorCore integration: 1000-line collapsed fold, scrollToLine, hitTestPointer, auto-unfold, and edit shift.
+  {
+    std::string text;
+    text.reserve(1500 * 16);
+    for (int i = 0; i < 1500; ++i) {
+      text += "line_" + std::to_string(i) + "_body\n";
+    }
+    auto measurer = std::make_shared<FixedWidthMeasurer>();
+    ce::EditorCore editor(measurer, ce::CoreOptions{});
+    editor.setViewport({800.0F, 400.0F});
+    auto doc = std::make_shared<ce::CoreDocument>(text);
+    editor.loadDocument(doc);
+
+    editor.setFoldRegions({{10, 50, false}, {20, 30, false}, {100, 1100, false}});
+    editor.setLineSpans(1200, ce::SpanLayer::SYNTAX, {{0, 4, 1}});
+    editor.setLineGutterIcons(1200, {{"bp"}});
+    editor.setLineCodeLens(1200, {{0, "cmd.test", "Test"}});
+    editor.setLineLinks(1200, {{0, 4, "https://example.com"}});
+
+    REQUIRE(editor.foldAt(100).handled);
+    REQUIRE_FALSE(editor.isLineVisible(500));
+    REQUIRE(editor.isLineVisible(1200));
+
+    // Scroll to line 1200 below the 1000-line collapsed fold: scroll_y should reflect ~200 visual rows, not 1200.
+    editor.scrollToLine(1200, ce::ScrollBehavior::GOTO_TOP);
+    const auto metrics = editor.getScrollMetrics();
+    const double line_h = static_cast<double>(editor.getLayoutMetrics().font_height) * 1.2;
+    REQUIRE(metrics.scroll_y < 300.0 * line_h);
+
+    ce::EditorRenderModel model;
+    editor.buildRenderModel(model);
+    bool saw_1200 = false;
+    for (const auto& vl : model.lines) {
+      const bool in_folded_body = (vl.logical_line > 100 && vl.logical_line <= 1100);
+      REQUIRE_FALSE(in_folded_body);
+      if (vl.kind == ce::VisualLineKind::CONTENT && vl.logical_line == 1200) {
+        saw_1200 = true;
+      }
+    }
+    REQUIRE(saw_1200);
+
+    // Coordinate -> pointer hit-test round-trip below the collapsed 1000-line fold.
+    const ce::CursorRect rect = editor.getPositionScreenRect({1200, 4});
+    ce::GestureEvent click;
+    click.type = ce::EventType::MOUSE_DOWN;
+    click.points.push_back({rect.x + 1.0F, rect.y + rect.height * 0.5F});
+    editor.handleGestureEvent(click);
+    click.type = ce::EventType::MOUSE_UP;
+    editor.handleGestureEvent(click);
+    REQUIRE(editor.getCursorPosition() == ce::TextPosition{1200, 4});
+
+    // Nested auto-unfold on programmatic edit inside collapsed outer+inner folds.
+    REQUIRE(editor.foldAt(20).handled);
+    REQUIRE(editor.foldAt(10).handled);
+    REQUIRE_FALSE(editor.isLineVisible(25));
+    REQUIRE(editor.replaceText({{25, 0}, {25, 1}}, "X").handled);
+    REQUIRE(editor.isLineVisible(25));
+    REQUIRE(editor.isLineVisible(15));
+
+    // Insert 3 newlines at line 5: folds & sparse decorations at line 1200 must shift cleanly to 1203.
+    editor.setCursorPosition({5, 0});
+    REQUIRE(editor.insertText("\n\n\n").handled);
+    REQUIRE(editor.getLinkTargetAt(1203, 0) == "https://example.com");
+    REQUIRE(editor.getLinkTargetAt(1200, 0).empty());
+    REQUIRE_FALSE(editor.isLineVisible(503));
+  }
+}
+
+TEST_CASE("Core ultra-long single line (>4096 cols) supports hit-test, caret, selection, editing, brackets, and Unicode",
+          "[core][long_line][interaction]") {
+  // Build a ~80,000-col single line with CJK+Emoji near col 40,000 and a bracket block near col 60,000.
+  std::string line(40'000, 'a');
+  // Insert "世界🙂Z" at col 40,000 (UTF-16 cols: 40000='世', 40001='界', 40002..40003='🙂', 40004='Z').
+  line += "\xE4\xB8\x96\xE7\x95\x8C\xF0\x9F\x99\x82Z";
+  // Pad UTF-16 length up to 60,000.
+  line.append(60'000 - 40'005, 'b');
+  // Put a matched brace pair "{hello_world}" right at col 60,000..60,012.
+  line += "{hello_world}";
+  line.append(20'000, 'c');
+
+  auto measurer = std::make_shared<FixedWidthMeasurer>();
+  ce::EditorCore editor(measurer, ce::CoreOptions{});
+  editor.setViewport({800.0F, 400.0F});
+  ce::CoreRenderStyles styles;
+  styles.bracket_match.background_color = static_cast<int32_t>(0x44FFFFFF);
+  styles.selection.background_color = static_cast<int32_t>(0x44264F78);
+  editor.setRenderStyles(styles);
+  editor.setBracketPairs({{'{', '}'}, {'(', ')'}});
+  auto doc = std::make_shared<ce::CoreDocument>(line);
+  editor.loadDocument(doc);
+  REQUIRE(doc->getLineColumns(0) == 80'013);
+
+  // 1. Horizontal pan to col 60,000: caret rect, hitTestPointer, selection rects, bracket match.
+  editor.setScroll(60'000.0 * 8.0 - 120.0, 0.0);
+  editor.setCursorPosition({0, 60'000});
+  ce::EditorRenderModel model;
+  editor.buildRenderModel(model);
+
+  const ce::CursorRect caret_rect = editor.getCursorScreenRect();
+  REQUIRE(caret_rect.x > 0.0F);
+  REQUIRE(caret_rect.x < 800.0F);
+  // Bracket match highlights both '{' at 60000 and '}' at 60012.
+  size_t bracket_rects = 0;
+  for (const auto& fx : model.range_effects) {
+    if (fx.kind == ce::RangeEffectKind::BRACKET_MATCH) ++bracket_rects;
+  }
+  REQUIRE(bracket_rects == 2);
+
+  // Pointer hit-test at col 60,000 + 4 cols ("{hel") must land accurately at {0, 60004}.
+  ce::GestureEvent click;
+  click.type = ce::EventType::MOUSE_DOWN;
+  click.points.push_back({caret_rect.x + 4.0F * 8.0F + 1.0F, caret_rect.y + caret_rect.height * 0.5F});
+  editor.handleGestureEvent(click);
+  click.type = ce::EventType::MOUSE_UP;
+  editor.handleGestureEvent(click);
+  REQUIRE(editor.getCursorPosition() == ce::TextPosition{0, 60'004});
+
+  // Selection across visible window on ultra-long line emits valid viewport selection rects.
+  editor.setSelection({{0, 60'001}, {0, 60'006}});
+  editor.buildRenderModel(model);
+  size_t selection_rects = 0;
+  for (const auto& fx : model.range_effects) {
+    if (fx.kind == ce::RangeEffectKind::SELECTION) ++selection_rects;
+  }
+  REQUIRE(selection_rects >= 1);
+  REQUIRE(editor.getSelectedText() == "hello");
+
+  // Cursor movement, insert, backspace, and deleteForward on ultra-long line.
+  editor.setCursorPosition({0, 60'001});
+  REQUIRE(editor.moveCursorRight().handled);
+  REQUIRE(editor.getCursorPosition() == ce::TextPosition{0, 60'002});
+  REQUIRE(editor.moveCursorLeft().handled);
+  REQUIRE(editor.getCursorPosition() == ce::TextPosition{0, 60'001});
+  REQUIRE(editor.insertText("!").handled);
+  REQUIRE(doc->getLineSliceU8(0, 60'000, 7) == "{!hello");
+  REQUIRE(editor.backspace().handled);
+  REQUIRE(doc->getLineSliceU8(0, 60'000, 6) == "{hello");
+  REQUIRE(editor.deleteForward().handled);
+  REQUIRE(doc->getLineSliceU8(0, 60'000, 5) == "{ello");
+
+  // 2. CJK + surrogate-pair emoji near col 40,000: moveCursorRight/Left & backspace respect grapheme boundary.
+  editor.setScroll(40'000.0 * 8.0 - 80.0, 0.0);
+  editor.setCursorPosition({0, 40'002});  // right before '🙂' (cols 40002..40003)
+  REQUIRE(editor.moveCursorRight().handled);
+  REQUIRE(editor.getCursorPosition() == ce::TextPosition{0, 40'004});  // stepped past full surrogate pair
+  REQUIRE(editor.backspace().handled);                                 // deletes whole '🙂'
+  REQUIRE(doc->getLineSliceU8(0, 40'000, 3) == "\xE4\xB8\x96\xE7\x95\x8CZ");
+
+  // 3. WrapMode::CHAR_BREAK: caret rect & hit-test work deep inside virtual wrapped chunks.
+  editor.setWrapMode(ce::WrapMode::CHAR_BREAK);
+  editor.gotoPosition(0, 60'000);
+  editor.buildRenderModel(model);
+  const ce::CursorRect wrap_caret = editor.getCursorScreenRect();
+  REQUIRE(wrap_caret.y >= 0.0F);
+  REQUIRE(wrap_caret.y < 400.0F);
+  ce::GestureEvent wrap_click;
+  wrap_click.type = ce::EventType::MOUSE_DOWN;
+  wrap_click.points.push_back({wrap_caret.x + 1.0F, wrap_caret.y + wrap_caret.height * 0.5F});
+  editor.handleGestureEvent(wrap_click);
+  wrap_click.type = ce::EventType::MOUSE_UP;
+  editor.handleGestureEvent(wrap_click);
+  REQUIRE(editor.getCursorPosition().line == 0);
+  REQUIRE(std::abs(static_cast<int64_t>(editor.getCursorPosition().column) - 60'000) <= 1);
+}
+
+TEST_CASE("Core TextLayout LRU eviction (>2048 lines) and incremental max width shrink", "[core][layout][lru]") {
+  constexpr size_t kLines = 3000;
+  std::string text;
+  text.reserve(kLines * 24 + 400);
+  for (size_t i = 0; i < kLines; ++i) {
+    if (i == 10) {
+      text.append(300, 'W');
+      text.push_back('\n');
+    } else {
+      text += "short_line_01234567\n";
+    }
+  }
+
+  auto measurer = std::make_shared<FixedWidthMeasurer>();
+  ce::EditorCore editor(measurer, ce::CoreOptions{});
+  editor.setViewport({600.0F, 300.0F});
+  auto doc = std::make_shared<ce::CoreDocument>(text);
+  editor.loadDocument(doc);
+
+  ce::EditorRenderModel model;
+  editor.buildRenderModel(model);
+  const double wide_content_w = editor.getScrollMetrics().content_width;
+  REQUIRE(wide_content_w >= 300.0 * 8.0);
+
+  // Scroll sequentially across all 3000 lines to exceed kLayoutCacheCapacity (2048) and force LRU evictions.
+  const double line_h = static_cast<double>(editor.getLayoutMetrics().font_height) * 1.2;
+  for (size_t line = 0; line < kLines; line += 15) {
+    editor.setScroll(0.0, static_cast<double>(line) * line_h);
+    editor.buildRenderModel(model);
+    REQUIRE_FALSE(model.lines.empty());
+  }
+
+  // Return to line 10, shrink the widest line from 300 chars down to 5 chars, and verify max width shrinks.
+  editor.setScroll(0.0, 0.0);
+  editor.buildRenderModel(model);
+  REQUIRE(editor.replaceText({{10, 0}, {10, 300}}, "tiny!").handled);
+  editor.buildRenderModel(model);
+  const double shrunk_content_w = editor.getScrollMetrics().content_width;
+  REQUIRE(shrunk_content_w < wide_content_w * 0.5);
 }

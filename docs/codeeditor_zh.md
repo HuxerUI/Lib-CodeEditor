@@ -10,7 +10,7 @@ Controller 和文档句柄在 UI 线程使用。行列从 0 开始，列和平�
 
 `EditorOptions::document` 接收 UTF-8 字符串或共享的 `Document` 句柄，默认为空字符串。首次挂载或字符串值改变时，编辑器将文本包装成内存文档。相同的字符串或同一个文档句柄会沿用当前文档及编辑历史。传入不同的句柄或调用 `LoadDocument` 会切换文档并发布 `DocumentLoaded`，设置、主题、键位、元数据和 Provider 随会话保留。
 
-`Document(text)` 构造内存文档，`Document::FromFile(file)` 打开本地映射文件。通过 `GetDocument()` 获取当前文档句柄，用 `GetText()`、`GetLineText()` 和 `GetLineCount()` 读取内容。
+`Document(text)` 构造内存文档，`Document::FromFile(file)` 打开本地映射文件（底层统一基于写时复制 B-Tree Piece Tree，支持百万行秒开、`O(log N)` 编辑与超长单行窗口化）。通过 `GetDocument()` 获取当前文档句柄，可用 `GetText()`、`GetLineText()`、`GetLineSlice()`、`GetLineColumns()`、`GetByteLength()` 和 `GetLineCount()` 读取内容，或调用 `CreateSnapshot()` 以 `O(1)` 零拷贝捕获线程安全的不可变 `DocumentSnapshot`。
 
 ## 设置、主题与快捷键
 
@@ -53,7 +53,7 @@ Android 和 iOS 默认让边栏跟随正文横向滚动，全选后将选区末�
 
 `DecorationProvider::GetCapabilities` 声明提供的装饰类别。`ProvideDecorations` 收到可见范围、预取范围、文档快照、增量编辑、语言及元数据。`DecorationReceiver` 支持同一次请求多次提交，也可以从工作线程调用。结果在 UI 线程应用。请求被替换、Provider 被移除、文档切换或组件卸载时，旧接收器会取消。
 
-每一类装饰独立设置应用模式。`Merge` 追加同类数据，`ReplaceRange` 替换可见行范围内的数据，`ReplaceAll` 替换整类数据。合并多个 Provider 时优先级依次是 `ReplaceAll`、`ReplaceRange`、`Merge`。如果已分析的版本等于 `previous_text_revision`，可以重放增量编辑，否则从 `document_text` 重建。
+每一类装饰独立设置应用模式。`Merge` 追加同类数据，`ReplaceRange` 替换可见行范围内的数据，`ReplaceAll` 替换整类数据。合并多个 Provider 时优先级依次是 `ReplaceAll`、`ReplaceRange`、`Merge`。如果已分析的版本等于 `previous_text_revision`，可以重放增量编辑，否则直接在任意工作线程从 `O(1)` 不可变快照 `context.document`（`DocumentSnapshot`）按行、按切片或全文读取重建。
 
 应用数据变化时用 `RequestDecorationRefresh` 请求刷新。也可以直接通过 Controller 设置或清除样式区间、行内提示、诊断、链接、CodeLens、边栏图标、折叠、引导线及其他装饰。[自定义高亮示例](highlighting-without-sweetline.md)展示了一个独立 Provider。预览工程通过相同接口接入 SweetLine。
 

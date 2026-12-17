@@ -17,9 +17,8 @@ class ReturnHighlighter final : public ce::DecorationProvider {
                                         ce::DecorationReceiver receiver) override {
     ce::DecorationResult result;
     result.syntax_spans.mode = ce::ApplyMode::ReplaceRange;
-    const ce::Document snapshot(*context.document_text);
     for (auto line = context.visible_line_range.start; line <= context.visible_line_range.end; ++line) {
-      const auto text = snapshot.GetLineText(line);
+      const auto text = context.document.GetLineText(static_cast<std::size_t>(line));
       if (text == "return" || text.starts_with("return ") || text.starts_with("return;")) {
         result.syntax_spans.values[line].push_back(
             {0, 6, static_cast<std::uint32_t>(ce::EditorStyle::Keyword)});

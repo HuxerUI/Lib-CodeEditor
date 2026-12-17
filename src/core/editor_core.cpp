@@ -47,7 +47,7 @@ namespace huxerui::codeeditor {
         makeUnique<RenderModelComposer>(*m_text_layout_, *m_measurer_, m_settings_, *m_interaction_);
     m_undo_manager_ = makeUnique<UndoManager>(options.max_undo_stack_size);
     m_key_resolver_.setKeyMap(KeyMap::createDefault());
-    loadDocument(makeShared<LineArrayDocument>(""));
+    loadDocument(makeShared<CoreDocument>(""));
     LOGD("EditorCore::EditorCore(), options = %s", dumpCoreOptions(options).c_str());
   }
 
@@ -99,7 +99,7 @@ namespace huxerui::codeeditor {
     return finishAction(before, EditorActionSource::SETUP, true, {}, true);
   }
 
-  EditorActionResult EditorCore::loadDocument(const SharedPtr<DocumentStorage>& document) {
+  EditorActionResult EditorCore::loadDocument(const SharedPtr<CoreDocument>& document) {
     const ActionSnapshot before = captureActionSnapshot();
     cancelActiveComposition();
     cancelLinkedEditingInternal();
@@ -168,117 +168,42 @@ namespace huxerui::codeeditor {
     // whose rounding error would diverge from the prefix-sum that
     // resolveVisibleLines later uses for its binary search.
     size_t anchor_line = 0;
-    float anchor_fraction = 0.0f; // [0,1] intra-line offset
-    float old_scroll_x = 0.0f;
+    double anchor_fraction = 0.0;
+    double old_scroll_x = 0.0;
 
-    if (old_line_height > 0 && m_document_ != nullptr) {
-      const auto& lines = m_document_->getLogicalLines();
-      if (!lines.empty()) {
-        const float scroll_y = m_view_state_.scroll_y;
-        // Binary search: first line whose bottom > scroll_y
-        size_t lo = 0, hi = lines.size();
-        while (lo < hi) {
-          size_t mid = lo + (hi - lo) / 2;
-          float line_y = m_text_layout_->getLineStartY(mid);
-          float h;
-          if (lines[mid].height >= 0) {
-            h = lines[mid].height;
-          } else {
-            bool has_codelens = !m_document_->getDecorations().getLineCodeLens(mid).empty();
-            h = has_codelens ? old_line_height * 2 : old_line_height;
-          }
-          if (line_y + h <= scroll_y) {
-            lo = mid + 1;
-          } else {
-            hi = mid;
-          }
-        }
-        anchor_line = lo < lines.size() ? lo : lines.size() - 1;
-        float anchor_y = m_text_layout_->getLineStartY(anchor_line);
-        float anchor_h;
-        if (lines[anchor_line].height >= 0) {
-          anchor_h = lines[anchor_line].height;
-        } else {
-          bool has_codelens = !m_document_->getDecorations().getLineCodeLens(anchor_line).empty();
-          anchor_h = has_codelens ? old_line_height * 2 : old_line_height;
-        }
-        anchor_fraction = (anchor_h > 0) ? (scroll_y - anchor_y) / anchor_h : 0.0f;
-        anchor_fraction = std::max(0.0f, std::min(1.0f, anchor_fraction));
-        old_scroll_x = m_view_state_.scroll_x;
-      }
+    if (old_line_height > 0 && m_document_ != nullptr && m_document_->getLineCount() > 0) {
+      const double scroll_y = m_view_state_.scroll_y;
+      anchor_line = m_text_layout_->findLineAtDocumentY(scroll_y);
+      const double anchor_y = m_text_layout_->getLineStartY(anchor_line);
+      const double anchor_h = m_text_layout_->getLineHeightAt(anchor_line);
+      anchor_fraction = (anchor_h > 0.0) ? (scroll_y - anchor_y) / anchor_h : 0.0;
+      anchor_fraction = std::clamp(anchor_fraction, 0.0, 1.0);
+      old_scroll_x = m_view_state_.scroll_x;
     }
 
     m_text_layout_->resetMeasurer();
     float new_line_height = m_text_layout_->getLineHeight();
 
-    // Keep old wrap heights during scale-anchor relayout so prefix estimation stays stable.
     const bool use_wrap_scale_anchor =
         scale_anchor.active && m_settings_.wrap_mode != WrapMode::NONE && m_document_ != nullptr;
     markAllLinesDirty(!use_wrap_scale_anchor);
-    const float wrap_scale_ratio = (old_line_height > 0) ? (new_line_height / old_line_height) : 1.0f;
-    const float wrap_text_area_width =
-        std::max(1.0f, m_viewport_.width - m_text_layout_->getLayoutMetrics().textAreaX());
-    if (use_wrap_scale_anchor) {
-      auto& lines = m_document_->getLogicalLines();
-      auto estimate_wrap_height = [&](size_t line_index, const LogicalLine& line) -> float {
-        if (line.is_fold_hidden) return 0.0f;
-        if (line.visual_lines.empty()) {
-          float old_height;
-          if (line.height >= 0) {
-            old_height = line.height;
-          } else {
-            bool has_codelens = !m_document_->getDecorations().getLineCodeLens(line_index).empty();
-            old_height = has_codelens ? old_line_height * 2 : old_line_height;
-          }
-          return std::max(new_line_height, old_height * wrap_scale_ratio);
-        }
-        float old_total_width = 0.0f;
-        for (const auto& vl : line.visual_lines) {
-          for (const auto& run : vl.runs) {
-            old_total_width += run.width;
-          }
-        }
-        if (old_total_width <= 0.0f) {
-          const float old_height = (line.height >= 0) ? line.height : old_line_height;
-          return std::max(new_line_height, old_height * wrap_scale_ratio);
-        }
-        const float new_total_width_est = old_total_width * wrap_scale_ratio;
-        const float estimated_wrap_count = std::max(1.0f, std::ceil(new_total_width_est / wrap_text_area_width));
-        return estimated_wrap_count * new_line_height;
-      };
-      const size_t estimate_end = std::min(anchor_line, lines.size());
-      for (size_t i = 0; i < estimate_end; ++i) {
-        lines[i].height = estimate_wrap_height(i, lines[i]);
-      }
-    }
 
-    // Recompute scroll_y from anchor using the NEW prefix index.
-    // getLineStartY rebuilds the prefix index (which now uses the fixed
-    // multiplication-based computation in ensurePrefixIndexUpTo), so
-    // scroll_y is guaranteed to be consistent with what resolveVisibleLines
-    // will see later.
     if (scale_anchor.active) {
       CursorRect anchor_rect = getPositionScreenRect(scale_anchor.anchor_position);
-      float target_scroll_x =
-          m_view_state_.scroll_x + (anchor_rect.x + scale_anchor.offset_x - scale_anchor.focus_screen.x);
-      float target_scroll_y = 0.0f;
+      double target_scroll_x =
+          m_view_state_.scroll_x + static_cast<double>(anchor_rect.x + scale_anchor.offset_x - scale_anchor.focus_screen.x);
+      double target_scroll_y = 0.0;
       if (m_settings_.wrap_mode == WrapMode::NONE) {
         target_scroll_y =
-            m_view_state_.scroll_y + (anchor_rect.y + scale_anchor.offset_y - scale_anchor.focus_screen.y);
-      } else if (m_document_ != nullptr) {
-        auto& lines = m_document_->getLogicalLines();
-        if (anchor_line < lines.size()) {
-          m_text_layout_->layoutLine(anchor_line, lines[anchor_line]);
-          float new_anchor_y = lines[anchor_line].start_y;
-          float new_anchor_h = (lines[anchor_line].height >= 0) ? lines[anchor_line].height : new_line_height;
-          target_scroll_y = new_anchor_y + anchor_fraction * new_anchor_h;
-        } else {
-          target_scroll_y =
-              m_view_state_.scroll_y + (anchor_rect.y + scale_anchor.offset_y - scale_anchor.focus_screen.y);
-        }
+            m_view_state_.scroll_y + static_cast<double>(anchor_rect.y + scale_anchor.offset_y - scale_anchor.focus_screen.y);
+      } else if (m_document_ != nullptr && anchor_line < m_document_->getLineCount()) {
+        m_text_layout_->layoutLine(anchor_line);
+        const double new_anchor_y = m_text_layout_->getLineStartY(anchor_line);
+        const double new_anchor_h = m_text_layout_->getLineHeightAt(anchor_line);
+        target_scroll_y = new_anchor_y + anchor_fraction * (new_anchor_h > 0.0 ? new_anchor_h : new_line_height);
       } else {
         target_scroll_y =
-            m_view_state_.scroll_y + (anchor_rect.y + scale_anchor.offset_y - scale_anchor.focus_screen.y);
+            m_view_state_.scroll_y + static_cast<double>(anchor_rect.y + scale_anchor.offset_y - scale_anchor.focus_screen.y);
       }
       if (m_interaction_->isScaleGestureActive()) {
         m_view_state_.scroll_x = target_scroll_x;
@@ -291,10 +216,10 @@ namespace huxerui::codeeditor {
            scale_anchor.focus_screen.dump().c_str(), scale_anchor.anchor_position.dump().c_str(),
            m_view_state_.scroll_x, m_view_state_.scroll_y);
     } else if (old_line_height > 0 && new_line_height > 0 && old_line_height != new_line_height) {
-      float old_scroll_y = m_view_state_.scroll_y;
-      float ratio = new_line_height / old_line_height;
-      float new_anchor_y = m_text_layout_->getLineStartY(anchor_line);
-      m_view_state_.scroll_y = std::round(new_anchor_y + anchor_fraction * new_line_height);
+      double old_scroll_y = m_view_state_.scroll_y;
+      double ratio = static_cast<double>(new_line_height) / static_cast<double>(old_line_height);
+      double new_anchor_y = m_text_layout_->getLineStartY(anchor_line);
+      m_view_state_.scroll_y = std::round(new_anchor_y + anchor_fraction * static_cast<double>(new_line_height));
       m_view_state_.scroll_x = std::round(old_scroll_x * ratio);
       LOGD("onFontMetricsChanged: old_h=%.4f new_h=%.4f anchor=%zu frac=%.4f old_scroll=%.1f new_scroll=%.1f",
            old_line_height, new_line_height, anchor_line, anchor_fraction, old_scroll_y, m_view_state_.scroll_y);
@@ -510,11 +435,12 @@ namespace huxerui::codeeditor {
     metrics.scroll_y = m_view_state_.scroll_y;
     metrics.max_scroll_x = bounds.max_scroll_x;
     metrics.max_scroll_y = bounds.max_scroll_y;
-    metrics.content_size = {bounds.content_width, bounds.content_height};
+    metrics.content_width = bounds.content_width;
+    metrics.content_height = bounds.content_height;
     metrics.text_area_x = bounds.text_area_x;
     metrics.text_area_width = bounds.text_area_width;
-    metrics.can_scroll_x = bounds.max_scroll_x > 0.0f;
-    metrics.can_scroll_y = bounds.max_scroll_y > 0.0f;
+    metrics.can_scroll_x = bounds.max_scroll_x > 0.0;
+    metrics.can_scroll_y = bounds.max_scroll_y > 0.0;
     return metrics;
   }
 
@@ -1356,12 +1282,22 @@ namespace huxerui::codeeditor {
 
     TextPosition new_pos = m_caret_.active;
     if (new_pos.column > 0) {
-      const U16String& line_text = m_document_->getLineU16TextRef(new_pos.line);
-      const size_t cluster_start = UnicodeUtil::clampColumnToGraphemeBoundaryLeft(line_text, new_pos.column);
-      if (cluster_start < new_pos.column) {
-        new_pos.column = cluster_start;
+      const size_t line_cols = m_document_->getLineColumns(new_pos.line);
+      if (line_cols > TextLayout::kLongLineColumnThreshold) {
+        const size_t win_start = new_pos.column > 32 ? new_pos.column - 32 : 0;
+        const U16String win = m_document_->getLineSliceU16(new_pos.line, win_start, 64);
+        const size_t local = std::min(new_pos.column - win_start, win.size());
+        const size_t cluster_start = UnicodeUtil::clampColumnToGraphemeBoundaryLeft(win, local);
+        new_pos.column = win_start + (cluster_start < local ? cluster_start
+                                                            : UnicodeUtil::prevGraphemeBoundaryColumn(win, local));
       } else {
-        new_pos.column = UnicodeUtil::prevGraphemeBoundaryColumn(line_text, new_pos.column);
+        const U16String& line_text = m_document_->getLineU16TextRef(new_pos.line);
+        const size_t cluster_start = UnicodeUtil::clampColumnToGraphemeBoundaryLeft(line_text, new_pos.column);
+        if (cluster_start < new_pos.column) {
+          new_pos.column = cluster_start;
+        } else {
+          new_pos.column = UnicodeUtil::prevGraphemeBoundaryColumn(line_text, new_pos.column);
+        }
       }
     } else if (new_pos.line > 0) {
       new_pos.line -= 1;
@@ -1391,12 +1327,21 @@ namespace huxerui::codeeditor {
     TextPosition new_pos = m_caret_.active;
     uint32_t line_cols = m_document_->getLineColumns(new_pos.line);
     if (new_pos.column < line_cols) {
-      const U16String& line_text = m_document_->getLineU16TextRef(new_pos.line);
-      const size_t cluster_end = UnicodeUtil::clampColumnToGraphemeBoundaryRight(line_text, new_pos.column);
-      if (cluster_end > new_pos.column) {
-        new_pos.column = cluster_end;
+      if (line_cols > TextLayout::kLongLineColumnThreshold) {
+        const size_t win_start = new_pos.column > 32 ? new_pos.column - 32 : 0;
+        const U16String win = m_document_->getLineSliceU16(new_pos.line, win_start, 64);
+        const size_t local = std::min(new_pos.column - win_start, win.size());
+        const size_t cluster_end = UnicodeUtil::clampColumnToGraphemeBoundaryRight(win, local);
+        new_pos.column = win_start + (cluster_end > local ? cluster_end
+                                                          : UnicodeUtil::nextGraphemeBoundaryColumn(win, local));
       } else {
-        new_pos.column = UnicodeUtil::nextGraphemeBoundaryColumn(line_text, new_pos.column);
+        const U16String& line_text = m_document_->getLineU16TextRef(new_pos.line);
+        const size_t cluster_end = UnicodeUtil::clampColumnToGraphemeBoundaryRight(line_text, new_pos.column);
+        if (cluster_end > new_pos.column) {
+          new_pos.column = cluster_end;
+        } else {
+          new_pos.column = UnicodeUtil::nextGraphemeBoundaryColumn(line_text, new_pos.column);
+        }
       }
     } else if (new_pos.line + 1 < m_document_->getLineCount()) {
       new_pos.line += 1;
@@ -1602,7 +1547,7 @@ namespace huxerui::codeeditor {
     return finishAction(before, EditorActionSource::DECORATION, true, {}, true, true);
   }
 
-  EditorActionResult EditorCore::setDiffPresentation(EditorDiffPresentation presentation) {
+  EditorActionResult EditorCore::setDiffPresentation(DiffPresentation presentation) {
     const ActionSnapshot before = captureActionSnapshot();
     if (m_document_ == nullptr) {
       return finishAction(before, EditorActionSource::DECORATION, false);
@@ -1626,7 +1571,7 @@ namespace huxerui::codeeditor {
     return finishAction(before, EditorActionSource::DECORATION, true, {}, had_diff, had_diff);
   }
 
-  const EditorDiffPresentation* EditorCore::getDiffPresentation() const {
+  const DiffPresentation* EditorCore::getDiffPresentation() const {
     return m_diff_state_.empty() ? nullptr : &m_diff_state_;
   }
 
@@ -1653,31 +1598,26 @@ namespace huxerui::codeeditor {
     const ActionSnapshot before = captureActionSnapshot();
     if (m_document_ == nullptr) return finishAction(before, EditorActionSource::PROGRAMMATIC, false);
 
-    Vector<LogicalLine>& logical_lines = m_document_->getLogicalLines();
-    if (logical_lines.empty()) return finishAction(before, EditorActionSource::PROGRAMMATIC, false);
+    const size_t line_count = m_document_->getLineCount();
+    if (line_count == 0) return finishAction(before, EditorActionSource::PROGRAMMATIC, false);
 
-    // Clamp line number to valid range
-    if (line >= logical_lines.size()) {
-      line = logical_lines.size() - 1;
+    if (line >= line_count) {
+      line = line_count - 1;
     }
 
-    // Ensure lines from 0 to target are laid out (layoutLine depends on previous line's start_y + height)
-    for (size_t i = 0; i <= line; ++i) {
-      m_text_layout_->layoutLine(i, logical_lines[i]);
-    }
-
-    float target_y = logical_lines[line].start_y;
-    float line_height = logical_lines[line].height;
+    m_text_layout_->layoutLine(line);
+    const double target_y = m_text_layout_->getLineStartY(line);
+    const double line_height = m_text_layout_->getLineHeightAt(line);
 
     switch (behavior) {
     case ScrollBehavior::GOTO_TOP:
       m_view_state_.scroll_y = target_y;
       break;
     case ScrollBehavior::GOTO_CENTER:
-      m_view_state_.scroll_y = target_y - (m_viewport_.height - line_height) * 0.5f;
+      m_view_state_.scroll_y = target_y - (static_cast<double>(m_viewport_.height) - line_height) * 0.5;
       break;
     case ScrollBehavior::GOTO_BOTTOM:
-      m_view_state_.scroll_y = target_y - m_viewport_.height + line_height;
+      m_view_state_.scroll_y = target_y - static_cast<double>(m_viewport_.height) + line_height;
       break;
     }
 
@@ -1704,23 +1644,23 @@ namespace huxerui::codeeditor {
     float line_height = m_text_layout_->getLineHeight();
 
     if (cursor_screen.y < 0) {
-      m_view_state_.scroll_y = std::max(0.0f, m_view_state_.scroll_y + cursor_screen.y);
+      m_view_state_.scroll_y = std::max(0.0, m_view_state_.scroll_y + static_cast<double>(cursor_screen.y));
     } else if (cursor_screen.y + line_height > m_viewport_.height) {
-      m_view_state_.scroll_y += (cursor_screen.y + line_height - m_viewport_.height);
+      m_view_state_.scroll_y += static_cast<double>(cursor_screen.y + line_height - m_viewport_.height);
     }
 
     float text_area_x = m_text_layout_->getLayoutMetrics().gutterWidth();
     if (cursor_screen.x < text_area_x) {
-      m_view_state_.scroll_x = std::max(0.0f, m_view_state_.scroll_x - (text_area_x - cursor_screen.x));
+      m_view_state_.scroll_x = std::max(0.0, m_view_state_.scroll_x - static_cast<double>(text_area_x - cursor_screen.x));
     } else if (cursor_screen.x > m_viewport_.width - 10) {
-      m_view_state_.scroll_x += (cursor_screen.x - m_viewport_.width + 40);
+      m_view_state_.scroll_x += static_cast<double>(cursor_screen.x - m_viewport_.width + 40);
     }
 
     normalizeScrollState();
     return finishAction(before, EditorActionSource::PROGRAMMATIC, true);
   }
 
-  EditorActionResult EditorCore::setScroll(float scroll_x, float scroll_y) {
+  EditorActionResult EditorCore::setScroll(double scroll_x, double scroll_y) {
     const ActionSnapshot before = captureActionSnapshot();
     m_view_state_.scroll_x = scroll_x;
     m_view_state_.scroll_y = scroll_y;
@@ -1775,11 +1715,7 @@ namespace huxerui::codeeditor {
       markAllLinesDirty();
       return finishAction(before, EditorActionSource::DECORATION, true, {}, true, true);
     }
-    auto& lines = m_document_->getLogicalLines();
-    if (line < lines.size()) {
-      lines[line].is_layout_dirty = true;
-    }
-    m_text_layout_->invalidateContentMetrics(line);
+    m_text_layout_->invalidateLine(line, false);
     return finishAction(before, EditorActionSource::DECORATION, true, {}, true, true);
   }
 
@@ -1787,20 +1723,14 @@ namespace huxerui::codeeditor {
                                                    Vector<std::pair<size_t, Vector<StyleSpan>>>&& entries) {
     const ActionSnapshot before = captureActionSnapshot();
     if (entries.empty()) return finishAction(before, EditorActionSource::DECORATION, true);
-    auto& lines = m_document_->getLogicalLines();
-    size_t min_line = entries[0].first;
     for (auto& [line, spans] : entries) {
       m_document_->getDecorations().setLineSpans(line, layer, std::move(spans));
-      if (line < lines.size()) {
-        lines[line].is_layout_dirty = true;
-      }
-      if (line < min_line) min_line = line;
+      m_text_layout_->invalidateLine(line, false);
     }
     if (hasComposition()) {
       markAllLinesDirty();
       return finishAction(before, EditorActionSource::DECORATION, true, {}, true, true);
     }
-    m_text_layout_->invalidateContentMetrics(min_line);
     return finishAction(before, EditorActionSource::DECORATION, true, {}, true, true);
   }
 
@@ -1811,31 +1741,21 @@ namespace huxerui::codeeditor {
       markAllLinesDirty();
       return finishAction(before, EditorActionSource::DECORATION, true, {}, true, true);
     }
-    auto& lines = m_document_->getLogicalLines();
-    if (line < lines.size()) {
-      lines[line].is_layout_dirty = true;
-    }
-    m_text_layout_->invalidateContentMetrics(line);
+    m_text_layout_->invalidateLine(line, false);
     return finishAction(before, EditorActionSource::DECORATION, true, {}, true, true);
   }
 
   EditorActionResult EditorCore::setBatchLineInlayHints(Vector<std::pair<size_t, Vector<InlayHint>>>&& entries) {
     const ActionSnapshot before = captureActionSnapshot();
     if (entries.empty()) return finishAction(before, EditorActionSource::DECORATION, true);
-    auto& lines = m_document_->getLogicalLines();
-    size_t min_line = entries[0].first;
     for (auto& [line, hints] : entries) {
       m_document_->getDecorations().setLineInlayHints(line, std::move(hints));
-      if (line < lines.size()) {
-        lines[line].is_layout_dirty = true;
-      }
-      if (line < min_line) min_line = line;
+      m_text_layout_->invalidateLine(line, false);
     }
     if (hasComposition()) {
       markAllLinesDirty();
       return finishAction(before, EditorActionSource::DECORATION, true, {}, true, true);
     }
-    m_text_layout_->invalidateContentMetrics(min_line);
     return finishAction(before, EditorActionSource::DECORATION, true, {}, true, true);
   }
 
@@ -1846,31 +1766,21 @@ namespace huxerui::codeeditor {
       markAllLinesDirty();
       return finishAction(before, EditorActionSource::DECORATION, true, {}, true, true);
     }
-    auto& lines = m_document_->getLogicalLines();
-    if (line < lines.size()) {
-      lines[line].is_layout_dirty = true;
-    }
-    m_text_layout_->invalidateContentMetrics(line);
+    m_text_layout_->invalidateLine(line, true);
     return finishAction(before, EditorActionSource::DECORATION, true, {}, true, true);
   }
 
   EditorActionResult EditorCore::setBatchLinePhantomTexts(Vector<std::pair<size_t, Vector<PhantomText>>>&& entries) {
     const ActionSnapshot before = captureActionSnapshot();
     if (entries.empty()) return finishAction(before, EditorActionSource::DECORATION, true);
-    auto& lines = m_document_->getLogicalLines();
-    size_t min_line = entries[0].first;
     for (auto& [line, phantoms] : entries) {
       m_document_->getDecorations().setLinePhantomTexts(line, std::move(phantoms));
-      if (line < lines.size()) {
-        lines[line].is_layout_dirty = true;
-      }
-      if (line < min_line) min_line = line;
+      m_text_layout_->invalidateLine(line, true);
     }
     if (hasComposition()) {
       markAllLinesDirty();
       return finishAction(before, EditorActionSource::DECORATION, true, {}, true, true);
     }
-    m_text_layout_->invalidateContentMetrics(min_line);
     return finishAction(before, EditorActionSource::DECORATION, true, {}, true, true);
   }
 
@@ -1902,34 +1812,24 @@ namespace huxerui::codeeditor {
   EditorActionResult EditorCore::setLineCodeLens(size_t line, Vector<CodeLensItem>&& items) {
     const ActionSnapshot before = captureActionSnapshot();
     m_document_->getDecorations().setLineCodeLens(line, std::move(items));
-    auto& lines = m_document_->getLogicalLines();
-    if (line < lines.size()) {
-      lines[line].is_layout_dirty = true;
-    }
-    m_text_layout_->invalidateContentMetrics(line);
+    m_text_layout_->invalidateLine(line, true);
     return finishAction(before, EditorActionSource::DECORATION, true, {}, true, true);
   }
 
   EditorActionResult EditorCore::setBatchLineCodeLens(Vector<std::pair<size_t, Vector<CodeLensItem>>>&& entries) {
     const ActionSnapshot before = captureActionSnapshot();
     if (entries.empty()) return finishAction(before, EditorActionSource::DECORATION, true);
-    auto& lines = m_document_->getLogicalLines();
-    size_t min_line = entries[0].first;
     for (auto& [line, items] : entries) {
       m_document_->getDecorations().setLineCodeLens(line, std::move(items));
-      if (line < lines.size()) {
-        lines[line].is_layout_dirty = true;
-      }
-      if (line < min_line) min_line = line;
+      m_text_layout_->invalidateLine(line, true);
     }
-    m_text_layout_->invalidateContentMetrics(min_line);
     return finishAction(before, EditorActionSource::DECORATION, true, {}, true, true);
   }
 
   EditorActionResult EditorCore::clearCodeLens() {
     const ActionSnapshot before = captureActionSnapshot();
     m_document_->getDecorations().clearCodeLens();
-    markAllLinesDirty();
+    markAllLinesDirty(true);
     normalizeScrollState();
     return finishAction(before, EditorActionSource::DECORATION, true, {}, true, true);
   }
@@ -1941,31 +1841,21 @@ namespace huxerui::codeeditor {
       markAllLinesDirty();
       return finishAction(before, EditorActionSource::DECORATION, true, {}, true, true);
     }
-    auto& lines = m_document_->getLogicalLines();
-    if (line < lines.size()) {
-      lines[line].is_layout_dirty = true;
-    }
-    m_text_layout_->invalidateContentMetrics(line);
+    m_text_layout_->invalidateLine(line, false);
     return finishAction(before, EditorActionSource::DECORATION, true, {}, true, true);
   }
 
   EditorActionResult EditorCore::setBatchLineLinks(Vector<std::pair<size_t, Vector<LinkSpan>>>&& entries) {
     const ActionSnapshot before = captureActionSnapshot();
     if (entries.empty()) return finishAction(before, EditorActionSource::DECORATION, true);
-    auto& lines = m_document_->getLogicalLines();
-    size_t min_line = entries[0].first;
     for (auto& [line, links] : entries) {
       m_document_->getDecorations().setLineLinks(line, std::move(links));
-      if (line < lines.size()) {
-        lines[line].is_layout_dirty = true;
-      }
-      if (line < min_line) min_line = line;
+      m_text_layout_->invalidateLine(line, false);
     }
     if (hasComposition()) {
       markAllLinesDirty();
       return finishAction(before, EditorActionSource::DECORATION, true, {}, true, true);
     }
-    m_text_layout_->invalidateContentMetrics(min_line);
     return finishAction(before, EditorActionSource::DECORATION, true, {}, true, true);
   }
 
@@ -2185,19 +2075,8 @@ namespace huxerui::codeeditor {
 #pragma region[Setup & View State Internals]
 
   void EditorCore::markAllLinesDirty(bool reset_heights) {
-    if (m_document_ == nullptr) return;
-    if (reset_heights) {
-      for (auto& line : m_document_->getLogicalLines()) {
-        line.is_layout_dirty = true;
-        line.height = line.is_fold_hidden ? 0 : -1;
-      }
-    } else {
-      for (auto& line : m_document_->getLogicalLines()) {
-        line.is_layout_dirty = true;
-      }
-    }
     if (m_text_layout_ != nullptr) {
-      m_text_layout_->invalidateContentMetrics();
+      m_text_layout_->invalidateAllLines(reset_heights);
     }
   }
 
@@ -2422,9 +2301,9 @@ namespace huxerui::codeeditor {
     U8String actual_text = text;
     if (text == "\n" && m_settings_.auto_indent_mode == AutoIndentMode::KEEP_INDENT) {
       size_t current_line = hasSelection() ? m_caret_.normalizedSelection().start.line : m_caret_.active.line;
-      const U16String& line_text = m_document_->getLineU16TextRef(current_line);
+      const U16String indent_prefix = m_document_->getLineSliceU16(current_line, 0, 256);
       U8String indent;
-      for (auto ch : line_text) {
+      for (auto ch : indent_prefix) {
         if (ch == CHAR16(' ') || ch == CHAR16('\t')) {
           indent += static_cast<char>(ch);
         } else {
@@ -2443,9 +2322,10 @@ namespace huxerui::codeeditor {
       bool is_single_char = (next_it == text.end());
 
       if (is_single_char) {
-        const U16String& line_text = m_document_->getLineU16TextRef(m_caret_.active.line);
         size_t col = m_caret_.active.column;
-        char32_t right_char = (col < line_text.size()) ? static_cast<char32_t>(line_text[col]) : 0;
+        const size_t line_cols = m_document_->getLineColumns(m_caret_.active.line);
+        const U16String right_slice = m_document_->getLineSliceU16(m_caret_.active.line, col, 128);
+        char32_t right_char = !right_slice.empty() ? static_cast<char32_t>(right_slice[0]) : 0;
 
         if (!hasSelection()) {
           for (const auto& pair : m_auto_closing_pairs_) {
@@ -2475,14 +2355,15 @@ namespace huxerui::codeeditor {
                 return result;
               }
               bool should_auto_close = false;
-              size_t scan_col = col;
-              while (scan_col < line_text.size() && (line_text[scan_col] == u' ' || line_text[scan_col] == u'\t')) {
-                scan_col++;
+              size_t local_scan = 0;
+              while (local_scan < right_slice.size() &&
+                     (right_slice[local_scan] == u' ' || right_slice[local_scan] == u'\t')) {
+                local_scan++;
               }
-              if (scan_col >= line_text.size()) {
+              if (col + local_scan >= line_cols) {
                 should_auto_close = true;
-              } else {
-                char32_t next_ch = static_cast<char32_t>(line_text[scan_col]);
+              } else if (local_scan < right_slice.size()) {
+                char32_t next_ch = static_cast<char32_t>(right_slice[local_scan]);
                 if (next_ch == u';' || next_ch == u',') {
                   should_auto_close = true;
                 } else {
@@ -2564,8 +2445,36 @@ namespace huxerui::codeeditor {
     }
 
     if (m_caret_.active.column > 0) {
-      const U16String& line_text = m_document_->getLineU16TextRef(m_caret_.active.line);
+      const size_t line_cols = m_document_->getLineColumns(m_caret_.active.line);
       size_t col = m_caret_.active.column;
+      if (line_cols > TextLayout::kLongLineColumnThreshold) {
+        if (!m_auto_closing_pairs_.empty() && col > 0 && col < line_cols) {
+          const U16String pair_slice = m_document_->getLineSliceU16(m_caret_.active.line, col - 1, 2);
+          if (pair_slice.size() == 2) {
+            const char32_t left_char = static_cast<char32_t>(pair_slice[0]);
+            const char32_t right_char = static_cast<char32_t>(pair_slice[1]);
+            for (const auto& pair : m_auto_closing_pairs_) {
+              if (left_char == static_cast<char32_t>(pair.open) && right_char == static_cast<char32_t>(pair.close)) {
+                TextRange del_range = {{m_caret_.active.line, static_cast<uint32_t>(col - 1)},
+                                       {m_caret_.active.line, static_cast<uint32_t>(col + 1)}};
+                return replaceTextInternal(del_range, "");
+              }
+            }
+          }
+        }
+        const size_t win_start = col > 32 ? col - 32 : 0;
+        const U16String win = m_document_->getLineSliceU16(m_caret_.active.line, win_start, 64);
+        const size_t local = std::min(col - win_start, win.size());
+        const size_t cluster_start = UnicodeUtil::clampColumnToGraphemeBoundaryLeft(win, local);
+        const size_t cluster_end = UnicodeUtil::clampColumnToGraphemeBoundaryRight(win, local);
+        const bool cursor_inside_cluster = (cluster_start < local && cluster_end > local);
+        const size_t delete_start = win_start + (cursor_inside_cluster ? cluster_start
+                                                                       : UnicodeUtil::prevGraphemeBoundaryColumn(win, local));
+        const size_t delete_end = win_start + (cursor_inside_cluster ? cluster_end : local);
+        TextRange del_range = {{m_caret_.active.line, delete_start}, {m_caret_.active.line, delete_end}};
+        return replaceTextInternal(del_range, "");
+      }
+      const U16String& line_text = m_document_->getLineU16TextRef(m_caret_.active.line);
 
       if (!m_auto_closing_pairs_.empty() && col > 0 && col < line_text.size()) {
         char32_t left_char = static_cast<char32_t>(line_text[col - 1]);
@@ -2660,8 +2569,21 @@ namespace huxerui::codeeditor {
 
     uint32_t line_cols = m_document_->getLineColumns(m_caret_.active.line);
     if (m_caret_.active.column < line_cols) {
-      const U16String& line_text = m_document_->getLineU16TextRef(m_caret_.active.line);
       size_t col = m_caret_.active.column;
+      if (line_cols > TextLayout::kLongLineColumnThreshold) {
+        const size_t win_start = col > 32 ? col - 32 : 0;
+        const U16String win = m_document_->getLineSliceU16(m_caret_.active.line, win_start, 64);
+        const size_t local = std::min(col - win_start, win.size());
+        const size_t cluster_start = UnicodeUtil::clampColumnToGraphemeBoundaryLeft(win, local);
+        const size_t cluster_end = UnicodeUtil::clampColumnToGraphemeBoundaryRight(win, local);
+        const bool cursor_inside_cluster = (cluster_start < local && cluster_end > local);
+        const size_t delete_start = win_start + (cursor_inside_cluster ? cluster_start : local);
+        const size_t delete_end = win_start + (cursor_inside_cluster ? cluster_end
+                                                                     : UnicodeUtil::nextGraphemeBoundaryColumn(win, local));
+        TextRange del_range = {{m_caret_.active.line, delete_start}, {m_caret_.active.line, delete_end}};
+        return replaceTextInternal(del_range, "");
+      }
+      const U16String& line_text = m_document_->getLineU16TextRef(m_caret_.active.line);
       const size_t cluster_start = UnicodeUtil::clampColumnToGraphemeBoundaryLeft(line_text, col);
       const size_t cluster_end = UnicodeUtil::clampColumnToGraphemeBoundaryRight(line_text, col);
       const bool cursor_inside_cluster = (cluster_start < col && cluster_end > col);
@@ -3216,8 +3138,19 @@ namespace huxerui::codeeditor {
       }
     }
 
+    const size_t line_cols = m_document_->getLineColumns(safe_position.line);
+    const size_t clamped_column = std::min<size_t>(safe_position.column, line_cols);
+    if (line_cols > TextLayout::kLongLineColumnThreshold) {
+      const size_t win_start = clamped_column > 32 ? clamped_column - 32 : 0;
+      const U16String win = m_document_->getLineSliceU16(safe_position.line, win_start, 64);
+      const size_t local = std::min(clamped_column - win_start, win.size());
+      const size_t snapped = prefer_right ? UnicodeUtil::clampColumnToGraphemeBoundaryRight(win, local)
+                                          : UnicodeUtil::clampColumnToGraphemeBoundaryLeft(win, local);
+      safe_position.column = win_start + snapped;
+      return safe_position;
+    }
+
     const U16String& line_text = m_document_->getLineU16TextRef(safe_position.line);
-    const size_t clamped_column = std::min<size_t>(safe_position.column, line_text.length());
     safe_position.column = prefer_right ? UnicodeUtil::clampColumnToGraphemeBoundaryRight(line_text, clamped_column)
                                         : UnicodeUtil::clampColumnToGraphemeBoundaryLeft(line_text, clamped_column);
     return safe_position;
@@ -3261,12 +3194,25 @@ namespace huxerui::codeeditor {
       if (m_caret_.active.line >= line_count) {
         m_caret_.active.line = line_count > 0 ? line_count - 1 : 0;
       }
-      const U16String& current_line_text = m_document_->getLineU16TextRef(m_caret_.active.line);
-      m_caret_.active.column = UnicodeUtil::clampColumnToGraphemeBoundaryLeft(
-          current_line_text, std::min<size_t>(m_caret_.active.column, current_line_text.length()));
+      auto clampColumnSafe = [&](size_t line, size_t col) -> size_t {
+        const size_t line_cols = m_document_->getLineColumns(line);
+        const size_t clamped = std::min(col, line_cols);
+        if (line_cols <= TextLayout::kLongLineColumnThreshold) {
+          const U16String& text = m_document_->getLineU16TextRef(line);
+          return UnicodeUtil::clampColumnToGraphemeBoundaryLeft(text, clamped);
+        }
+        if (clamped > 0 && clamped < line_cols) {
+          const U16String pair = m_document_->getLineSliceU16(line, clamped - 1, 2);
+          if (pair.size() == 2 && UnicodeUtil::isLeadSurrogate(pair[0]) && UnicodeUtil::isTrailSurrogate(pair[1])) {
+            return clamped - 1;
+          }
+        }
+        return clamped;
+      };
 
-      const auto& lines = m_document_->getLogicalLines();
-      if (m_caret_.active.line < lines.size() && lines[m_caret_.active.line].is_fold_hidden) {
+      m_caret_.active.column = clampColumnSafe(m_caret_.active.line, m_caret_.active.column);
+
+      if (m_document_->getDecorations().isLineHidden(m_caret_.active.line)) {
         const bool projected_tail =
             m_text_layout_ != nullptr && m_text_layout_->isFoldTailProjectedPosition(m_caret_.active, true);
         if (!projected_tail) {
@@ -3277,9 +3223,7 @@ namespace huxerui::codeeditor {
           }
         }
       }
-      const U16String& line_text = m_document_->getLineU16TextRef(m_caret_.active.line);
-      m_caret_.active.column = UnicodeUtil::clampColumnToGraphemeBoundaryLeft(
-          line_text, std::min<size_t>(m_caret_.active.column, line_text.length()));
+      m_caret_.active.column = clampColumnSafe(m_caret_.active.line, m_caret_.active.column);
     }
     // A collapsed caret has no independent anchor; moving it must move both endpoints.
     if (!had_selection) {
@@ -3650,13 +3594,12 @@ namespace huxerui::codeeditor {
     for (auto it = pending.rbegin(); it != pending.rend(); ++it) {
       const TextPosition new_end = calcPositionAfterInsert(it->edit.range.start, it->edit.new_text);
       m_document_->getDecorations().adjustForEdit(it->edit.range, new_end);
-      if (it->keep_fold_collapsed) {
-        first_affected_line = std::min(first_affected_line, it->fold_tail_owner_line);
+      if (m_text_layout_ != nullptr) {
+        m_text_layout_->adjustForEdit(it->edit.range, new_end);
+        if (it->keep_fold_collapsed) {
+          m_text_layout_->invalidateLine(it->fold_tail_owner_line, false);
+        }
       }
-    }
-
-    if (m_text_layout_ != nullptr) {
-      m_text_layout_->invalidateContentMetrics(first_affected_line);
     }
     return result;
   }
@@ -3769,44 +3712,14 @@ namespace huxerui::codeeditor {
   }
 
   void EditorCore::syncFoldState() {
-    if (m_document_ == nullptr) return;
-    auto& lines = m_document_->getLogicalLines();
-    // Record old state first, then reset
-    for (auto& ll : lines) {
-      bool was_hidden = ll.is_fold_hidden;
-      ll.is_fold_hidden = false;
-      // Lines changed from hidden to visible need relayout (visual_lines has been cleared)
-      if (was_hidden) {
-        ll.is_layout_dirty = true;
-      }
-    }
-    // Start line of each fold region needs relayout (fold state changes affect FOLD_PLACEHOLDER generation)
-    for (const auto& fr : m_document_->getDecorations().getFoldRegions()) {
-      const size_t start_line = fr.start_line;
-      const size_t end_line = fr.end_line;
-      if (start_line < lines.size()) {
-        lines[start_line].is_layout_dirty = true;
-      }
-      if (!fr.collapsed) continue;
-      for (size_t i = start_line + 1; i <= end_line && i < lines.size(); ++i) {
-        lines[i].is_fold_hidden = true;
-        lines[i].is_layout_dirty = true;
-      }
-    }
+    if (m_document_ == nullptr || m_text_layout_ == nullptr) return;
+    m_text_layout_->syncFoldHiddenRanges();
     normalizeScrollState();
   }
 
   void EditorCore::autoUnfoldForEdit(const TextRange& range) {
-    bool unfolded = false;
-    for (auto& fr : m_document_->getDecorations().getFoldRegionsMut()) {
-      if (!fr.collapsed) continue;
-      bool overlaps = range.start.line <= fr.end_line && range.end.line >= fr.start_line;
-      if (overlaps) {
-        fr.collapsed = false;
-        unfolded = true;
-      }
-    }
-    if (unfolded) {
+    if (m_document_ == nullptr) return;
+    if (m_document_->getDecorations().unfoldRegionsOverlapping(range.start.line, range.end.line)) {
       syncFoldState();
     }
   }

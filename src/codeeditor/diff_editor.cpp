@@ -660,10 +660,10 @@ class DiffSession : public std::enable_shared_from_this<DiffSession> {
           modified_controller_, hunk.modified_range.start_line, hunk.modified_range.line_count, true);
       if (!left_opt || !right_opt) continue;
 
-      float ly0 = left_opt->top_y;
-      float ly1 = left_opt->bottom_y;
-      float ry0 = right_opt->top_y;
-      float ry1 = right_opt->bottom_y;
+      float ly0 = static_cast<float>(left_opt->top_y);
+      float ly1 = static_cast<float>(left_opt->bottom_y);
+      float ry0 = static_cast<float>(right_opt->top_y);
+      float ry1 = static_cast<float>(right_opt->bottom_y);
 
       if (ly1 < -24.0F && ry1 < -24.0F) continue;
       if (ly0 > h + 24.0F && ry0 > h + 24.0F) continue;
@@ -912,8 +912,8 @@ class DiffSession : public std::enable_shared_from_this<DiffSession> {
   }
 
   static Task<void> RecomputeAsync(std::weak_ptr<DiffSession> weak,
-                                   std::string orig_text,
-                                   std::string mod_text,
+                                   DocumentSnapshot orig_snap,
+                                   DocumentSnapshot mod_snap,
                                    DiffCompareOptions compare,
                                    std::int32_t debounce_ms,
                                    std::uint64_t generation,
@@ -927,7 +927,9 @@ class DiffSession : public std::enable_shared_from_this<DiffSession> {
       co_return;
     }
     DiffResult computed = co_await RunWorker(
-        [o = std::move(orig_text), m = std::move(mod_text), c = compare]() { return ComputeDiff(o, m, c); });
+        [o = std::move(orig_snap), m = std::move(mod_snap), c = compare]() {
+          return ComputeDiff(o.GetText(), m.GetText(), c);
+        });
     const auto self = weak.lock();
     if (!self || !self->active_ || self->recompute_generation_ != generation ||
         self->edit_revision_ != edit_revision) {
@@ -945,8 +947,8 @@ class DiffSession : public std::enable_shared_from_this<DiffSession> {
     CancelPendingRecompute();
     const std::uint64_t gen = recompute_generation_;
     recompute_task_ = tasks_.Launch([weak = weak_from_this(),
-                                     orig = original_document_.GetText(),
-                                     mod = modified_document_.GetText(),
+                                     orig = original_document_.CreateSnapshot(),
+                                     mod = modified_document_.CreateSnapshot(),
                                      compare = diff_settings_.compare,
                                      debounce = diff_settings_.recompute_debounce_ms,
                                      gen,
@@ -982,7 +984,7 @@ class DiffSession : public std::enable_shared_from_this<DiffSession> {
       inline_opts.min_collapse_lines = diff_settings_.min_collapse_lines;
       inline_opts.recompute_debounce_ms = diff_settings_.recompute_debounce_ms;
 
-      EditorDiffPresentation pres = buildUnifiedDiffPresentation(
+      DiffPresentation pres = buildUnifiedDiffPresentation(
           diff_result_, original_lines_, modified_document_.GetLineCount(), inline_opts,
           expanded_regions_, original_syntax_spans_);
       EditorDiffBridge::SetDiffPresentation(modified_controller_, std::move(pres));
@@ -991,14 +993,14 @@ class DiffSession : public std::enable_shared_from_this<DiffSession> {
 
     const bool aligned_spacers = (diff_settings_.alignment_mode == DiffAlignmentMode::AlignedSpacers);
     if (original_loaded_) {
-      EditorDiffPresentation left_pres = buildSideBySidePanePresentation(
+      DiffPresentation left_pres = buildSideBySidePanePresentation(
           diff_result_, true, diff_settings_.show_inline_changes, diff_settings_.show_gutter_markers,
           diff_settings_.show_overview_markers, aligned_spacers, diff_settings_.collapse_unchanged_regions,
           diff_settings_.unchanged_context_lines, diff_settings_.min_collapse_lines, expanded_regions_);
       EditorDiffBridge::SetDiffPresentation(original_controller_, std::move(left_pres));
     }
     if (modified_loaded_) {
-      EditorDiffPresentation right_pres = buildSideBySidePanePresentation(
+      DiffPresentation right_pres = buildSideBySidePanePresentation(
           diff_result_, false, diff_settings_.show_inline_changes, diff_settings_.show_gutter_markers,
           diff_settings_.show_overview_markers, aligned_spacers, diff_settings_.collapse_unchanged_regions,
           diff_settings_.unchanged_context_lines, diff_settings_.min_collapse_lines, expanded_regions_);
@@ -1007,7 +1009,7 @@ class DiffSession : public std::enable_shared_from_this<DiffSession> {
     InvalidateDivider();
   }
 
-  void SyncScrollFrom(DiffSide source_side, float source_scroll_x, float source_scroll_y) {
+  void SyncScrollFrom(DiffSide source_side, double source_scroll_x, double source_scroll_y) {
     struct SyncGuard {
       bool& flag;
       explicit SyncGuard(bool& f) : flag(f) { flag = true; }
@@ -1022,27 +1024,27 @@ class DiffSession : public std::enable_shared_from_this<DiffSession> {
     const auto dst_metrics = dst_ctrl.GetScrollMetrics();
     if (!src_metrics || !dst_metrics) return;
 
-    const float target_x = diff_settings_.sync_horizontal_scroll
-        ? std::clamp(source_scroll_x, 0.0F, dst_metrics->max_scroll_x)
+    const double target_x = diff_settings_.sync_horizontal_scroll
+        ? std::clamp(source_scroll_x, 0.0, dst_metrics->max_scroll_x)
         : dst_metrics->scroll_x;
 
-    float target_y = 0.0F;
+    double target_y = 0.0;
     if (diff_settings_.alignment_mode == DiffAlignmentMode::AlignedSpacers || diff_result_.hunks.empty()) {
-      target_y = std::clamp(source_scroll_y, 0.0F, dst_metrics->max_scroll_y);
+      target_y = std::clamp(source_scroll_y, 0.0, dst_metrics->max_scroll_y);
     } else {
       // JetBrains piecewise-linear anchor mapping across hunk boundaries.
       struct AnchorPair {
-        float src_y = 0.0F;
-        float dst_y = 0.0F;
+        double src_y = 0.0;
+        double dst_y = 0.0;
       };
       std::vector<AnchorPair> anchors;
       anchors.reserve(diff_result_.hunks.size() * 2 + 2);
-      anchors.push_back({0.0F, 0.0F});
+      anchors.push_back({0.0, 0.0});
 
-      auto push_monotonic = [&](float sy, float dy) {
+      auto push_monotonic = [&](double sy, double dy) {
         const auto& last = anchors.back();
-        const float clamped_s = std::max(last.src_y, sy);
-        const float clamped_d = std::max(last.dst_y, dy);
+        const double clamped_s = std::max(last.src_y, sy);
+        const double clamped_d = std::max(last.dst_y, dy);
         if (clamped_s > last.src_y || clamped_d > last.dst_y) {
           anchors.push_back({clamped_s, clamped_d});
         }
@@ -1058,35 +1060,36 @@ class DiffSession : public std::enable_shared_from_this<DiffSession> {
         push_monotonic(src_band->bottom_y, dst_band->bottom_y);
       }
 
-      const float src_total_h = std::max(src_metrics->content_size.height, anchors.back().src_y);
-      const float dst_total_h = std::max(dst_metrics->content_size.height, anchors.back().dst_y);
+      const double src_total_h = std::max(src_metrics->content_height, anchors.back().src_y);
+      const double dst_total_h = std::max(dst_metrics->content_height, anchors.back().dst_y);
       push_monotonic(src_total_h, dst_total_h);
 
-      const float progress = src_metrics->max_scroll_y > 0.0F
-          ? std::clamp(source_scroll_y / src_metrics->max_scroll_y, 0.0F, 1.0F)
-          : 0.0F;
-      float ref_ratio = 0.35F;
-      if (progress < 0.15F) {
-        ref_ratio = (progress / 0.15F) * 0.35F;
-      } else if (progress > 0.85F) {
-        ref_ratio = 0.35F + ((progress - 0.85F) / 0.15F) * 0.65F;
+      const double progress = src_metrics->max_scroll_y > 0.0
+          ? std::clamp(source_scroll_y / src_metrics->max_scroll_y, 0.0, 1.0)
+          : 0.0;
+      double ref_ratio = 0.35;
+      if (progress < 0.15) {
+        ref_ratio = (progress / 0.15) * 0.35;
+      } else if (progress > 0.85) {
+        ref_ratio = 0.35 + ((progress - 0.85) / 0.15) * 0.65;
       }
 
-      const float src_ref_y = source_scroll_y + ref_ratio * src_metrics->viewport_size.height;
-      float dst_ref_y = src_ref_y;
+      const double src_ref_y = source_scroll_y + ref_ratio * static_cast<double>(src_metrics->viewport_size.height);
+      double dst_ref_y = src_ref_y;
 
       for (std::size_t i = 0; i + 1 < anchors.size(); ++i) {
         const AnchorPair& a0 = anchors[i];
         const AnchorPair& a1 = anchors[i + 1];
         if (src_ref_y <= a1.src_y || i + 2 == anchors.size()) {
-          const float span = a1.src_y - a0.src_y;
-          const float frac = span > 1e-4F ? std::clamp((src_ref_y - a0.src_y) / span, 0.0F, 1.0F) : 0.0F;
+          const double span = a1.src_y - a0.src_y;
+          const double frac = span > 1e-4 ? std::clamp((src_ref_y - a0.src_y) / span, 0.0, 1.0) : 0.0;
           dst_ref_y = a0.dst_y + frac * (a1.dst_y - a0.dst_y);
           break;
         }
       }
 
-      target_y = std::clamp(dst_ref_y - ref_ratio * dst_metrics->viewport_size.height, 0.0F, dst_metrics->max_scroll_y);
+      target_y = std::clamp(dst_ref_y - ref_ratio * static_cast<double>(dst_metrics->viewport_size.height),
+                            0.0, dst_metrics->max_scroll_y);
     }
 
     EditorDiffBridge::SetScrollSilent(dst_ctrl, target_x, target_y);

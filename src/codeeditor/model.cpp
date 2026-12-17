@@ -54,18 +54,46 @@ CoreOptions EditorOptions::DefaultCoreOptions() {
   return {.reveal_selection_end_on_select_all = kMobilePlatform};
 }
 
-Document::Document(std::string text)
-    : Document(std::make_shared<LineArrayDocument>(std::move(text))) {}
+namespace detail {
 
-Document::Document(std::shared_ptr<DocumentStorage> core) : core_(std::move(core)) {}
+struct DocumentSnapshotData {
+  PieceTreeSnapshot snapshot;
+};
+
+}  // namespace detail
+
+Document::Document(std::string text)
+    : Document(std::make_shared<CoreDocument>(std::move(text))) {}
+
+Document::Document(std::shared_ptr<CoreDocument> core) : core_(std::move(core)) {}
 
 Document Document::FromFile(const File& file) {
-  auto buffer = std::make_unique<MappedFileBuffer>(file.Path());
-  return Document(std::make_shared<PieceTableDocument>(std::move(buffer)));
+  auto buffer = std::make_unique<MappedFileTextBuffer>(file.Path());
+  return Document(std::make_shared<CoreDocument>(std::move(buffer)));
+}
+
+DocumentSnapshot Document::CreateSnapshot() const {
+  if (!core_) {
+    return {};
+  }
+  return DocumentSnapshot(std::make_shared<detail::DocumentSnapshotData>(
+      detail::DocumentSnapshotData{core_->createSnapshot()}));
 }
 
 std::size_t Document::GetLineCount() const {
   return core_ ? core_->getLineCount() : 0;
+}
+
+std::size_t Document::GetByteLength() const {
+  return core_ ? core_->getByteLength() : 0;
+}
+
+std::size_t Document::GetLineColumns(std::size_t line) const {
+  const std::size_t count = GetLineCount();
+  if (count == 0) {
+    return 0;
+  }
+  return core_->getLineColumns(std::min(line, count - 1));
 }
 
 std::string Document::GetLineText(std::size_t line) const {
@@ -73,13 +101,66 @@ std::string Document::GetLineText(std::size_t line) const {
   if (count == 0) {
     return {};
   }
-  std::string text;
-  StrUtil::convertUTF16ToUTF8(core_->getLineU16Text(std::min(line, count - 1)), text);
-  return text;
+  return core_->getLineU8Text(std::min(line, count - 1));
+}
+
+std::string Document::GetLineSlice(std::size_t line, std::size_t start_column, std::size_t max_columns) const {
+  const std::size_t count = GetLineCount();
+  if (count == 0) {
+    return {};
+  }
+  return core_->getLineSliceU8(std::min(line, count - 1), start_column, max_columns);
 }
 
 std::string Document::GetText() const {
   return core_ ? core_->getU8Text() : std::string{};
+}
+
+DocumentSnapshot::DocumentSnapshot(std::shared_ptr<const detail::DocumentSnapshotData> data)
+    : data_(std::move(data)) {}
+
+bool DocumentSnapshot::IsValid() const noexcept {
+  return data_ != nullptr && data_->snapshot.isValid();
+}
+
+std::size_t DocumentSnapshot::GetLineCount() const {
+  return IsValid() ? data_->snapshot.getLineCount() : 0;
+}
+
+std::size_t DocumentSnapshot::GetByteLength() const {
+  return IsValid() ? data_->snapshot.getByteLength() : 0;
+}
+
+std::size_t DocumentSnapshot::GetLineColumns(std::size_t line) const {
+  const std::size_t count = GetLineCount();
+  if (count == 0) {
+    return 0;
+  }
+  return data_->snapshot.getLineColumns(std::min(line, count - 1));
+}
+
+std::string DocumentSnapshot::GetLineText(std::size_t line) const {
+  const std::size_t count = GetLineCount();
+  if (count == 0) {
+    return {};
+  }
+  return data_->snapshot.getLineU8Text(std::min(line, count - 1));
+}
+
+std::string DocumentSnapshot::GetLineSlice(std::size_t line, std::size_t start_column, std::size_t max_columns) const {
+  const std::size_t count = GetLineCount();
+  if (count == 0) {
+    return {};
+  }
+  return data_->snapshot.getLineSliceU8(std::min(line, count - 1), start_column, max_columns);
+}
+
+std::string DocumentSnapshot::GetRangeText(const TextRange& range) const {
+  return IsValid() ? data_->snapshot.getU8Text(range) : std::string{};
+}
+
+std::string DocumentSnapshot::GetText() const {
+  return IsValid() ? data_->snapshot.getU8Text() : std::string{};
 }
 
 DiffResult ComputeDiff(const Document& original, const Document& modified, const DiffCompareOptions& options) {

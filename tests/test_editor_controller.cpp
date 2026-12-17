@@ -574,3 +574,82 @@ TEST_CASE("CodeEditor delivers string IDs for CodeLens clicks and updates inline
   ui.Pump();
   REQUIRE(ui.CaptureSnapshot() == without_diff);
 }
+
+TEST_CASE("DocumentSnapshot provides O(1) immutable views and large documents bound semantics") {
+  const ce::Document doc("line0\nline1_hello\nline2");
+  const ce::DocumentSnapshot snap = doc.CreateSnapshot();
+  REQUIRE(snap.IsValid());
+  REQUIRE(snap.GetLineCount() == 3);
+  REQUIRE(snap.GetByteLength() == doc.GetByteLength());
+  REQUIRE(snap.GetLineColumns(1) == 11);
+  REQUIRE(snap.GetLineSlice(1, 6, 5) == "hello");
+  REQUIRE(doc.GetLineSlice(1, 6, 5) == "hello");
+
+  // Small document (<= 16 KB): semantics exposes full text.
+  {
+    const ce::EditorController editor;
+    const TestApplication app([&] {
+      return ce::CodeEditor(editor, {.document = doc});
+    });
+    UiTest ui(app.app, {.viewport = {420, 250}});
+    ui.Pump();
+    REQUIRE(editor.InsertText("PREFIX_"));
+    ui.Pump();
+    // Previously captured snapshot remains immutable after document mutation.
+    REQUIRE(snap.GetText() == "line0\nline1_hello\nline2");
+    REQUIRE(editor.GetDocument()->GetText() == "PREFIX_line0\nline1_hello\nline2");
+    const auto semantic = ui.FindSemantics(UiSemanticSelector::Role(SemanticRole::TextField)).One();
+    REQUIRE(semantic.value == "PREFIX_line0\nline1_hello\nline2");
+  }
+
+  // Large document (> 16 KB): semantics value is bounded to visible window (<= 8 KB),
+  // and DecorationProvider receives an immutable O(1) DocumentSnapshot.
+  {
+    std::string large;
+    large.reserve(40'000);
+    for (int i = 0; i < 800; ++i) {
+      large += "row_" + std::to_string(i) + "_0123456789_abcdefghijklmnopqrstuvwxyz\n";
+    }
+    REQUIRE(large.size() > 32 * 1024);
+
+    class SnapshotInspectProvider final : public ce::DecorationProvider {
+     public:
+      std::set<ce::DecorationType> GetCapabilities() const override {
+        return {ce::DecorationType::SyntaxHighlight};
+      }
+      Task<void> ProvideDecorations(ce::DecorationContext context, ce::DecorationReceiver receiver) override {
+        last_snapshot = context.document;
+        ce::DecorationResult result;
+        result.syntax_spans.mode = ce::ApplyMode::Merge;
+        receiver.Accept(std::move(result));
+        co_return;
+      }
+      ce::DocumentSnapshot last_snapshot;
+    };
+
+    const ce::EditorController editor;
+    const auto provider = std::make_shared<SnapshotInspectProvider>();
+    const TestApplication app([&] {
+      return ce::CodeEditor(editor, {.document = large, .decoration_providers = {provider}});
+    });
+    UiTest ui(app.app, {.viewport = {420, 250}});
+    ui.PumpUntil([&] { return provider->last_snapshot.IsValid(); });
+
+    REQUIRE(provider->last_snapshot.GetByteLength() == large.size());
+    REQUIRE(provider->last_snapshot.GetLineText(0) == "row_0_0123456789_abcdefghijklmnopqrstuvwxyz");
+
+    const auto semantic = ui.FindSemantics(UiSemanticSelector::Role(SemanticRole::TextField)).One();
+    REQUIRE_FALSE(semantic.value.empty());
+    REQUIRE(semantic.value.size() <= 8 * 1024);
+    REQUIRE(semantic.value.find("row_0_") != std::string::npos);
+
+    // Scrolling deep into the large document updates the bounded semantics window to the new viewport.
+    REQUIRE(editor.ScrollToLine(500, ce::ScrollBehavior::GOTO_TOP));
+    ui.Pump();
+    const auto scrolled_semantic = ui.FindSemantics(UiSemanticSelector::Role(SemanticRole::TextField)).One();
+    REQUIRE_FALSE(scrolled_semantic.value.empty());
+    REQUIRE(scrolled_semantic.value.size() <= 8 * 1024);
+    REQUIRE(scrolled_semantic.value.find("row_500_") != std::string::npos);
+    REQUIRE(scrolled_semantic.value.find("row_0_") == std::string::npos);
+  }
+}

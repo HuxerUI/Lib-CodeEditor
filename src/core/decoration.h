@@ -3,12 +3,13 @@
 #include <array>
 #include <cstdint>
 #include <optional>
+#include <utility>
 
 #include "core/foundation.h"
 #include "core/macro.h"
+#include "core/sparse_line_tree.hpp"
 
 namespace huxerui::codeeditor {
-
 
 /// Internal resolved text style (ARGB foreground + ARGB background + font flags).
 struct CoreTextStyle {
@@ -20,6 +21,7 @@ struct CoreTextStyle {
 class TextStyleRegistry {
  public:
   void registerTextStyle(uint32_t style_id, CoreTextStyle&& style);
+
   const CoreTextStyle& getStyle(uint32_t style_id) const;
 
  private:
@@ -34,90 +36,196 @@ struct LineLayoutDecorations {
   Vector<LinkSpan> links;
 };
 
+/// Inclusive logical line range hidden by one or more collapsed fold regions.
+struct CollapsedFoldInterval {
+  size_t hidden_start{0};
+  size_t hidden_end{0};
+};
+
 class Decorations {
  public:
+  // --- Layout aggregation ---
+
   LineLayoutDecorations getLineLayoutDecorations(size_t line) const;
 
+  // --- Highlight spans ---
+
   void setLineSpans(size_t line, SpanLayer layer, Vector<StyleSpan>&& spans);
-  Vector<StyleSpan> getMergedLineSpans(size_t line) const;
-
-  void setLineInlayHints(size_t line, Vector<InlayHint>&& hints);
-  void setLinePhantomTexts(size_t line, Vector<PhantomText>&& phantoms);
-  void setLineGutterIcons(size_t line, Vector<GutterIcon>&& icons);
-
-  void setLineCodeLens(size_t line, Vector<CodeLensItem>&& items);
-  const Vector<CodeLensItem>& getLineCodeLens(size_t line) const;
-  void clearCodeLens();
-
-  void setLineLinks(size_t line, Vector<LinkSpan>&& links);
-  const Vector<LinkSpan>& getLineLinks(size_t line) const;
-  void clearLinks();
-  const LinkSpan* findLinkAt(size_t line, size_t column) const;
 
   const Vector<StyleSpan>& getLineSpans(size_t line, SpanLayer layer) const;
+
+  Vector<StyleSpan> getMergedLineSpans(size_t line) const;
+
+  template <typename Fn>
+  void forEachLayerSpan(SpanLayer layer, Fn&& fn) const {
+    const size_t idx = static_cast<size_t>(layer);
+    if (idx >= kSpanLayerCount) {
+      return;
+    }
+    m_layer_spans_[idx].forEach(std::forward<Fn>(fn));
+  }
+
+  void clearHighlights(SpanLayer layer);
+
+  void clearHighlights();
+
+  // --- Inline hints & phantom text ---
+
+  void setLineInlayHints(size_t line, Vector<InlayHint>&& hints);
+
   const Vector<InlayHint>& getLineInlayHints(size_t line) const;
+
+  void clearInlayHints();
+
+  void setLinePhantomTexts(size_t line, Vector<PhantomText>&& phantoms);
+
   const Vector<PhantomText>& getLinePhantomTexts(size_t line) const;
-  const Vector<GutterIcon>& getLineGutterIcons(size_t line) const;
+
+  void clearPhantomTexts();
+
+  // --- Diagnostics & document highlights ---
 
   void setLineDiagnostics(size_t line, Vector<Diagnostic>&& diagnostics);
+
   const Vector<Diagnostic>& getLineDiagnostics(size_t line) const;
+
   void clearDiagnostics();
 
   void setLineDocumentHighlights(size_t line, Vector<DocumentHighlight>&& highlights);
+
   const Vector<DocumentHighlight>& getLineDocumentHighlights(size_t line) const;
+
   void clearDocumentHighlights();
 
-  void clearLine(size_t line);
-  void clearHighlights(SpanLayer layer);
-  void clearHighlights();
-  void clearInlayHints();
-  void clearPhantomTexts();
+  // --- Gutter icons, CodeLens & links ---
+
+  void setLineGutterIcons(size_t line, Vector<GutterIcon>&& icons);
+
+  const Vector<GutterIcon>& getLineGutterIcons(size_t line) const;
+
   void clearGutterIcons();
-  void clearAll();
+
+  void setLineCodeLens(size_t line, Vector<CodeLensItem>&& items);
+
+  const Vector<CodeLensItem>& getLineCodeLens(size_t line) const;
+
+  template <typename Fn>
+  void forEachCodeLens(Fn&& fn) const {
+    m_codelens_items_.forEach(std::forward<Fn>(fn));
+  }
+
+  void clearCodeLens();
+
+  void setLineLinks(size_t line, Vector<LinkSpan>&& links);
+
+  const Vector<LinkSpan>& getLineLinks(size_t line) const;
+
+  const LinkSpan* findLinkAt(size_t line, size_t column) const;
+
+  void clearLinks();
+
+  // --- Guides ---
 
   void setIndentGuides(Vector<IndentGuide>&& guides);
+
   void setBracketGuides(Vector<BracketGuide>&& guides);
+
   void setFlowGuides(Vector<FlowGuide>&& guides);
+
   void setSeparatorGuides(Vector<SeparatorGuide>&& guides);
-  void clearGuides();
 
   const Vector<IndentGuide>& getIndentGuides() const { return m_indent_guides_; }
+
   const Vector<BracketGuide>& getBracketGuides() const { return m_bracket_guides_; }
+
   const Vector<FlowGuide>& getFlowGuides() const { return m_flow_guides_; }
+
   const Vector<SeparatorGuide>& getSeparatorGuides() const { return m_separator_guides_; }
 
+  void clearGuides();
+
+  // --- Code folding ---
+
   void setFoldRegions(Vector<FoldRegion>&& regions);
+
   bool foldAt(size_t line);
+
   bool unfoldAt(size_t line);
+
   bool toggleFoldAt(size_t line);
+
+  bool unfoldRegionsOverlapping(size_t start_line, size_t end_line);
+
   void foldAll();
+
   void unfoldAll();
+
   bool isLineHidden(size_t line) const;
+
+  /// Returns fold marker state at `line`: 0 = none, 1 = expanded, 2 = collapsed.
   int getFoldStateForLine(size_t line) const;
+
   const FoldRegion* getFoldRegionForLine(size_t line) const;
+
   const Vector<FoldRegion>& getFoldRegions() const { return m_fold_regions_; }
-  Vector<FoldRegion>& getFoldRegionsMut() { return m_fold_regions_; }
+
+  const Vector<CollapsedFoldInterval>& getCollapsedIntervals() const { return m_collapsed_intervals_; }
+
+  template <typename Fn>
+  void forEachFoldStartingAt(size_t start_line, Fn&& fn) const {
+    auto it = std::lower_bound(m_fold_regions_.begin(), m_fold_regions_.end(), start_line,
+                               [](const FoldRegion& region, size_t line) { return region.start_line < line; });
+    while (it != m_fold_regions_.end() && it->start_line == start_line) {
+      fn(*it);
+      ++it;
+    }
+  }
+
+  template <typename Fn>
+  void forEachCollapsedFoldEndingAt(size_t end_line, Fn&& fn) const {
+    auto it = std::lower_bound(
+        m_collapsed_by_end_.begin(), m_collapsed_by_end_.end(), end_line,
+        [](const std::pair<size_t, size_t>& entry, size_t line) { return entry.first < line; });
+    while (it != m_collapsed_by_end_.end() && it->first == end_line) {
+      fn(m_fold_regions_[it->second]);
+      ++it;
+    }
+  }
+
   void clearFoldRegions();
+
+  // --- Bulk clear & edit synchronization ---
+
+  void clearLine(size_t line);
+
+  void clearAll();
 
   void adjustForEdit(const TextRange& old_range, const TextPosition& new_end);
 
  private:
-  void ensureLineCapacity_(size_t line_count);
+  void rebuildFoldIndices_();
 
-  std::array<Vector<Vector<StyleSpan>>, kSpanLayerCount> m_layer_spans_;
-  Vector<Vector<InlayHint>> m_inlay_hints_;
-  Vector<Vector<PhantomText>> m_phantom_texts_;
-  HashMap<size_t, Vector<GutterIcon>> m_gutter_icons_;
-  HashMap<size_t, Vector<CodeLensItem>> m_codelens_items_;
-  HashMap<size_t, Vector<LinkSpan>> m_links_;
-  Vector<Vector<Diagnostic>> m_diagnostics_;
-  Vector<Vector<DocumentHighlight>> m_document_highlights_;
+  std::array<SparseLineTree<Vector<StyleSpan>>, kSpanLayerCount> m_layer_spans_;
+  SparseLineTree<Vector<InlayHint>> m_inlay_hints_;
+  SparseLineTree<Vector<PhantomText>> m_phantom_texts_;
+  SparseLineTree<Vector<GutterIcon>> m_gutter_icons_;
+  SparseLineTree<Vector<CodeLensItem>> m_codelens_items_;
+  SparseLineTree<Vector<LinkSpan>> m_links_;
+  SparseLineTree<Vector<Diagnostic>> m_diagnostics_;
+  SparseLineTree<Vector<DocumentHighlight>> m_document_highlights_;
 
   Vector<IndentGuide> m_indent_guides_;
   Vector<BracketGuide> m_bracket_guides_;
   Vector<FlowGuide> m_flow_guides_;
   Vector<SeparatorGuide> m_separator_guides_;
+  /// Fold regions kept sorted by (start_line, end_line).
   Vector<FoldRegion> m_fold_regions_;
+  /// Monotonic prefix maximum `max_{j <= i} m_fold_regions_[j].end_line` for O(log F) pruning.
+  Vector<size_t> m_fold_prefix_max_end_;
+  /// Merged, disjoint, sorted hidden intervals `(start_line + 1 .. end_line]` for O(log C) visibility tests.
+  Vector<CollapsedFoldInterval> m_collapsed_intervals_;
+  /// Collapsed region indices sorted by `end_line` for O(log F) fold-tail projection lookup.
+  Vector<std::pair<size_t, size_t>> m_collapsed_by_end_;
 
   static const Vector<StyleSpan> kEmptySpans;
   static const Vector<InlayHint> kEmptyInlayHints;

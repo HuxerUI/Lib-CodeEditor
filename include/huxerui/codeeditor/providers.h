@@ -125,16 +125,17 @@ struct DecorationContext {
   std::optional<LanguageConfiguration> language_configuration;
   /// Application data at request creation.
   EditorMetadata editor_metadata;
-  /// Owned, immutable UTF-8 text for this revision. It may be read on a worker thread.
-  std::shared_ptr<const std::string> document_text;
+  /// Immutable, thread-safe document snapshot for this revision (O(1) capture).
+  /// It may be read on a worker thread without blocking UI-thread edits.
+  DocumentSnapshot document;
   /// Identifier that changes when the session loads a document.
   std::uint64_t document_generation = 0;
   /// Whether the viewport has settled after scrolling or interaction.
   bool viewport_settled = true;
-  /// Revision at the start of text_changes. Use document_text to rebuild when
+  /// Revision at the start of text_changes. Use document to rebuild when
   /// the provider's prior analysis has a different revision or generation.
   std::uint64_t previous_text_revision = 0;
-  /// Revision represented by document_text.
+  /// Revision represented by document.
   std::uint64_t text_revision = 0;
 };
 

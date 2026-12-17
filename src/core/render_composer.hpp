@@ -11,7 +11,7 @@ namespace huxerui::codeeditor {
   class EditorInteraction;
 
   struct RenderModelInput {
-    DocumentStorage& document;
+    CoreDocument& document;
     const CaretState& caret;
     HitTarget active_hit_target;
     const Vector<SearchMatch>& search_matches;

@@ -51,10 +51,10 @@ namespace huxerui::codeeditor {
     TextRange selection_before;
     TextRange selection_after;
 
-    float scroll_x_before{0};
-    float scroll_y_before{0};
-    float scroll_x_after{0};
-    float scroll_y_after{0};
+    double scroll_x_before{0};
+    double scroll_y_before{0};
+    double scroll_x_after{0};
+    double scroll_y_after{0};
     float scale_before{1};
     float scale_after{1};
 
@@ -117,7 +117,7 @@ namespace huxerui::codeeditor {
 
     /// Load text content
     /// @param document Document instance
-    EditorActionResult loadDocument(const SharedPtr<DocumentStorage>& document);
+    EditorActionResult loadDocument(const SharedPtr<CoreDocument>& document);
     /// Set editor viewport size
     /// @param viewport Viewport area
     EditorActionResult setViewport(const Size& viewport);
@@ -434,13 +434,13 @@ namespace huxerui::codeeditor {
     EditorActionResult computeDiff(const U8String& original_text, const InlineDiffOptions& options = {});
 
     /// Install a precomputed diff presentation (used for async recomputation and SideBySide panes).
-    EditorActionResult setDiffPresentation(EditorDiffPresentation presentation);
+    EditorActionResult setDiffPresentation(DiffPresentation presentation);
 
     /// Clear any active diff highlights, removed-line rows, spacers, and collapsed regions.
     EditorActionResult clearDiff();
 
     /// Read the active internal diff presentation, or nullptr when inactive.
-    const EditorDiffPresentation* getDiffPresentation() const;
+    const DiffPresentation* getDiffPresentation() const;
 
     /// Query the vertical band [top_y, bottom_y] of a logical line range in document or viewport coordinates.
     LineVerticalRange getLineBandRange(size_t start_line, size_t line_count, bool viewport_space = false);
@@ -508,7 +508,7 @@ namespace huxerui::codeeditor {
     /// Manually set editor scroll offset
     /// @param scroll_x Horizontal scroll offset
     /// @param scroll_y Vertical scroll offset
-    EditorActionResult setScroll(float scroll_x, float scroll_y);
+    EditorActionResult setScroll(double scroll_x, double scroll_y);
 
     /// Get screen-space rectangle for any text position (for floating panel placement)
     /// @param position Text position (line, column)
@@ -699,8 +699,8 @@ namespace huxerui::codeeditor {
 
     struct ActionSnapshot {
       CaretState caret;
-      float scroll_x{0};
-      float scroll_y{0};
+      double scroll_x{0};
+      double scroll_y{0};
       float scale{1};
       PointerCursorType pointer_cursor_type{PointerCursorType::TEXT};
       HitTarget active_hit_target;
@@ -716,7 +716,7 @@ namespace huxerui::codeeditor {
     CoreOptions m_options_;
     CoreSettings m_settings_;
     TextStyleRegistry m_text_styles_;
-    SharedPtr<DocumentStorage> m_document_;
+    SharedPtr<CoreDocument> m_document_;
     UniquePtr<TextLayout> m_text_layout_;
     UniquePtr<EditorInteraction> m_interaction_;
     UniquePtr<RenderModelComposer> m_render_model_composer_;
@@ -759,7 +759,7 @@ namespace huxerui::codeeditor {
     Vector<SearchMatch> m_search_matches_;
     Vector<Vector<uint32_t>> m_search_match_indices_by_line_;
     SharedPtr<SearchResult> m_pending_search_result_;
-    EditorDiffPresentation m_diff_state_;
+    DiffPresentation m_diff_state_;
     SharedPtr<const SearchState> m_published_search_state_{makeShared<const SearchState>(SearchState{})};
 
     /// Hovered clickable hit target for interactive runs such as CodeLens and Link.
@@ -885,7 +885,7 @@ namespace huxerui::codeeditor {
     bool toggleFoldAtInternal(size_t line);
     void foldAllInternal();
     void unfoldAllInternal();
-    /// Sync fold state in Decorations to each LogicalLine.is_fold_hidden
+    /// Sync fold visibility state in Decorations to TextLayout's LineHeightTree.
     void syncFoldState();
 
     /// Auto unfold when edit range overlaps folded region

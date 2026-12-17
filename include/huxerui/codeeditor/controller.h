@@ -171,7 +171,7 @@ class EditorController {
   /// @param x Horizontal offset in logical layout units.
   /// @param y Vertical offset in logical layout units.
   /// @throws std::invalid_argument If either offset is nonfinite.
-  bool SetScroll(float x, float y) const;
+  bool SetScroll(double x, double y) const;
 
   /// @brief Returns a snapshot of scroll offsets and bounds, or an empty value outside the mounted session.
   std::optional<ScrollMetrics> GetScrollMetrics() const;

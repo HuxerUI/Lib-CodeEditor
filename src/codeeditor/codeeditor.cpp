@@ -48,14 +48,13 @@ namespace huxerui::codeeditor {
 namespace detail {
 
 struct DocumentAccess {
-  static const std::shared_ptr<DocumentStorage>& Core(const Document& document) { return document.core_; }
+  static const std::shared_ptr<CoreDocument>& Core(const Document& document) { return document.core_; }
 };
 
 }  // namespace detail
 
 namespace {
 
-namespace se = huxerui::codeeditor;
 using namespace huxerui;
 
 #if defined(_WIN32) || (defined(__APPLE__) && TARGET_OS_OSX) || (defined(__linux__) && !defined(__ANDROID__))
@@ -98,14 +97,14 @@ Color Argb(int32_t argb) {
 }
 
 TextStyle MakeTextStyle(int32_t font_style, int32_t argb_color, Font font) {
-  if ((font_style & se::FONT_STYLE_BOLD) != 0) {
+  if ((font_style & FONT_STYLE_BOLD) != 0) {
     font = font.WithWeight(FontWeight::Bold);
   }
-  if ((font_style & se::FONT_STYLE_ITALIC) != 0) {
+  if ((font_style & FONT_STYLE_ITALIC) != 0) {
     font = font.WithSlant(FontSlant::Italic);
   }
   TextDecoration decoration = TextDecoration::None;
-  if ((font_style & se::FONT_STYLE_STRIKETHROUGH) != 0) {
+  if ((font_style & FONT_STYLE_STRIKETHROUGH) != 0) {
     decoration = TextDecoration::StrikeThrough;
   }
   return TextStyle{font, Argb(argb_color), decoration};
@@ -169,58 +168,58 @@ private:
 
 namespace {
 
-se::KeyModifier ToModifiers(const KeyModifiers& modifiers) {
+KeyModifier ToModifiers(const KeyModifiers& modifiers) {
   int value = 0;
   if (modifiers.shift) {
-    value |= static_cast<int>(se::KeyModifier::SHIFT);
+    value |= static_cast<int>(KeyModifier::SHIFT);
   }
   if (modifiers.control) {
-    value |= static_cast<int>(se::KeyModifier::CTRL);
+    value |= static_cast<int>(KeyModifier::CTRL);
   }
   if (modifiers.alt) {
-    value |= static_cast<int>(se::KeyModifier::ALT);
+    value |= static_cast<int>(KeyModifier::ALT);
   }
   if (modifiers.meta) {
-    value |= static_cast<int>(se::KeyModifier::META);
+    value |= static_cast<int>(KeyModifier::META);
   }
-  return static_cast<se::KeyModifier>(value);
+  return static_cast<KeyModifier>(value);
 }
 
-se::KeyCode ToKeyCode(Key key) {
+KeyCode ToKeyCode(Key key) {
   if (key >= Key::A && key <= Key::Z) {
-    return static_cast<se::KeyCode>(static_cast<int>(se::KeyCode::A) + (static_cast<int>(key) - static_cast<int>(Key::A)));
+    return static_cast<KeyCode>(static_cast<int>(KeyCode::A) + (static_cast<int>(key) - static_cast<int>(Key::A)));
   }
   switch (key) {
   case Key::Backspace:
-    return se::KeyCode::BACKSPACE;
+    return KeyCode::BACKSPACE;
   case Key::Tab:
-    return se::KeyCode::TAB;
+    return KeyCode::TAB;
   case Key::Enter:
-    return se::KeyCode::ENTER;
+    return KeyCode::ENTER;
   case Key::Escape:
-    return se::KeyCode::ESCAPE;
+    return KeyCode::ESCAPE;
   case Key::Space:
-    return se::KeyCode::SPACE;
+    return KeyCode::SPACE;
   case Key::Delete:
-    return se::KeyCode::DELETE_KEY;
+    return KeyCode::DELETE_KEY;
   case Key::ArrowLeft:
-    return se::KeyCode::LEFT;
+    return KeyCode::LEFT;
   case Key::ArrowRight:
-    return se::KeyCode::RIGHT;
+    return KeyCode::RIGHT;
   case Key::ArrowUp:
-    return se::KeyCode::UP;
+    return KeyCode::UP;
   case Key::ArrowDown:
-    return se::KeyCode::DOWN;
+    return KeyCode::DOWN;
   case Key::Home:
-    return se::KeyCode::HOME;
+    return KeyCode::HOME;
   case Key::End:
-    return se::KeyCode::END;
+    return KeyCode::END;
   case Key::PageUp:
-    return se::KeyCode::PAGE_UP;
+    return KeyCode::PAGE_UP;
   case Key::PageDown:
-    return se::KeyCode::PAGE_DOWN;
+    return KeyCode::PAGE_DOWN;
   default:
-    return se::KeyCode::NONE;
+    return KeyCode::NONE;
   }
 }
 
@@ -228,31 +227,31 @@ CoreKeyEvent ToKeyEvent(const KeyEvent& event) {
   return {ToKeyCode(event.key), event.text, ToModifiers(event.modifiers)};
 }
 
-se::GestureEvent ToGestureEvent(const PointerEvent& event) {
-  se::GestureEvent out;
-  out.points.push_back(se::PointF{event.position.x, event.position.y});
+GestureEvent ToGestureEvent(const PointerEvent& event) {
+  GestureEvent out;
+  out.points.push_back(PointF{event.position.x, event.position.y});
   out.modifiers = ToModifiers(event.modifiers);
   const bool mouse = event.device_kind == PointerDeviceKind::Mouse || event.device_kind == PointerDeviceKind::Pen;
   switch (event.type) {
   case PointerEventType::Down:
-    out.type = mouse ? se::EventType::MOUSE_DOWN : se::EventType::TOUCH_DOWN;
+    out.type = mouse ? EventType::MOUSE_DOWN : EventType::TOUCH_DOWN;
     break;
   case PointerEventType::Move:
-    out.type = mouse ? se::EventType::MOUSE_MOVE : se::EventType::TOUCH_MOVE;
+    out.type = mouse ? EventType::MOUSE_MOVE : EventType::TOUCH_MOVE;
     break;
   case PointerEventType::Up:
-    out.type = mouse ? se::EventType::MOUSE_UP : se::EventType::TOUCH_UP;
+    out.type = mouse ? EventType::MOUSE_UP : EventType::TOUCH_UP;
     break;
   case PointerEventType::Cancel:
-    out.type = se::EventType::TOUCH_CANCEL;
+    out.type = EventType::TOUCH_CANCEL;
     break;
   }
   return out;
 }
 
-se::GestureEvent ToWheelGestureEvent(const ScrollInputEvent& event) {
-  se::GestureEvent out;
-  out.type = se::EventType::MOUSE_WHEEL;
+GestureEvent ToWheelGestureEvent(const ScrollInputEvent& event) {
+  GestureEvent out;
+  out.type = EventType::MOUSE_WHEEL;
   out.wheel_delta_x = -event.delta_x;
   out.wheel_delta_y = -event.delta_y;
   return out;
@@ -356,11 +355,11 @@ CompletionText FitCompletionText(TextMeasurer& measurer, std::string_view text, 
   if (ellipsis_width > limit) return {};
   CompletionText fitted{std::string(ellipsis), ellipsis_width};
 
-  se::U16String source;
-  se::StrUtil::convertUTF8ToUTF16(std::string(text), source);
+  U16String source;
+  StrUtil::convertUTF8ToUTF16(std::string(text), source);
   std::vector<std::size_t> boundaries;
   for (std::size_t column = 0; column < source.size();) {
-    column = se::UnicodeUtil::nextGraphemeBoundaryColumn(source, column);
+    column = UnicodeUtil::nextGraphemeBoundaryColumn(source, column);
     boundaries.push_back(column);
   }
   std::size_t first = 0;
@@ -467,8 +466,8 @@ View CompletionPopupView(CompletionPopupContent content) {
 }
 
 // Converts "(){}[]" style pair strings into the core's bracket pair list.
-std::vector<se::BracketPair> MakeBracketPairs(const std::vector<std::pair<char32_t, char32_t>>& pairs) {
-  std::vector<se::BracketPair> result;
+std::vector<BracketPair> MakeBracketPairs(const std::vector<std::pair<char32_t, char32_t>>& pairs) {
+  std::vector<BracketPair> result;
   result.reserve(pairs.size());
   for (const auto& [open, close] : pairs) {
     result.push_back({open, close});
@@ -476,8 +475,8 @@ std::vector<se::BracketPair> MakeBracketPairs(const std::vector<std::pair<char32
   return result;
 }
 
-se::CoreRenderStyles MakeRenderStyles(const EditorTheme& theme) {
-  se::CoreRenderStyles styles;
+CoreRenderStyles MakeRenderStyles(const EditorTheme& theme) {
+  CoreRenderStyles styles;
   styles.text_foreground = ToArgb(theme.text_color);
   styles.link_foreground = ToArgb(theme.link_color);
   styles.active_link_foreground = ToArgb(theme.link_active_color);
@@ -503,18 +502,18 @@ se::CoreRenderStyles MakeRenderStyles(const EditorTheme& theme) {
   styles.linked_editing_active.border_color = ToArgb(theme.linked_editing_active_color);
   styles.linked_editing_inactive.border_color = ToArgb(theme.linked_editing_inactive_color);
   styles.ime_composition.underline_color = ToArgb(theme.composition_underline_color);
-  styles.ime_composition.underline_style = se::RangeEffectUnderlineStyle::SOLID;
+  styles.ime_composition.underline_style = RangeEffectUnderlineStyle::SOLID;
   styles.document_highlight_text.background_color = ToArgb(theme.document_highlight_text_bg_color);
   styles.document_highlight_read.background_color = ToArgb(theme.document_highlight_read_bg_color);
   styles.document_highlight_write.background_color = ToArgb(theme.document_highlight_write_bg_color);
   styles.diagnostic_error.underline_color = ToArgb(theme.diagnostic_error_color);
-  styles.diagnostic_error.underline_style = se::RangeEffectUnderlineStyle::WAVY;
+  styles.diagnostic_error.underline_style = RangeEffectUnderlineStyle::WAVY;
   styles.diagnostic_warning.underline_color = ToArgb(theme.diagnostic_warning_color);
-  styles.diagnostic_warning.underline_style = se::RangeEffectUnderlineStyle::WAVY;
+  styles.diagnostic_warning.underline_style = RangeEffectUnderlineStyle::WAVY;
   styles.diagnostic_info.underline_color = ToArgb(theme.diagnostic_info_color);
-  styles.diagnostic_info.underline_style = se::RangeEffectUnderlineStyle::WAVY;
+  styles.diagnostic_info.underline_style = RangeEffectUnderlineStyle::WAVY;
   styles.diagnostic_hint.underline_color = ToArgb(theme.diagnostic_hint_color);
-  styles.diagnostic_hint.underline_style = se::RangeEffectUnderlineStyle::DASHED;
+  styles.diagnostic_hint.underline_style = RangeEffectUnderlineStyle::DASHED;
   styles.diff_added_word.background_color = ToArgb(theme.diff_added_word_background);
   styles.diff_removed_word.background_color = ToArgb(theme.diff_removed_word_background);
   styles.diff_modified_word.background_color = ToArgb(theme.diff_modified_word_background);
@@ -546,7 +545,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
                std::function<Point(Point)> local_to_window, std::function<std::optional<Point>(Point)> window_to_local)
       : text_measurer_(std::make_shared<HuxeruiTextMeasurer>(
             measurer, options.settings.editor_text_size, options.settings.font_family)),
-        core_(std::make_shared<se::EditorCore>(text_measurer_, options.core_options)),
+        core_(std::make_shared<EditorCore>(text_measurer_, options.core_options)),
         document_handle_(ResolveDocument(options)),
         document_(detail::DocumentAccess::Core(document_handle_)),
         measurer_(measurer), tasks_(std::move(tasks)), menu_(std::move(menu)),
@@ -640,7 +639,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     window_to_local_ = {};
   }
 
-  se::EditorCore& Core() { return *core_; }
+  EditorCore& Core() { return *core_; }
   const Document& CurrentDocument() const { return document_handle_; }
   const EditorSettings& Settings() const { return settings_; }
   const EditorTheme& Theme() const { return theme_; }
@@ -648,6 +647,97 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
   const std::optional<LanguageConfiguration>& Language() const { return language_; }
   const EditorMetadata& Metadata() const { return metadata_; }
   std::shared_ptr<detail::TextInputBridge> TextInput() const { return text_input_; }
+
+  // Builds the accessibility semantic value with O(viewport) cost on large files:
+  // - Small documents (<= 16 KB) expose full text for standard text-field accessibility & UI tests.
+  // - Large documents (> 16 KB) expose only the visible line window (or +-20 lines around caret
+  //   before first layout), capped at 8 KB total and 512 columns per line, cached by (doc, edit, range).
+  const std::string& BuildSemanticText() const {
+    static constexpr std::size_t kSemanticsFullTextByteLimit = 16 * 1024;
+    static constexpr std::size_t kSemanticsWindowMaxBytes = 8 * 1024;
+    static constexpr std::size_t kSemanticsMaxLineColumns = 512;
+    static constexpr std::size_t kSemanticsFallbackRadius = 20;
+
+    if (!document_) {
+      cached_semantics_text_.clear();
+      return cached_semantics_text_;
+    }
+
+    const std::size_t total_bytes = document_->getByteLength();
+    if (total_bytes <= kSemanticsFullTextByteLimit) {
+      if (cached_semantics_doc_gen_ == document_generation_ &&
+          cached_semantics_edit_gen_ == edit_generation_ &&
+          cached_semantics_full_) {
+        return cached_semantics_text_;
+      }
+      cached_semantics_text_ = document_->getU8Text();
+      cached_semantics_doc_gen_ = document_generation_;
+      cached_semantics_edit_gen_ = edit_generation_;
+      cached_semantics_full_ = true;
+      cached_semantics_start_ = 0;
+      cached_semantics_end_ = 0;
+      return cached_semantics_text_;
+    }
+
+    const std::size_t line_count = document_->getLineCount();
+    if (line_count == 0) {
+      cached_semantics_text_.clear();
+      return cached_semantics_text_;
+    }
+
+    const IntRange visible = core_->getVisibleLineRange();
+    const auto metrics = core_->getScrollMetrics();
+    std::size_t start_line = 0;
+    std::size_t end_line = 0;
+    if (visible.isEmpty() || metrics.viewport_size.height <= 0.0F) {
+      const std::size_t cursor_line = std::min(core_->getCursorPosition().line, line_count - 1);
+      start_line = cursor_line > kSemanticsFallbackRadius ? cursor_line - kSemanticsFallbackRadius : 0;
+      end_line = std::min(line_count - 1, cursor_line + kSemanticsFallbackRadius);
+    } else {
+      start_line = std::min<std::size_t>(static_cast<std::size_t>(std::max<std::int32_t>(0, visible.start)),
+                                         line_count - 1);
+      end_line = std::min<std::size_t>(static_cast<std::size_t>(std::max<std::int32_t>(visible.start, visible.end)),
+                                       line_count - 1);
+    }
+
+    if (cached_semantics_doc_gen_ == document_generation_ &&
+        cached_semantics_edit_gen_ == edit_generation_ &&
+        !cached_semantics_full_ &&
+        cached_semantics_start_ == start_line &&
+        cached_semantics_end_ == end_line) {
+      return cached_semantics_text_;
+    }
+
+    std::string out;
+    out.reserve(std::min<std::size_t>(kSemanticsWindowMaxBytes, (end_line - start_line + 1) * 64));
+    for (std::size_t line = start_line; line <= end_line && out.size() < kSemanticsWindowMaxBytes; ++line) {
+      if (line > start_line) {
+        if (out.size() + 1 > kSemanticsWindowMaxBytes) break;
+        out.push_back('\n');
+      }
+      const std::string slice = document_->getLineSliceU8(line, 0, kSemanticsMaxLineColumns);
+      const std::size_t rem = kSemanticsWindowMaxBytes - out.size();
+      if (slice.size() <= rem) {
+        out.append(slice);
+      } else {
+        // Back off past any UTF-8 continuation bytes (10xxxxxx) so truncation never splits a codepoint.
+        std::size_t cut = rem;
+        while (cut > 0 && (static_cast<unsigned char>(slice[cut]) & 0xC0U) == 0x80U) {
+          --cut;
+        }
+        out.append(slice, 0, cut);
+        break;
+      }
+    }
+
+    cached_semantics_text_ = std::move(out);
+    cached_semantics_doc_gen_ = document_generation_;
+    cached_semantics_edit_gen_ = edit_generation_;
+    cached_semantics_full_ = false;
+    cached_semantics_start_ = start_line;
+    cached_semantics_end_ = end_line;
+    return cached_semantics_text_;
+  }
 
   bool LoadDocument(Document document) {
     if (!detail::DocumentAccess::Core(document)) return false;
@@ -659,7 +749,8 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     ++document_generation_;
     previous_requested_revision_ = edit_generation_;
     pending_changes_.clear();
-    snapshot_.reset();
+    cached_semantics_text_.clear();
+    cached_semantics_doc_gen_ = 0;
     document_handle_ = std::move(document);
     document_ = detail::DocumentAccess::Core(document_handle_);
     // A new client gives pending platform callbacks a stale session ID.
@@ -728,7 +819,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     if (initial || next.max_gutter_icons != previous.max_gutter_icons) Dispatch(core_->setMaxGutterIcons(next.max_gutter_icons));
     if (initial || (kSelectionHandlesEnabled && next.handles != previous.handles)) {
       // The core includes both edges in hit tests, so invert the horizontal bounds for an empty hit area.
-      constexpr se::HandleHitArea empty_hit_area{.left = 1.0F};
+      constexpr HandleHitArea empty_hit_area{.left = 1.0F};
       constexpr HandleConfig disabled_handles{.start_hit_area = empty_hit_area, .end_hit_area = empty_hit_area};
       Dispatch(core_->setHandleConfig(kSelectionHandlesEnabled ? next.handles : disabled_handles));
     }
@@ -742,7 +833,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
 
   bool SetKeyMap(EditorKeyMap key_map) {
     key_map_ = std::move(key_map);
-    se::KeyMap core_key_map;
+    codeeditor::KeyMap core_key_map;
     for (const auto& binding : key_map_.Bindings()) core_key_map.addBinding(binding);
     Dispatch(core_->setKeyMap(std::move(core_key_map)));
     return true;
@@ -782,7 +873,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
 
   void ApplyInlineDiffResult(DiffResult result) {
     if (!diff_original_ || !document_) return;
-    EditorDiffPresentation pres = buildUnifiedDiffPresentation(
+    DiffPresentation pres = buildUnifiedDiffPresentation(
         result, diff_original_lines_, document_->getLineCount(), diff_options_, diff_expanded_regions_);
     Dispatch(core_->setDiffPresentation(std::move(pres)));
     if (result.hunks.empty()) {
@@ -804,7 +895,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
 
   static Task<void> ComputeInlineDiffAsync(std::weak_ptr<EditorSession> weak,
                                            std::string original,
-                                           std::string modified,
+                                           DocumentSnapshot modified_snapshot,
                                            DiffCompareOptions options,
                                            std::int32_t debounce_ms,
                                            std::uint64_t diff_generation,
@@ -819,8 +910,8 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
       co_return;
     }
     DiffResult computed = co_await RunWorker(
-        [orig = std::move(original), mod = std::move(modified), opts = options]() {
-          return ComputeDiff(orig, mod, opts);
+        [orig = std::move(original), mod_snap = std::move(modified_snapshot), opts = options]() {
+          return ComputeDiff(orig, mod_snap.GetText(), opts);
         });
     const auto editor = weak.lock();
     if (!editor || !editor->active_ || editor->diff_generation_ != diff_generation ||
@@ -840,10 +931,11 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     CancelPendingDiff();
     const std::uint64_t generation = diff_generation_;
     diff_task_ = tasks_.Launch([weak = weak_from_this(), original = *diff_original_,
-                                modified = document_->getU8Text(), options = diff_options_.compare,
+                                modified_snapshot = document_handle_.CreateSnapshot(),
+                                options = diff_options_.compare,
                                 debounce_ms = diff_options_.recompute_debounce_ms, generation,
                                 doc_gen = document_generation_, edit_gen = edit_generation_]() {
-      return ComputeInlineDiffAsync(weak, std::move(original), std::move(modified), options, debounce_ms,
+      return ComputeInlineDiffAsync(weak, std::move(original), std::move(modified_snapshot), options, debounce_ms,
                                     generation, doc_gen, edit_gen);
     });
   }
@@ -872,13 +964,13 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
   }
 
   std::optional<DiffResult> GetDiffResult() const {
-    const EditorDiffPresentation* pres = core_->getDiffPresentation();
+    const DiffPresentation* pres = core_->getDiffPresentation();
     if (!pres) return std::nullopt;
     return pres->diff_result;
   }
 
   bool GoToDiffHunk(std::size_t hunk_index) {
-    const EditorDiffPresentation* pres = core_->getDiffPresentation();
+    const DiffPresentation* pres = core_->getDiffPresentation();
     if (!pres || hunk_index >= pres->diff_result.hunks.size()) return false;
     const DiffHunk& hunk = pres->diff_result.hunks[hunk_index];
     const std::size_t total = document_ ? document_->getLineCount() : 0;
@@ -890,7 +982,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
   }
 
   bool GoToNextDiffHunk(bool wrap) {
-    const EditorDiffPresentation* pres = core_->getDiffPresentation();
+    const DiffPresentation* pres = core_->getDiffPresentation();
     if (!pres || pres->diff_result.hunks.empty()) return false;
     const std::size_t caret_line = core_->getCursorPosition().line;
     std::optional<std::size_t> next;
@@ -907,7 +999,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
   }
 
   bool GoToPreviousDiffHunk(bool wrap) {
-    const EditorDiffPresentation* pres = core_->getDiffPresentation();
+    const DiffPresentation* pres = core_->getDiffPresentation();
     if (!pres || pres->diff_result.hunks.empty()) return false;
     const std::size_t caret_line = core_->getCursorPosition().line;
     std::optional<std::size_t> prev;
@@ -925,7 +1017,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
 
   bool RevertDiffHunk(std::size_t hunk_index) {
     if (settings_.read_only || !document_) return false;
-    const EditorDiffPresentation* pres = core_->getDiffPresentation();
+    const DiffPresentation* pres = core_->getDiffPresentation();
     if (!pres || hunk_index >= pres->diff_result.hunks.size()) return false;
     const DiffHunk hunk = pres->diff_result.hunks[hunk_index];
     Vector<U8String> replacement;
@@ -948,7 +1040,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
   bool ExpandDiffUnchangedRegion(std::size_t region_id) {
     if (!diff_original_) return false;
     if (!diff_expanded_regions_.insert(region_id).second) return false;
-    const EditorDiffPresentation* pres = core_->getDiffPresentation();
+    const DiffPresentation* pres = core_->getDiffPresentation();
     if (!pres) return false;
     ApplyInlineDiffResult(pres->diff_result);
     return true;
@@ -958,7 +1050,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     if (!diff_original_) return false;
     diff_options_.collapse_unchanged_regions = true;
     diff_expanded_regions_.clear();
-    const EditorDiffPresentation* pres = core_->getDiffPresentation();
+    const DiffPresentation* pres = core_->getDiffPresentation();
     if (!pres) return false;
     ApplyInlineDiffResult(pres->diff_result);
     return true;
@@ -966,7 +1058,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
 
   bool ExpandAllDiffUnchangedRegions() {
     if (!diff_original_) return false;
-    const EditorDiffPresentation* pres = core_->getDiffPresentation();
+    const DiffPresentation* pres = core_->getDiffPresentation();
     if (!pres) return false;
     const auto regions = pres->diff_result.ComputeUnchangedRegions(
         diff_options_.unchanged_context_lines, diff_options_.min_collapse_lines);
@@ -977,7 +1069,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     return true;
   }
 
-  bool SetExternalDiffPresentation(EditorDiffPresentation presentation) {
+  bool SetExternalDiffPresentation(DiffPresentation presentation) {
     CancelPendingDiff();
     diff_original_.reset();
     diff_original_lines_.clear();
@@ -995,7 +1087,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     return core_->getLineBandRange(start_line, line_count, viewport_space);
   }
 
-  bool SetScrollSilent(float scroll_x, float scroll_y) {
+  bool SetScrollSilent(double scroll_x, double scroll_y) {
     if (!std::isfinite(scroll_x) || !std::isfinite(scroll_y)) return false;
     const bool prev = std::exchange(suppress_scroll_event_, true);
     const bool ok = Dispatch(core_->setScroll(scroll_x, scroll_y));
@@ -1022,18 +1114,15 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
   HashMap<size_t, Vector<StyleSpan>> ExtractSyntaxSpans() const {
     HashMap<size_t, Vector<StyleSpan>> out;
     if (!document_) return out;
-    const auto& decorations = document_->getDecorations();
-    const size_t count = document_->getLineCount();
-    for (size_t line = 0; line < count; ++line) {
-      const auto& spans = decorations.getLineSpans(line, SpanLayer::SYNTAX);
+    document_->getDecorations().forEachLayerSpan(SpanLayer::SYNTAX, [&](size_t line, const Vector<StyleSpan>& spans) {
       if (!spans.empty()) {
         out.emplace(line, spans);
       }
-    }
+    });
     return out;
   }
 
-  bool Dispatch(const se::EditorActionResult& result) {
+  bool Dispatch(const EditorActionResult& result) {
     text_input_->OnAction(result);
     if (result.needs_redraw) {
       model_dirty_ = true;
@@ -1054,13 +1143,12 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     }
     if (result.pointer_cursor_changed && set_cursor_) {
       const auto cursor = result.pointer_cursor_after;
-      set_cursor_(cursor == se::PointerCursorType::HAND ? PointerCursorKind::Hand :
-                  cursor == se::PointerCursorType::TEXT ? PointerCursorKind::Text : PointerCursorKind::Default);
+      set_cursor_(cursor == PointerCursorType::HAND ? PointerCursorKind::Hand :
+                  cursor == PointerCursorType::TEXT ? PointerCursorKind::Text : PointerCursorKind::Default);
     }
     const bool edited = !result.text_changes.empty();
     if (edited) {
       ++edit_generation_;
-      snapshot_.reset();
       pending_changes_.insert(pending_changes_.end(), result.text_changes.begin(), result.text_changes.end());
       if (invalidate_semantics_) invalidate_semantics_();
     }
@@ -1109,8 +1197,8 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
   void HandleContextMenu(Point window_position) {
     const auto point = window_to_local_(window_position);
     if (!point) return;
-    se::GestureEvent event;
-    event.type = se::EventType::MOUSE_RIGHT_DOWN;
+    GestureEvent event;
+    event.type = EventType::MOUSE_RIGHT_DOWN;
     event.modifiers = modifiers_;
     event.points.push_back({point->x, point->y});
     Dispatch(core_->handleGestureEvent(event));
@@ -1118,8 +1206,8 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
 
   void Hover(const HoverEvent& event) {
     if (mouse_pointer_active_) return;
-    se::GestureEvent gesture;
-    gesture.type = se::EventType::MOUSE_MOVE;
+    GestureEvent gesture;
+    gesture.type = EventType::MOUSE_MOVE;
     gesture.modifiers = modifiers_;
     const Point point = event.type == HoverEventType::Leave ? Point{-1.0F, -1.0F} : event.position;
     gesture.points.push_back({point.x, point.y});
@@ -1249,11 +1337,11 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     const auto gesture = last_pointer_touch_ ? TouchGesture(event) : ToGestureEvent(event);
     const auto result = core_->handleGestureEvent(gesture);
     Dispatch(result);
-    if (last_pointer_touch_ && !settings_.read_only && result.hit_target.type == se::HitTargetType::NONE &&
-        (result.gesture_type == se::GestureType::TAP || result.gesture_type == se::GestureType::DOUBLE_TAP)) {
+    if (last_pointer_touch_ && !settings_.read_only && result.hit_target.type == HitTargetType::NONE &&
+        (result.gesture_type == GestureType::TAP || result.gesture_type == GestureType::DOUBLE_TAP)) {
       show_keyboard_();
     }
-    return result.handled || result.needs_redraw || result.gesture_type != se::GestureType::UNDEFINED;
+    return result.handled || result.needs_redraw || result.gesture_type != GestureType::UNDEFINED;
   }
 
   void Render(PaintContext& paint, Size size) {
@@ -1441,7 +1529,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
         settings.current_line_render_mode > CurrentLineRenderMode::NONE ||
         settings.render_whitespace < WhitespaceRenderMode::NONE || settings.render_whitespace > WhitespaceRenderMode::ALL ||
         settings.auto_indent_mode < AutoIndentMode::NONE || settings.auto_indent_mode > AutoIndentMode::KEEP_INDENT ||
-        settings.scrollbar.mode > se::ScrollbarMode::NEVER || settings.scrollbar.track_tap_mode > se::ScrollbarTrackTapMode::DISABLED ||
+        settings.scrollbar.mode > ScrollbarMode::NEVER || settings.scrollbar.track_tap_mode > ScrollbarTrackTapMode::DISABLED ||
         !nonnegative(settings.scrollbar.thickness) || !nonnegative(settings.scrollbar.min_thumb) ||
         !nonnegative(settings.scrollbar.thumb_hit_padding) ||
         settings.decoration_scroll_refresh_min_interval_ms < 0 ||
@@ -1457,7 +1545,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     const auto weak = weak_from_this();
     auto input = std::make_shared<detail::TextInputBridge>(
         core_, document_,
-        [weak](const se::EditorActionResult& result) {
+        [weak](const EditorActionResult& result) {
           if (const auto editor = weak.lock()) editor->Dispatch(result);
         },
         [weak](const KeyEvent& event) {
@@ -1507,7 +1595,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     if (std::exchange(document_event_pending_, false)) events_.Emit<EditorEvents::DocumentLoaded>();
   }
 
-  void PublishAction(const se::EditorActionResult& result) {
+  void PublishAction(const EditorActionResult& result) {
     if (!result.text_changes.empty()) {
       events_.Emit<EditorEvents::TextChanged>(TextChangedEvent{result.text_changes, result.text_change_kind, result.source});
     }
@@ -1522,17 +1610,17 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     if (result.scale_changed) events_.Emit<EditorEvents::ScaleChanged>(ScaleChangedEvent{result.scale_after});
     const Point location{result.tap_point.x, result.tap_point.y};
     switch (result.gesture_type) {
-    case se::GestureType::TAP:
+    case GestureType::TAP:
       PublishTap(result.hit_target, location);
       break;
-    case se::GestureType::DOUBLE_TAP:
+    case GestureType::DOUBLE_TAP:
       events_.Emit<EditorEvents::DoubleTapped>(DoubleTapEvent{result.cursor_after, result.has_selection_after, selection, location});
       break;
-    case se::GestureType::LONG_PRESS:
+    case GestureType::LONG_PRESS:
       events_.Emit<EditorEvents::LongPressed>(LongPressEvent{result.cursor_after, location});
       if (context_menu_provider_) ShowContextMenu(result, ContextMenuTriggerKind::LongPress, selection);
       break;
-    case se::GestureType::CONTEXT_MENU:
+    case GestureType::CONTEXT_MENU:
       events_.Emit<EditorEvents::ContextMenu>(ContextMenuEvent{result.cursor_after, location});
       ShowContextMenu(result, ContextMenuTriggerKind::RightClick, selection);
       break;
@@ -1541,7 +1629,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
   }
 
   void PublishTap(const HitTarget& target, Point location) {
-    using Type = se::HitTargetType;
+    using Type = HitTargetType;
     switch (target.type) {
     case Type::FOLD_GUTTER:
     case Type::FOLD_PLACEHOLDER:
@@ -1574,28 +1662,28 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     }
   }
 
-  se::GestureEvent TouchGesture(const PointerEvent& event) {
-    se::GestureEvent gesture;
+  GestureEvent TouchGesture(const PointerEvent& event) {
+    GestureEvent gesture;
     gesture.modifiers = modifiers_;
-    const se::PointF point{event.position.x, event.position.y};
-    auto found = std::ranges::find(active_pointers_, event.pointer_id, &std::pair<std::int64_t, se::PointF>::first);
+    const PointF point{event.position.x, event.position.y};
+    auto found = std::ranges::find(active_pointers_, event.pointer_id, &std::pair<std::int64_t, PointF>::first);
     switch (event.type) {
     case PointerEventType::Down:
-      gesture.type = active_pointers_.empty() ? se::EventType::TOUCH_DOWN : se::EventType::TOUCH_POINTER_DOWN;
+      gesture.type = active_pointers_.empty() ? EventType::TOUCH_DOWN : EventType::TOUCH_POINTER_DOWN;
       if (found == active_pointers_.end()) active_pointers_.emplace_back(event.pointer_id, point);
       else found->second = point;
       break;
     case PointerEventType::Move:
-      gesture.type = se::EventType::TOUCH_MOVE;
+      gesture.type = EventType::TOUCH_MOVE;
       if (found != active_pointers_.end()) found->second = point;
       break;
     case PointerEventType::Up:
       if (found != active_pointers_.end()) active_pointers_.erase(found);
-      gesture.type = active_pointers_.empty() ? se::EventType::TOUCH_UP : se::EventType::TOUCH_POINTER_UP;
+      gesture.type = active_pointers_.empty() ? EventType::TOUCH_UP : EventType::TOUCH_POINTER_UP;
       break;
     case PointerEventType::Cancel:
       active_pointers_.clear();
-      gesture.type = se::EventType::TOUCH_CANCEL;
+      gesture.type = EventType::TOUCH_CANCEL;
       break;
     }
     for (const auto& [id, position] : active_pointers_) gesture.points.push_back(position);
@@ -1618,7 +1706,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     return changed;
   }
 
-  float RunBoundaryX(const se::VisualRun& run, std::size_t line, std::size_t column) {
+  float RunBoundaryX(const VisualRun& run, std::size_t line, std::size_t column) {
     if (column == run.column) return run.x;
     if (column >= run.column + run.length) return run.x + run.width;
     return core_->getPositionScreenRect({line, column}).x;
@@ -1630,10 +1718,10 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     const float line_height = LineHeight(cached_model_);
     const float content_x = cached_model_.split_x;
     for (const auto& row : cached_model_.lines) {
-      if (row.kind != se::VisualLineKind::CONTENT) continue;
+      if (row.kind != VisualLineKind::CONTENT) continue;
       for (const auto& run : row.runs) {
-        if (run.length == 0 || run.source_line == se::kVisualRunNoDocumentLine) continue;
-        const auto line = run.source_line == se::kVisualRunOwnerLine ? row.logical_line : run.source_line;
+        if (run.length == 0 || run.source_line == kVisualRunNoDocumentLine) continue;
+        const auto line = run.source_line == kVisualRunOwnerLine ? row.logical_line : run.source_line;
         if (line < range.start.line || line > range.end.line) continue;
         const auto start = line == range.start.line ? std::max(run.column, range.start.column) : run.column;
         const auto run_end = run.column + run.length;
@@ -1651,19 +1739,19 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     return rects;
   }
 
-  std::optional<std::pair<TextPosition, se::CaretAffinity>> HitTextPosition(Point point) {
+  std::optional<std::pair<TextPosition, CaretAffinity>> HitTextPosition(Point point) {
     const float height = LineHeight(cached_model_);
-    const auto row = std::ranges::find_if(cached_model_.lines, [&](const se::VisualLine& line) {
+    const auto row = std::ranges::find_if(cached_model_.lines, [&](const VisualLine& line) {
       const float y = line.line_number_position.y - font_metrics_.ascent;
       return point.y >= y && point.y < y + height;
     });
     if (row == cached_model_.lines.end()) return std::nullopt;
-    if (row->kind != se::VisualLineKind::CONTENT) return {{row->interaction_position, se::CaretAffinity::DOWNSTREAM}};
+    if (row->kind != VisualLineKind::CONTENT) return {{row->interaction_position, CaretAffinity::DOWNSTREAM}};
     auto last = TextPosition{row->logical_line, 0};
     for (const auto& run : row->runs) {
-      if (run.length == 0 || run.source_line == se::kVisualRunNoDocumentLine) continue;
-      const auto line = run.source_line == se::kVisualRunOwnerLine ? row->logical_line : run.source_line;
-      if (point.x < run.x) return {{TextPosition{line, run.column}, se::CaretAffinity::DOWNSTREAM}};
+      if (run.length == 0 || run.source_line == kVisualRunNoDocumentLine) continue;
+      const auto line = run.source_line == kVisualRunOwnerLine ? row->logical_line : run.source_line;
+      if (point.x < run.x) return {{TextPosition{line, run.column}, CaretAffinity::DOWNSTREAM}};
       if (point.x <= run.x + run.width) {
         const auto& text = document_->getLineU16TextRef(line);
         std::size_t start = run.column;
@@ -1679,12 +1767,12 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
           if (point.x - before < after - point.x) --start;
         }
         if (start < text.size() && text[start] >= 0xDC00 && text[start] <= 0xDFFF && start != 0) --start;
-        const auto affinity = start == run.column + run.length ? se::CaretAffinity::UPSTREAM : se::CaretAffinity::DOWNSTREAM;
+        const auto affinity = start == run.column + run.length ? CaretAffinity::UPSTREAM : CaretAffinity::DOWNSTREAM;
         return {{TextPosition{line, start}, affinity}};
       }
       last = {line, run.column + run.length};
     }
-    return {{last, se::CaretAffinity::UPSTREAM}};
+    return {{last, CaretAffinity::UPSTREAM}};
   }
 
   void CancelDecorations() {
@@ -1722,9 +1810,9 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     const double overscan = static_cast<double>(visible.length()) * settings_.decoration_overscan_viewport_multiplier;
     const auto margin = static_cast<std::int32_t>(std::min<double>(last, std::ceil(overscan)));
     const IntRange requested{visible.start - std::min(margin, visible.start), visible.end + std::min(margin, last - visible.end)};
-    if (!snapshot_) snapshot_ = std::make_shared<const std::string>(document_handle_.GetText());
     const DecorationContext context{visible, requested, count, core_->getCursorPosition(),
-                                    std::exchange(pending_changes_, {}), language_, metadata_, snapshot_,
+                                    std::exchange(pending_changes_, {}), language_, metadata_,
+                                    document_handle_.CreateSnapshot(),
                                     document_generation_, !viewport_in_motion_,
                                     previous_requested_revision_, edit_generation_};
     previous_requested_revision_ = edit_generation_;
@@ -1798,7 +1886,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     InvalidateCompletionPopup();
   }
 
-  void RefreshCompletion(const se::EditorActionResult& result) {
+  void RefreshCompletion(const EditorActionResult& result) {
     if (result.source != EditorActionSource::KEYBOARD && result.source != EditorActionSource::IME) {
       DismissCompletion();
       return;
@@ -1914,7 +2002,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     HideSelectionMenu(SelectionMenuPhase::Hidden);
   }
 
-  void UpdateSelectionMenu(const se::EditorActionResult& result) {
+  void UpdateSelectionMenu(const EditorActionResult& result) {
     if (result.selection_changed && !result.has_selection_after) {
       HideSelectionMenu(SelectionMenuPhase::Hidden);
       return;
@@ -1962,12 +2050,12 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     return true;
   }
 
-  void ShowContextMenu(const se::EditorActionResult& result, ContextMenuTriggerKind kind, std::optional<TextRange> selection) {
+  void ShowContextMenu(const EditorActionResult& result, ContextMenuTriggerKind kind, std::optional<TextRange> selection) {
     HideMenus();
     const auto& hit = result.hit_target;
     const ContextMenuRequest request{kind, result.cursor_after, {result.tap_point.x, result.tap_point.y},
                                      selection.has_value(), selection, hit,
-                                     hit.type == se::HitTargetType::LINK ? core_->getLinkTargetAt(hit.line, hit.column) : std::string{}};
+                                     hit.type == HitTargetType::LINK ? core_->getLinkTargetAt(hit.line, hit.column) : std::string{}};
     const auto sections = context_menu_provider_ ? context_menu_provider_(request) : DefaultContextItems(request);
     std::vector<MenuEntry> entries;
     for (const auto& section : sections) {
@@ -1984,12 +2072,12 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
           } else if (item.id == "copy_link" && editor->clipboard_ && !request.link_target.empty()) {
             editor->clipboard_->WriteText(request.link_target);
           } else if (item.id == "diff_copy_removed_line" && editor->clipboard_) {
-            const EditorDiffPresentation* pres = editor->core_->getDiffPresentation();
+            const DiffPresentation* pres = editor->core_->getDiffPresentation();
             if (pres && request.hit_target.line < pres->original_lines.size()) {
               editor->clipboard_->WriteText(pres->original_lines[request.hit_target.line]);
             }
           } else if (item.id == "diff_copy_removed_block" && editor->clipboard_) {
-            const EditorDiffPresentation* pres = editor->core_->getDiffPresentation();
+            const DiffPresentation* pres = editor->core_->getDiffPresentation();
             if (pres && request.hit_target.column < pres->diff_result.hunks.size()) {
               const auto& range = pres->diff_result.hunks[request.hit_target.column].original_range;
               std::string block;
@@ -2112,11 +2200,11 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     selection_menu_phase_ = SelectionMenuPhase::Visible;
   }
 
-  float LineHeight(const se::EditorRenderModel& model) const {
+  float LineHeight(const EditorRenderModel& model) const {
     return model.cursor.height > 0.0F ? model.cursor.height : font_metrics_.LineHeight();
   }
 
-  void RenderModel(PaintContext& paint, Size size, const se::EditorRenderModel& model) {
+  void RenderModel(PaintContext& paint, Size size, const EditorRenderModel& model) {
     const float width = size.width;
     const float height = size.height;
     const float ascent = font_metrics_.ascent;
@@ -2131,7 +2219,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     }
     for (const auto& line : model.lines) {
       const float row_top = line.line_number_position.y - row_baseline;
-      if (line.kind == se::VisualLineKind::DIFF_SPACER) {
+      if (line.kind == VisualLineKind::DIFF_SPACER) {
         paint.DrawRect(Rect{0.0F, row_top, width, row_height}, theme_.diff_spacer_background);
         if (theme_.diff_spacer_hatch_color.alpha > 0.0F) {
           paint.PushClip(Rect{split_x, row_top, std::max(0.0F, width - split_x), row_height});
@@ -2144,7 +2232,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
         }
         continue;
       }
-      if (line.kind == se::VisualLineKind::DIFF_COLLAPSED) {
+      if (line.kind == VisualLineKind::DIFF_COLLAPSED) {
         paint.DrawRect(Rect{0.0F, row_top, width, row_height}, theme_.diff_collapsed_background);
         paint.DrawLine({0.0F, row_top}, {width, row_top}, theme_.diff_collapsed_border_color, StrokeStyle{1.0F});
         paint.DrawLine({0.0F, row_top + row_height}, {width, row_top + row_height},
@@ -2160,9 +2248,9 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     }
 
     const Rect current_line{0.0F, model.current_line.y, width, row_height};
-    if (model.current_line_render_mode == se::CurrentLineRenderMode::BACKGROUND) {
+    if (model.current_line_render_mode == CurrentLineRenderMode::BACKGROUND) {
       paint.DrawRect(current_line, theme_.current_line_color);
-    } else if (model.current_line_render_mode == se::CurrentLineRenderMode::BORDER) {
+    } else if (model.current_line_render_mode == CurrentLineRenderMode::BORDER) {
       Color color = theme_.current_line_color == Color::Transparent() ? theme_.line_number_color : theme_.current_line_color;
       color.alpha = std::max(color.alpha, 160.0F / 255.0F);
       paint.DrawBorder(current_line, color, StrokeStyle{1.0F});
@@ -2172,8 +2260,8 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     }
 
     const Font content_font = ContentFont();
-    for (const se::VisualLine& line : model.lines) {
-      if (line.kind == se::VisualLineKind::DIFF_SPACER || line.kind == se::VisualLineKind::DIFF_COLLAPSED) {
+    for (const VisualLine& line : model.lines) {
+      if (line.kind == VisualLineKind::DIFF_SPACER || line.kind == VisualLineKind::DIFF_COLLAPSED) {
         continue;
       }
       const Color number_color = (line.owns_gutter_semantics && line.logical_line == model.cursor.text_position.line)
@@ -2227,7 +2315,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
         if (effect.style.background_color != 0) paint.DrawRect(effect.rect, Argb(effect.style.background_color));
       }
       for (const auto& line : model.lines) {
-        if (line.kind == se::VisualLineKind::DIFF_COLLAPSED) {
+        if (line.kind == VisualLineKind::DIFF_COLLAPSED) {
           if (!line.runs.empty() && !line.runs.front().utf8_text.empty()) {
             const auto& run = line.runs.front();
             const float label_x = split_x + std::max(8.0F, (width - split_x - run.width) * 0.5F);
@@ -2244,20 +2332,20 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
       for (const auto& segment : model.guide_segments) DrawGuideSegment(paint, segment);
       for (const auto& effect : model.range_effects) {
         if (effect.style.border_color != 0) {
-          const float stroke_width = effect.kind == se::RangeEffectKind::LINKED_EDITING_ACTIVE ? 2.0F : 1.5F;
+          const float stroke_width = effect.kind == RangeEffectKind::LINKED_EDITING_ACTIVE ? 2.0F : 1.5F;
           paint.DrawBorder(effect.rect, Argb(effect.style.border_color), StrokeStyle{stroke_width});
         }
-        if (effect.style.underline_color != 0 && effect.style.underline_style != se::RangeEffectUnderlineStyle::NONE) {
+        if (effect.style.underline_color != 0 && effect.style.underline_style != RangeEffectUnderlineStyle::NONE) {
           DrawUnderline(paint, effect.rect, effect.style.underline_color, effect.style.underline_style);
         }
       }
       paint.PopClip();
     }
 
-    for (const se::GutterIconRenderItem& icon : model.gutter_icons) {
+    for (const GutterIconRenderItem& icon : model.gutter_icons) {
       DrawGutterIcon(paint, icon);
     }
-    for (const se::FoldMarkerRenderItem& marker : model.fold_markers) {
+    for (const FoldMarkerRenderItem& marker : model.fold_markers) {
       const Color color = marker.logical_line == model.cursor.text_position.line
           ? theme_.current_line_number_color : theme_.line_number_color;
       DrawFoldMarker(paint, marker, color);
@@ -2287,7 +2375,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     }
   }
 
-  void DrawSelectionHandle(PaintContext& paint, const se::SelectionHandle& handle) {
+  void DrawSelectionHandle(PaintContext& paint, const SelectionHandle& handle) {
     // Solid teardrop handle: a triangle tip touching the line bottom flares
     // into a circular bulb below. Use a solid fill.
     const float radius = 10.0F;
@@ -2307,8 +2395,8 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     paint.DrawCircle(Point{cx, bulb_y}, radius, fill);
   }
 
-  void DrawScrollbar(PaintContext& paint, const se::ScrollbarModel& bar,
-                     const Vector<se::ScrollbarMarker>* markers) {
+  void DrawScrollbar(PaintContext& paint, const ScrollbarModel& bar,
+                     const Vector<ScrollbarMarker>* markers) {
     const Rect& thumb = bar.thumb;
     if (thumb.width <= 0.0F || thumb.height <= 0.0F) {
       return;
@@ -2332,16 +2420,16 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
                    CornerRadii(4.0F));
   }
 
-  void DrawRun(PaintContext& paint, const se::VisualRun& run) {
+  void DrawRun(PaintContext& paint, const VisualRun& run) {
     const float ascent = font_metrics_.ascent;
     const float top = run.y - ascent;
     const float height = ascent + font_metrics_.descent;
 
-    if (run.type == se::VisualRunType::INLAY_HINT) {
+    if (run.type == VisualRunType::INLAY_HINT) {
       DrawInlayHint(paint, run);
       return;
     }
-    if (run.type == se::VisualRunType::FOLD_PLACEHOLDER) {
+    if (run.type == VisualRunType::FOLD_PLACEHOLDER) {
       DrawFoldPlaceholder(paint, run, top, height);
       return;
     }
@@ -2350,7 +2438,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     }
     if (run.text.empty()) return;
 
-    if (run.type == se::VisualRunType::WHITESPACE) {
+    if (run.type == VisualRunType::WHITESPACE) {
       const float cell_width = run.width / static_cast<float>(run.text.size());
       const float center_y = top + height * 0.5F;
       const float radius = std::max(1.0F, std::min(cell_width, EffectiveFontSize()) * 0.08F);
@@ -2360,7 +2448,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
       }
       return;
     }
-    if (run.type == se::VisualRunType::TAB) {
+    if (run.type == VisualRunType::TAB) {
       const float center_y = top + height * 0.5F;
       const float padding = std::min(run.width * 0.25F, 8.0F);
       const float left = run.x + padding;
@@ -2374,7 +2462,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
                                    .cap = StrokeCap::Round, .join = StrokeJoin::Round});
       return;
     }
-    if (run.type == se::VisualRunType::NEWLINE) {
+    if (run.type == VisualRunType::NEWLINE) {
       const TextStyle style{ContentFont(), theme_.invisible_character_color, TextDecoration::None};
       paint.DrawTextRun({run.x, top, run.width, height}, {run.x, run.y}, run.utf8_text, style);
       return;
@@ -2386,7 +2474,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     const std::string text_owned = line_break != std::string::npos ? run.utf8_text.substr(0, line_break) : std::string{};
     const std::string& text = line_break != std::string::npos ? text_owned : run.utf8_text;
 
-    if (run.type == se::VisualRunType::PHANTOM_TEXT) {
+    if (run.type == VisualRunType::PHANTOM_TEXT) {
       TextStyle phantom{ContentFont().WithSlant(FontSlant::Italic), theme_.phantom_text_color,
                         TextDecoration::None};
       paint.DrawTextRun(Rect{run.x, top, run.width, height}, Point{run.x, run.y}, text, phantom);
@@ -2395,13 +2483,13 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
 
     const auto style = MakeTextStyle(run.style.font_style, run.style.color, ContentFont());
     paint.DrawTextRun(Rect{run.x, top, run.width, height}, Point{run.x, run.y}, text, style);
-    if (run.active && (run.type == se::VisualRunType::CODELENS || run.type == se::VisualRunType::LINK)) {
+    if (run.active && (run.type == VisualRunType::CODELENS || run.type == VisualRunType::LINK)) {
       const float underline_y = run.y + 1.0F;
       paint.DrawLine({run.x, underline_y}, {run.x + run.width, underline_y}, Argb(run.style.color), StrokeStyle{1.0F});
     }
   }
 
-  void DrawInlayHint(PaintContext& paint, const se::VisualRun& run) {
+  void DrawInlayHint(PaintContext& paint, const VisualRun& run) {
     const float top = run.y - inlay_hint_metrics_.ascent;
     const float height = inlay_hint_metrics_.ascent + inlay_hint_metrics_.descent;
     const float margin = run.margin;
@@ -2426,7 +2514,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     }
   }
 
-  void DrawFoldPlaceholder(PaintContext& paint, const se::VisualRun& run, float top, float height) {
+  void DrawFoldPlaceholder(PaintContext& paint, const VisualRun& run, float top, float height) {
     const float margin = run.margin;
     const Rect background{run.x + margin, top, run.width - margin * 2.0F, height};
     paint.DrawRect(background, theme_.fold_placeholder_bg_color, CornerRadii(height * 0.2F));
@@ -2437,7 +2525,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     }
   }
 
-  void DrawGutterIcon(PaintContext& paint, const se::GutterIconRenderItem& icon) {
+  void DrawGutterIcon(PaintContext& paint, const GutterIconRenderItem& icon) {
     const Rect& rect = icon.rect;
     const Point center{rect.x + rect.width * 0.5F, rect.y + rect.height * 0.5F};
     if (icon_provider_) {
@@ -2463,14 +2551,14 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     paint.DrawCircle(center, rect.width * 0.35F, theme_.gutter_icon_color);
   }
 
-  void DrawFoldMarker(PaintContext& paint, const se::FoldMarkerRenderItem& marker, Color color) {
+  void DrawFoldMarker(PaintContext& paint, const FoldMarkerRenderItem& marker, Color color) {
     const Rect& rect = marker.rect;
-    if (marker.fold_state == se::FoldState::NONE || rect.width <= 0.0F || rect.height <= 0.0F) return;
+    if (marker.fold_state == FoldState::NONE || rect.width <= 0.0F || rect.height <= 0.0F) return;
 
     const Point center{rect.x + rect.width * 0.5F, rect.y + rect.height * 0.5F};
     const float half_size = std::min(rect.width, rect.height) * 0.28F;
     Path path;
-    if (marker.fold_state == se::FoldState::COLLAPSED) {
+    if (marker.fold_state == FoldState::COLLAPSED) {
       path.MoveTo({center.x - half_size * 0.5F, center.y - half_size})
           .LineTo({center.x + half_size * 0.5F, center.y})
           .LineTo({center.x - half_size * 0.5F, center.y + half_size});
@@ -2484,7 +2572,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
   }
 
   void DrawUnderline(
-      PaintContext& paint, const Rect& rect, int32_t color, se::RangeEffectUnderlineStyle style
+      PaintContext& paint, const Rect& rect, int32_t color, RangeEffectUnderlineStyle style
   ) {
     const float start = rect.x;
     const float end = start + rect.width;
@@ -2492,7 +2580,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     if (start >= end) return;
 
     StrokeStyle stroke{.width = 2.0F};
-    if (style == se::RangeEffectUnderlineStyle::WAVY) {
+    if (style == RangeEffectUnderlineStyle::WAVY) {
       constexpr float kHalfWave = 7.0F;
       constexpr float kControlOffset = 3.5F;
       Path path;
@@ -2506,26 +2594,26 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
       paint.StrokePath(path, Argb(color), stroke);
       return;
     }
-    if (style == se::RangeEffectUnderlineStyle::DASHED) {
+    if (style == RangeEffectUnderlineStyle::DASHED) {
       stroke.dash_pattern = {3.0F, 2.0F};
     }
     paint.DrawLine({start, y}, {end, y}, Argb(color), stroke);
   }
 
-  void DrawGuideSegment(PaintContext& paint, const se::GuideSegment& segment) {
-    const Color color = segment.type == se::GuideType::SEPARATOR ? theme_.separator_line_color : theme_.guide_color;
-    StrokeStyle stroke{.width = segment.type == se::GuideType::INDENT ? 1.0F : 1.2F};
+  void DrawGuideSegment(PaintContext& paint, const GuideSegment& segment) {
+    const Color color = segment.type == GuideType::SEPARATOR ? theme_.separator_line_color : theme_.guide_color;
+    StrokeStyle stroke{.width = segment.type == GuideType::INDENT ? 1.0F : 1.2F};
     const Point start{segment.start.x, segment.start.y};
     const Point end{segment.end.x, segment.end.y};
 
-    if (segment.style == se::GuideStyle::DOUBLE) {
+    if (segment.style == GuideStyle::DOUBLE) {
       constexpr float kOffset = 1.5F;
-      const Point offset = segment.direction == se::GuideDirection::HORIZONTAL ? Point{0.0F, kOffset} : Point{kOffset, 0.0F};
+      const Point offset = segment.direction == GuideDirection::HORIZONTAL ? Point{0.0F, kOffset} : Point{kOffset, 0.0F};
       paint.DrawLine(start - offset, end - offset, color, stroke);
       paint.DrawLine(start + offset, end + offset, color, stroke);
       return;
     }
-    if (segment.style == se::GuideStyle::DASHED) {
+    if (segment.style == GuideStyle::DASHED) {
       stroke.dash_pattern = {6.0F, 4.0F};
     }
     if (!segment.arrow_end) {
@@ -2649,9 +2737,9 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
   }
 
   std::shared_ptr<HuxeruiTextMeasurer> text_measurer_;
-  std::shared_ptr<se::EditorCore> core_;
+  std::shared_ptr<EditorCore> core_;
   Document document_handle_;
-  std::shared_ptr<DocumentStorage> document_;
+  std::shared_ptr<CoreDocument> document_;
   TextMeasurer& measurer_;
   TaskScope tasks_;
   MenuHandle menu_;
@@ -2690,7 +2778,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
   bool active_ = false;
   bool defer_events_ = false;
   bool document_event_pending_ = false;
-  std::vector<se::EditorActionResult> pending_events_;
+  std::vector<EditorActionResult> pending_events_;
 
   std::vector<std::shared_ptr<DecorationProvider>> decoration_providers_;
   std::vector<std::set<DecorationType>> decoration_capabilities_;
@@ -2700,7 +2788,12 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
   std::uint64_t decoration_generation_ = 0;
   bool decoration_apply_posted_ = false;
   bool decorations_pending_ = false;
-  std::shared_ptr<const std::string> snapshot_;
+  mutable std::uint64_t cached_semantics_doc_gen_ = 0;
+  mutable std::uint64_t cached_semantics_edit_gen_ = 0;
+  mutable bool cached_semantics_full_ = false;
+  mutable std::size_t cached_semantics_start_ = 0;
+  mutable std::size_t cached_semantics_end_ = 0;
+  mutable std::string cached_semantics_text_;
   std::vector<TextChange> pending_changes_;
   IntRange last_visible_range_;
   double last_decoration_time_ = -1.0;
@@ -2737,13 +2830,13 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
   SelectionMenuPhase selection_menu_phase_ = SelectionMenuPhase::Hidden;
   double selection_menu_deadline_ = 0.0;
 
-  std::vector<std::pair<std::int64_t, se::PointF>> active_pointers_;
+  std::vector<std::pair<std::int64_t, PointF>> active_pointers_;
   KeyModifier modifiers_ = KeyModifier::NONE;
   bool last_pointer_touch_ = false;
   bool mouse_pointer_active_ = false;
   bool viewport_in_motion_ = false;
   Size viewport_;
-  se::EditorRenderModel cached_model_;
+  EditorRenderModel cached_model_;
   bool model_dirty_ = true;
   FontMetrics font_metrics_;
   FontMetrics inlay_hint_metrics_;
@@ -2986,7 +3079,7 @@ bool EditorController::ExpandAllDiffUnchangedRegions() const {
 
 namespace detail {
 
-bool EditorDiffBridge::SetDiffPresentation(const EditorController& controller, EditorDiffPresentation presentation) {
+bool EditorDiffBridge::SetDiffPresentation(const EditorController& controller, DiffPresentation presentation) {
   return EditorControllerAccess::State(controller)->Invoke([&](EditorSession& editor) {
     return editor.SetExternalDiffPresentation(std::move(presentation));
   });
@@ -3005,7 +3098,7 @@ std::optional<LineVerticalRange> EditorDiffBridge::GetLineBandRange(
   });
 }
 
-bool EditorDiffBridge::SetScrollSilent(const EditorController& controller, float scroll_x, float scroll_y) {
+bool EditorDiffBridge::SetScrollSilent(const EditorController& controller, double scroll_x, double scroll_y) {
   return EditorControllerAccess::State(controller)->Invoke([&](EditorSession& editor) {
     return editor.SetScrollSilent(scroll_x, scroll_y);
   });
@@ -3395,7 +3488,7 @@ bool EditorController::IsInLinkedEditing() const {
   return state_->Invoke([](EditorSession& editor) { return editor.Core().isInLinkedEditing(); });
 }
 
-bool EditorController::SetScroll(float x, float y) const {
+bool EditorController::SetScroll(double x, double y) const {
   return state_->Invoke([&](EditorSession& editor) {
     if (!std::isfinite(x) || !std::isfinite(y)) throw std::invalid_argument("CodeEditor scroll offsets must be finite");
     return editor.Dispatch(editor.Core().setScroll(x, y));
@@ -3502,7 +3595,7 @@ struct EditorBehavior {
     void BuildSemantics(SemanticBuilder& builder) const override {
       Semantics semantics;
       semantics.role = SemanticRole::TextField;
-      semantics.value = holder_->CurrentDocument().GetText();
+      semantics.value = holder_->BuildSemanticText();
       semantics.read_only = holder_->Settings().read_only;
       builder.SetOwner(std::move(semantics));
     }

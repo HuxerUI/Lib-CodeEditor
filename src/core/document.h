@@ -1,247 +1,127 @@
-//
-// Created by Scave on 2025/12/2.
-//
-
 #ifndef HUXERUI_CODEEDITOR_CORE_DOCUMENT_H
 #define HUXERUI_CODEEDITOR_CORE_DOCUMENT_H
 
+#include <cstddef>
 #include <cstdint>
-#include "core/foundation.h"
+#include <list>
+#include <utility>
+
 #include "core/buffer.h"
 #include "core/decoration.h"
-#include "core/visual.h"
+#include "core/foundation.h"
+#include "core/piece_tree.h"
 
 namespace huxerui::codeeditor {
-  /// Line ending type
-  enum class LineEnding : uint8_t {
-    /// No line ending (usually the last line)
-    NONE = 0,
-    /// Unix/macOS/Linux: \n (1 byte)
-    LF = 1,
-    /// Classic Mac OS: \r (1 byte)
-    CR = 2,
-    /// Windows: \r\n (2 bytes)
-    CRLF = 3,
-  };
 
-  /// Get byte length of line ending
-  inline size_t lineEndingBytes(LineEnding ending) {
-    switch (ending) {
-    case LineEnding::NONE:
-      return 0;
-    case LineEnding::LF:
-      return 1;
-    case LineEnding::CR:
-      return 1;
-    case LineEnding::CRLF:
-      return 2;
-    }
-    return 0;
+/// Unified Core document owning Copy-on-Write B-Tree text storage (`PieceTree`),
+/// sparse document decorations (`Decorations`), and a bounded UTF-16 line cache.
+/// Layout and viewport state are owned exclusively by `TextLayout`.
+class CoreDocument {
+ public:
+  explicit CoreDocument(U8String&& original_string);
+  explicit CoreDocument(const U8String& original_string);
+  explicit CoreDocument(const U16String& original_string);
+  explicit CoreDocument(UniquePtr<TextBuffer>&& original_buffer);
+  ~CoreDocument();
+
+  // --- Document metrics ---
+
+  /// Get total byte length of document.
+  size_t getByteLength() const;
+
+  /// Get total line count of current document (at least 1).
+  size_t getLineCount() const;
+
+  /// Count logical UTF-16 characters in given byte range.
+  size_t countChars(size_t start_byte, size_t byte_length) const;
+
+  // --- Line metadata & reads ---
+
+  /// Get line ending type of specified line.
+  LineEnding getLineEnding(size_t line) const;
+
+  /// Get UTF-8 byte length of specified line (without line ending).
+  size_t getLineByteLength(size_t line) const;
+
+  /// Get column count of specified line (UTF-16 code units, without line ending).
+  uint32_t getLineColumns(size_t line) const;
+
+  /// Get UTF-8 text of specified line (without line ending).
+  U8String getLineU8Text(size_t line) const;
+
+  /// Get UTF-16 text of specified line (without line ending).
+  U16String getLineU16Text(size_t line) const;
+
+  /// Extract a UTF-16 column slice of a logical line as UTF-8 in O(log N + slice).
+  U8String getLineSliceU8(size_t line, size_t start_column, size_t max_columns) const;
+
+  /// Extract a UTF-16 column slice of a logical line as UTF-16 in O(log N + slice).
+  U16String getLineSliceU16(size_t line, size_t start_column, size_t max_columns) const;
+
+  /// Get cached UTF-16 text reference of specified line (bounded reference-stable LRU cache).
+  const U16String& getLineU16TextRef(size_t line);
+
+  // --- Whole-document & range reads ---
+
+  /// Get full document text (UTF-8).
+  U8String getU8Text() const;
+
+  /// Get text in specified range (UTF-8, including line endings).
+  U8String getU8Text(const TextRange& range) const;
+
+  /// Get full document text (UTF-16).
+  U16String getU16Text() const;
+
+  // --- Offset / position conversions ---
+
+  /// Convert whole-document logical UTF-16 offset to line/column position.
+  TextPosition getPositionFromCharIndex(size_t char_index) const;
+
+  /// Convert line/column position to whole-document logical UTF-16 offset.
+  size_t getCharIndexFromPosition(const TextPosition& position) const;
+
+  // --- Mutations ---
+
+  /// Insert UTF-8 text at specified position.
+  void insertU8Text(const TextPosition& position, const U8String& text);
+
+  /// Delete text in specified range (inclusive start, exclusive end).
+  void deleteU8Text(const TextRange& range);
+
+  /// Replace text in specified range atomically.
+  void replaceU8Text(const TextRange& range, const U8String& text);
+
+  /// Apply non-overlapping edits against one shared pre-edit document snapshot.
+  void replaceU8TextBatch(const Vector<TextEdit>& edits);
+
+  // --- Snapshot, decorations & invariants ---
+
+  /// Create an immutable, thread-safe O(1) snapshot of the current text state.
+  PieceTreeSnapshot createSnapshot() const;
+
+  /// Get mutable document decorations.
+  Decorations& getDecorations() { return m_decorations_; }
+
+  /// Get read-only document decorations.
+  const Decorations& getDecorations() const { return m_decorations_; }
+
+  /// Verify underlying PieceTree structural invariants (intended for tests).
+  bool verifyInvariants() const { return m_tree_.verifyInvariants(); }
+
+ private:
+  void clearLineU16Cache() {
+    m_u16_lru_index_.clear();
+    m_u16_lru_entries_.clear();
   }
 
-  /// Snapshot of logical line data (refresh when marked dirty)
-  struct LogicalLine {
-    /// Start byte offset of this line in whole document, updated when text changes
-    size_t start_byte{0};
-    /// Start UTF-16 offset of this line in whole document, updated when dirty
-    size_t start_utf16{0};
-    /// Cached text of this line (without line ending), updated when dirty
-    U16String cached_u16_text;
-    /// Whether current line text data is marked dirty and needs refresh
-    bool is_u16_dirty{false};
-    /// Line ending type of current line
-    LineEnding line_ending{LineEnding::NONE};
-    /// Start y coordinate of current line
-    float start_y{-1};
-    /// Render height of current line
-    float height{-1};
-    /// Visual line layout data
-    Vector<VisualLine> visual_lines;
-    /// Whether current line layout is marked dirty and needs rebuild
-    bool is_layout_dirty{true};
-    /// Whether this line is hidden by code folding (synced by fold manager)
-    bool is_fold_hidden{false};
-  };
+  static constexpr size_t kU16LineCacheCapacity = 256;
 
-  /// Abstract editor document interface; subclasses can implement different text models (Piece Table, line-based, etc.)
-  class DocumentStorage {
-  public:
-    virtual ~DocumentStorage() = default;
+  PieceTree m_tree_;
+  Decorations m_decorations_;
+  std::list<std::pair<size_t, U16String>> m_u16_lru_entries_;
+  HashMap<size_t, std::list<std::pair<size_t, U16String>>::iterator> m_u16_lru_index_;
+};
 
-    /// Get full document text (UTF-8)
-    virtual U8String getU8Text() = 0;
+}  // namespace huxerui::codeeditor
 
-    /// Get full document text (UTF-16)
-    virtual U16String getU16Text() = 0;
-
-    /// Get total line count of current document
-    virtual size_t getLineCount() const = 0;
-
-    /// Get UTF-16 text of specified line (without line ending)
-    virtual U16String getLineU16Text(size_t line) const = 0;
-
-    /// Get column count of specified line (UTF-16 character count, without line ending)
-    virtual uint32_t getLineColumns(size_t line) = 0;
-
-    /// Convert whole-document character offset to line/column position
-    /// @param char_index Character offset from document start (UTF-16 character count)
-    virtual TextPosition getPositionFromCharIndex(size_t char_index) = 0;
-
-    /// Convert line/column position to whole-document character offset
-    virtual size_t getCharIndexFromPosition(const TextPosition& position) = 0;
-
-    /// Insert UTF-8 text at specified position; following lines are reindexed automatically
-    virtual void insertU8Text(const TextPosition& position, const U8String& text) = 0;
-
-    /// Delete text in specified range (range.start to range.end, inclusive start and exclusive end)
-    virtual void deleteU8Text(const TextRange& range) = 0;
-
-    /// Replace text in specified range (equivalent to delete + insert, but atomic)
-    virtual void replaceU8Text(const TextRange& range, const U8String& text) = 0;
-
-    /// Apply non-overlapping edits against one shared pre-edit document snapshot.
-    /// All ranges are validated before edits are applied in descending order.
-    virtual void replaceU8TextBatch(const Vector<TextEdit>& edits) = 0;
-
-    /// Get text in specified range (UTF-8, including line endings)
-    virtual U8String getU8Text(const TextRange& range) = 0;
-
-    /// Count UTF-16 characters in given byte range (used for byte-offset to column conversion)
-    /// @param start_byte Start byte offset (relative to full UTF-8 buffer)
-    /// @param byte_length Byte length of range
-    virtual size_t countChars(size_t start_byte, size_t byte_length) const = 0;
-
-    /// Get all logical line data
-    virtual Vector<LogicalLine>& getLogicalLines() = 0;
-
-    /// Get UTF-16 text reference of specified line, refreshing cache if dirty
-    virtual const U16String& getLineU16TextRef(size_t line) = 0;
-
-    /// Get mutable document decorations
-    /// @return Mutable document decorations
-    Decorations& getDecorations() { return m_decorations_; }
-
-    /// Get read-only document decorations
-    /// @return Read-only document decorations
-    const Decorations& getDecorations() const { return m_decorations_; }
-
-  protected:
-    /// Refresh cached data for specified line (reload text from storage, update char offsets, etc.)
-    /// @param index Line index
-    /// @param logical_line Logical line to refresh (is_u16_dirty flag will be cleared)
-    virtual void updateDirtyLine(size_t index, LogicalLine& logical_line) = 0;
-
-  private:
-    Decorations m_decorations_;
-  };
-
-  /// Text segment type
-  enum class SegmentType { ORIGINAL, EDITED };
-
-  /// Text segment in a Buffer
-  struct BufferSegment {
-    /// Whether this segment belongs to original document text
-    SegmentType type{SegmentType::ORIGINAL};
-    /// Start byte position in buffer
-    size_t start_byte{0};
-    /// Byte length
-    size_t byte_length{0};
-  };
-
-  /// Line-based document implementation: each line stores independent UTF-8 text, suitable for small/medium files and frequent line-level operations
-  class LineArrayDocument : public DocumentStorage {
-  public:
-    explicit LineArrayDocument(U8String&& original_string);
-    explicit LineArrayDocument(const U8String& original_string);
-    explicit LineArrayDocument(const U16String& original_string);
-    explicit LineArrayDocument(UniquePtr<Buffer>&& original_buffer);
-
-    ~LineArrayDocument() override;
-
-    U8String getU8Text() override;
-    U16String getU16Text() override;
-    size_t getLineCount() const override;
-    U16String getLineU16Text(size_t line) const override;
-    uint32_t getLineColumns(size_t line) override;
-    TextPosition getPositionFromCharIndex(size_t char_index) override;
-    size_t getCharIndexFromPosition(const TextPosition& position) override;
-    void insertU8Text(const TextPosition& position, const U8String& text) override;
-    void deleteU8Text(const TextRange& range) override;
-    void replaceU8Text(const TextRange& range, const U8String& text) override;
-    void replaceU8TextBatch(const Vector<TextEdit>& edits) override;
-    U8String getU8Text(const TextRange& range) override;
-    size_t countChars(size_t start_byte, size_t byte_length) const override;
-    Vector<LogicalLine>& getLogicalLines() override;
-    const U16String& getLineU16TextRef(size_t line) override;
-
-  protected:
-    void updateDirtyLine(size_t index, LogicalLine& logical_line) override;
-    /// UTF-8 text content for each line (without line ending)
-    Vector<U8String> m_lines_;
-    /// Logical line data
-    Vector<LogicalLine> m_logical_lines_;
-
-  private:
-    void buildFromU8String(const U8String& text);
-    void rebuildLogicalLines();
-    void rebuildStartBytes(size_t from_line);
-    size_t getByteOffsetOfLine(size_t line) const;
-    size_t getColumnByteOffset(size_t line, size_t column) const;
-  };
-
-  /// Piece Table based document implementation
-  class PieceTableDocument : public DocumentStorage {
-  public:
-    explicit PieceTableDocument(U8String&& original_string);
-    explicit PieceTableDocument(const U8String& original_string);
-    explicit PieceTableDocument(const U16String& original_string);
-    explicit PieceTableDocument(UniquePtr<Buffer>&& original_buffer);
-
-    ~PieceTableDocument() override;
-
-    U8String getU8Text() override;
-    U16String getU16Text() override;
-    size_t getLineCount() const override;
-    U16String getLineU16Text(size_t line) const override;
-    uint32_t getLineColumns(size_t line) override;
-    TextPosition getPositionFromCharIndex(size_t char_index) override;
-    size_t getCharIndexFromPosition(const TextPosition& position) override;
-    void insertU8Text(const TextPosition& position, const U8String& text) override;
-    void deleteU8Text(const TextRange& range) override;
-    void replaceU8Text(const TextRange& range, const U8String& text) override;
-    void replaceU8TextBatch(const Vector<TextEdit>& edits) override;
-    U8String getU8Text(const TextRange& range) override;
-    size_t countChars(size_t start_byte, size_t byte_length) const override;
-    Vector<LogicalLine>& getLogicalLines() override;
-    const U16String& getLineU16TextRef(size_t line) override;
-
-  protected:
-    void updateDirtyLine(size_t index, LogicalLine& logical_line) override;
-    /// Buffer for original content (read-only)
-    UniquePtr<Buffer> m_original_buffer_;
-    /// Buffer for user edits, append-only
-    UniquePtr<U8StringBuffer> m_edit_buffer_;
-    /// All text segments
-    Vector<BufferSegment> m_buffer_segments_;
-    /// Logical line data
-    Vector<LogicalLine> m_logical_lines_;
-    /// Total byte length of full document
-    size_t m_total_bytes_{0};
-
-  private:
-    void rebuildBufferSegments();
-    void rebuildLogicalLines();
-    U8String getU8Text(size_t start_byte, size_t byte_length) const;
-    void insertU8Text(size_t start_byte, const U8String& text);
-    void deleteU8Text(size_t start_byte, size_t byte_length);
-    void updateLogicalLinesByInsertText(size_t start_byte, const U8String& text);
-    void updateLogicalLinesByDeleteText(size_t start_byte, size_t byte_length);
-    size_t getByteOffsetFromPosition(const TextPosition& position) const;
-    size_t getLineFromByteOffset(size_t byte_offset) const;
-    size_t getLineFromCharIndex(size_t char_index);
-    size_t getByteLengthOfLine(size_t line) const;
-    const char* getSegmentData(const BufferSegment& segment) const;
-  };
-}
-
-#endif //HUXERUI_CODEEDITOR_CORE_DOCUMENT_H
+#endif  // HUXERUI_CODEEDITOR_CORE_DOCUMENT_H

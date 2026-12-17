@@ -148,7 +148,7 @@ std::set<ce::DecorationType> SweetLineDecorationProvider::GetCapabilities() cons
 ce::DecorationResult SweetLineDecorationProvider::Analysis::Analyze(const ce::DecorationContext& context,
                                                                     std::stop_token stop) {
   ce::DecorationResult result;
-  if (stop.stop_requested() || !context.document_text || context.visible_line_range.isEmpty()) return result;
+  if (stop.stop_requested() || !context.document.IsValid() || context.visible_line_range.isEmpty()) return result;
   if (!engine) {
     auto next = std::make_shared<sl::HighlightEngine>();
     RegisterEngineStyles(next);
@@ -174,7 +174,7 @@ ce::DecorationResult SweetLineDecorationProvider::Analysis::Analyze(const ce::De
       }
     } else {
       engine->removeDocument(document_key);
-      document = std::make_shared<sl::Document>(document_key, *context.document_text);
+      document = std::make_shared<sl::Document>(document_key, context.document.GetText());
       analyzer = engine->loadDocument(document);
     }
     document_generation = context.document_generation;

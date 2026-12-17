@@ -83,12 +83,12 @@ namespace huxerui::codeeditor {
     struct PointerInteractionState {
       PointerInteractionOwner owner{PointerInteractionOwner::NONE};
       PointF start_point;
-      float start_scroll_x{0};
-      float start_scroll_y{0};
+      double start_scroll_x{0};
+      double start_scroll_y{0};
       float travel_x{0};
       float travel_y{0};
-      float max_scroll_x{0};
-      float max_scroll_y{0};
+      double max_scroll_x{0};
+      double max_scroll_y{0};
 
       void reset() {
         *this = {};

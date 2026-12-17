@@ -150,7 +150,7 @@ Vector<LineSlice> splitLineSlices(std::string_view text, const DiffCompareOption
     }
   }
 
-  // Always emit trailing line, matching LineArrayDocument::buildFromU8String().
+  // Always emit trailing line, matching CoreDocument line semantics.
   LineSlice last;
   last.content = text.substr(start);
   last.eol = LineBreakKind::NONE;
@@ -791,12 +791,13 @@ DiffResult computeDiffFromSlices(const Vector<LineSlice>& old_lines,
   return result;
 }
 
-U8String detectDominantLineEnding(DocumentStorage& doc) {
-  const auto& lines = doc.getLogicalLines();
-  for (const auto& line : lines) {
-    if (line.line_ending == LineEnding::CRLF) return "\r\n";
-    if (line.line_ending == LineEnding::LF) return "\n";
-    if (line.line_ending == LineEnding::CR) return "\r";
+U8String detectDominantLineEnding(CoreDocument& doc) {
+  const size_t limit = std::min<size_t>(doc.getLineCount(), 64);
+  for (size_t i = 0; i < limit; ++i) {
+    const LineEnding ending = doc.getLineEnding(i);
+    if (ending == LineEnding::CRLF) return "\r\n";
+    if (ending == LineEnding::LF) return "\n";
+    if (ending == LineEnding::CR) return "\r";
   }
   return "\n";
 }
@@ -943,32 +944,30 @@ Vector<U8String> splitDiffLinesUtf8(std::string_view text) {
   return lines;
 }
 
-Vector<U8String> extractDocumentLinesUtf8(DocumentStorage& document) {
+Vector<U8String> extractDocumentLinesUtf8(CoreDocument& document) {
   const size_t count = document.getLineCount();
   Vector<U8String> lines;
   lines.reserve(count);
   for (size_t i = 0; i < count; ++i) {
-    U8String utf8;
-    StrUtil::convertUTF16ToUTF8(document.getLineU16TextRef(i), utf8);
-    lines.push_back(std::move(utf8));
+    lines.push_back(document.getLineU8Text(i));
   }
   return lines;
 }
 
-DiffResult computeDocumentDiff(std::string_view original_text, DocumentStorage& document,
+DiffResult computeDocumentDiff(std::string_view original_text, CoreDocument& document,
                                const DiffCompareOptions& options) {
   const U8String modified_text = document.getU8Text();
   return ComputeDiff(original_text, modified_text, options);
 }
 
-EditorDiffPresentation buildUnifiedDiffPresentation(
+DiffPresentation buildUnifiedDiffPresentation(
     const DiffResult& diff,
     const Vector<U8String>& original_lines,
     size_t modified_line_count,
     const InlineDiffOptions& options,
     const HashSet<size_t>& expanded_region_ids,
     const HashMap<size_t, Vector<StyleSpan>>& original_syntax_spans) {
-  EditorDiffPresentation pres;
+  DiffPresentation pres;
   pres.active = true;
   pres.unified_mode = true;
   pres.show_dual_line_numbers = options.show_dual_line_numbers;
@@ -1086,7 +1085,7 @@ EditorDiffPresentation buildUnifiedDiffPresentation(
   return pres;
 }
 
-EditorDiffPresentation buildSideBySidePanePresentation(
+DiffPresentation buildSideBySidePanePresentation(
     const DiffResult& diff,
     bool is_original_side,
     bool show_inline_changes,
@@ -1097,7 +1096,7 @@ EditorDiffPresentation buildSideBySidePanePresentation(
     size_t unchanged_context_lines,
     size_t min_collapse_lines,
     const HashSet<size_t>& expanded_region_ids) {
-  EditorDiffPresentation pres;
+  DiffPresentation pres;
   pres.active = true;
   pres.unified_mode = false;
   pres.show_dual_line_numbers = false;
@@ -1170,7 +1169,7 @@ EditorDiffPresentation buildSideBySidePanePresentation(
   return pres;
 }
 
-TextEdit buildHunkReplacementEdit(DocumentStorage& target_doc,
+TextEdit buildHunkReplacementEdit(CoreDocument& target_doc,
                                   const DiffLineRange& target_range,
                                   const Vector<U8String>& replacement_lines) {
   const size_t total = target_doc.getLineCount();
@@ -1184,7 +1183,7 @@ TextEdit buildHunkReplacementEdit(DocumentStorage& target_doc,
   const size_t end = start + count;
 
   auto line_len = [&](size_t line) -> size_t {
-    return target_doc.getLineU16TextRef(line).size();
+    return target_doc.getLineColumns(line);
   };
 
   if (count > 0 && !replacement_lines.empty()) {
