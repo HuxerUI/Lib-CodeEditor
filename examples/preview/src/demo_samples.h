@@ -76,7 +76,11 @@ std::pair<std::string, std::string> DetectSyntaxByFilename(std::string_view file
 LoadedSample LoadBuiltinSample(const SampleDescriptor& sample, const huxerui::Resources& resources,
                                const SyntaxBundle& syntaxes, const std::optional<huxerui::File>& cache_dir);
 
-LoadedSample LoadLocalFileSample(const huxerui::File& file, const SyntaxBundle& syntaxes);
+LoadedSample LoadLocalFileSample(const huxerui::File& file, const SyntaxBundle& syntaxes,
+                                 std::string display_name = {});
+
+huxerui::IoResult<LoadedSample> LoadFileReferenceSample(const huxerui::FileReference& reference,
+                                                        const SyntaxBundle& syntaxes, std::uint64_t ticket);
 
 LoadedSample LoadInMemoryLocalSample(std::string filename, std::string content, const SyntaxBundle& syntaxes);
 

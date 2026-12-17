@@ -391,9 +391,10 @@ LoadedSample LoadBuiltinSample(const SampleDescriptor& sample, const huxerui::Re
   return result;
 }
 
-LoadedSample LoadLocalFileSample(const huxerui::File& file, const SyntaxBundle& syntaxes) {
+LoadedSample LoadLocalFileSample(const huxerui::File& file, const SyntaxBundle& syntaxes, std::string display_name) {
   const auto started = std::chrono::steady_clock::now();
-  const std::string name = file.Name().empty() ? file.Path() : file.Name();
+  const std::string name = !display_name.empty() ? std::move(display_name)
+                                                 : (file.Name().empty() ? file.Path() : file.Name());
   auto [language, syntax_json] = DetectSyntaxByFilename(name, syntaxes);
 
   LoadedSample result;
@@ -409,6 +410,35 @@ LoadedSample LoadLocalFileSample(const huxerui::File& file, const SyntaxBundle& 
   result.byte_length = result.document.GetByteLength();
   result.rich_decorations = result.line_count <= 25000U;
   return result;
+}
+
+huxerui::IoResult<LoadedSample> LoadFileReferenceSample(const huxerui::FileReference& reference,
+                                                        const SyntaxBundle& syntaxes, std::uint64_t ticket) {
+  const auto started = std::chrono::steady_clock::now();
+  auto opened = ce::Document::FromFileReference(reference);
+  if (!opened.Succeeded()) {
+    return huxerui::IoResult<LoadedSample>::Failure(std::move(opened).Error());
+  }
+
+  const auto local = reference.AsFile();
+  const std::string name = !reference.Name().empty()
+                               ? reference.Name()
+                               : (local && !local->Name().empty() ? local->Name() : "file");
+  auto [language, syntax_json] = DetectSyntaxByFilename(name, syntaxes);
+
+  LoadedSample result;
+  result.id = local ? ("local:" + local->Path()) : ("local-ref:" + std::to_string(ticket) + ":" + name);
+  result.folder = "local";
+  result.title = name;
+  result.language = std::move(language);
+  result.syntax_json = std::move(syntax_json);
+  result.document = std::move(opened).Value();
+  result.used_mmap = true;
+  result.load_ms = ElapsedMs(started);
+  result.line_count = result.document.GetLineCount();
+  result.byte_length = result.document.GetByteLength();
+  result.rich_decorations = result.line_count <= 25000U;
+  return huxerui::IoResult<LoadedSample>::Success(std::move(result));
 }
 
 LoadedSample LoadInMemoryLocalSample(std::string filename, std::string content, const SyntaxBundle& syntaxes) {

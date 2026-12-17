@@ -78,6 +78,12 @@ class Document {
   /// @return A document backed by the file mapping for its lifetime.
   static Document FromFile(const File& file);
 
+  /// @brief Opens a read-only memory-mapped UTF-8 document from a platform FileReference.
+  /// @param reference Readable ordinary file reference supplied by a picker or platform activation.
+  /// @return A file-backed document, or an IoError when the reference cannot be memory-mapped directly
+  /// (for example on non-seekable providers or Web). Call from a worker thread when opening large files.
+  static IoResult<Document> FromFileReference(const FileReference& reference);
+
   /// Captures an O(1), immutable, thread-safe snapshot of the current document revision.
   DocumentSnapshot CreateSnapshot() const;
 

@@ -10,6 +10,14 @@
 #include "core/keymap.h"
 #include "core/utility.h"
 
+#if defined(__ANDROID__)
+#include <cerrno>
+#include <cstring>
+#include <huxerui/android/jni.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#endif
+
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
 #endif
@@ -21,6 +29,52 @@ namespace {
 constexpr bool kMobilePlatform = true;
 #else
 constexpr bool kMobilePlatform = false;
+#endif
+
+// Retains the FileReference grant (e.g. Apple security-scoped access) until after the mapping closes.
+class RetainedMappedFileTextBuffer final : public TextBuffer {
+ public:
+  RetainedMappedFileTextBuffer(FileReference reference, const U8String& path)
+      : reference_(std::move(reference)), mapped_(path) {}
+
+  const char* data() const override { return mapped_.data(); }
+
+  size_t size() const override { return mapped_.size(); }
+
+  char operator[](size_t index) const override { return mapped_[index]; }
+
+  bool isValid() const { return mapped_.isValid(); }
+
+ private:
+  FileReference reference_;
+  MappedFileTextBuffer mapped_;
+};
+
+#if defined(__ANDROID__)
+// Maps an Android seekable document descriptor read-only and retains the provider grant until unmap.
+class AndroidMappedFdTextBuffer final : public TextBuffer {
+ public:
+  AndroidMappedFdTextBuffer(huxerui::android::FileDescriptor fd, char* data, size_t size) noexcept
+      : fd_(std::move(fd)), data_(data), size_(size) {}
+
+  ~AndroidMappedFdTextBuffer() override {
+    // Unmap before releasing the owning descriptor and its SAF provider grant.
+    if (data_ != nullptr && size_ > 0) {
+      munmap(data_, size_);
+    }
+  }
+
+  const char* data() const override { return data_; }
+
+  size_t size() const override { return size_; }
+
+  char operator[](size_t index) const override { return data_ ? data_[index] : 0; }
+
+ private:
+  huxerui::android::FileDescriptor fd_;
+  char* data_ = nullptr;
+  size_t size_ = 0;
+};
 #endif
 
 }  // namespace
@@ -70,6 +124,87 @@ Document::Document(std::shared_ptr<CoreDocument> core) : core_(std::move(core)) 
 Document Document::FromFile(const File& file) {
   auto buffer = std::make_unique<MappedFileTextBuffer>(file.Path());
   return Document(std::make_shared<CoreDocument>(std::move(buffer)));
+}
+
+IoResult<Document> Document::FromFileReference(const FileReference& reference) {
+  if (reference.Type() == FileType::Directory) {
+    return IoResult<Document>::Failure({IoErrorCode::IsDirectory, "CodeEditor cannot open a directory as a document"});
+  }
+  if (reference.Type() != FileType::File) {
+    return IoResult<Document>::Failure({IoErrorCode::Unsupported, "CodeEditor requires an ordinary file reference"});
+  }
+
+  if (const auto local = reference.AsFile(); local.has_value()) {
+    const auto info = local->Stat();
+    if (!info.Succeeded()) {
+      return IoResult<Document>::Failure(info.Error());
+    }
+    if (info->type == FileType::Directory) {
+      return IoResult<Document>::Failure({IoErrorCode::IsDirectory, "CodeEditor cannot open a directory as a document"});
+    }
+    if (info->type != FileType::File) {
+      return IoResult<Document>::Failure({IoErrorCode::Unsupported, "CodeEditor requires an ordinary file"});
+    }
+    if (info->size == 0) {
+      return IoResult<Document>::Success(Document{});
+    }
+    auto buffer = std::make_unique<RetainedMappedFileTextBuffer>(reference, local->Path());
+    if (!buffer->isValid()) {
+      return IoResult<Document>::Failure({IoErrorCode::Io, "Failed to memory-map local file: " + local->Path()});
+    }
+    return IoResult<Document>::Success(Document(std::make_shared<CoreDocument>(std::move(buffer))));
+  }
+
+#if defined(__ANDROID__)
+  auto opened = huxerui::android::OpenSeekableFileDescriptor(
+      reference, FileAccessMode::ReadOnly, FileOpenMode::OpenExisting);
+  if (!opened.Succeeded()) {
+    return IoResult<Document>::Failure(std::move(opened).Error());
+  }
+  const int fd = opened->Get();
+  if (fd < 0) {
+    return IoResult<Document>::Failure({IoErrorCode::Io, "Android file descriptor is invalid"});
+  }
+  struct stat sb {};
+  if (fstat(fd, &sb) != 0) {
+    const int err = errno;
+    return IoResult<Document>::Failure({IoErrorCode::Io, std::string("fstat failed: ") + std::strerror(err)});
+  }
+  if (S_ISDIR(sb.st_mode)) {
+    return IoResult<Document>::Failure({IoErrorCode::IsDirectory, "Android file descriptor refers to a directory"});
+  }
+  if (!S_ISREG(sb.st_mode)) {
+    return IoResult<Document>::Failure({IoErrorCode::Unsupported, "Android file descriptor is not a regular file"});
+  }
+  if (sb.st_size < 0) {
+    return IoResult<Document>::Failure({IoErrorCode::Io, "Android file size is negative"});
+  }
+  if (sb.st_size == 0) {
+    return IoResult<Document>::Success(Document{});
+  }
+  const auto file_size = static_cast<std::uint64_t>(sb.st_size);
+  if (file_size > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
+    return IoResult<Document>::Failure({IoErrorCode::TooLarge, "File exceeds addressable memory space"});
+  }
+  const auto map_size = static_cast<std::size_t>(file_size);
+  void* mapped = mmap(nullptr, map_size, PROT_READ, MAP_PRIVATE, fd, 0);
+  if (mapped == MAP_FAILED) {
+    const int err = errno;
+    IoErrorCode code = IoErrorCode::Io;
+    if (err == EINVAL || err == ENODEV || err == EACCES || err == ENOTSUP) {
+      code = IoErrorCode::Unsupported;
+    } else if (err == ENOMEM) {
+      code = IoErrorCode::TooLarge;
+    }
+    return IoResult<Document>::Failure({code, std::string("mmap failed: ") + std::strerror(err)});
+  }
+  auto buffer = std::make_unique<AndroidMappedFdTextBuffer>(
+      std::move(opened).Value(), static_cast<char*>(mapped), map_size);
+  return IoResult<Document>::Success(Document(std::make_shared<CoreDocument>(std::move(buffer))));
+#else
+  return IoResult<Document>::Failure(
+      {IoErrorCode::Unsupported, "FileReference has no local path for memory mapping on this platform"});
+#endif
 }
 
 DocumentSnapshot Document::CreateSnapshot() const {

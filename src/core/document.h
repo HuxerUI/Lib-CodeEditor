@@ -29,6 +29,9 @@ class CoreDocument {
   /// Get total byte length of document.
   size_t getByteLength() const;
 
+  /// Get total logical UTF-16 code units (LF, CR, and CRLF each count as 1 unit).
+  size_t getLogicalUtf16Length() const;
+
   /// Get total line count of current document (at least 1).
   size_t getLineCount() const;
 

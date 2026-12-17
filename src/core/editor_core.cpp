@@ -3270,11 +3270,7 @@ namespace huxerui::codeeditor {
   }
 
   size_t EditorCore::documentUtf16Length() const {
-    if (m_document_ == nullptr || m_document_->getLineCount() == 0) {
-      return 0;
-    }
-    const size_t last_line = m_document_->getLineCount() - 1;
-    return m_document_->getCharIndexFromPosition({last_line, m_document_->getLineColumns(last_line)});
+    return m_document_ == nullptr ? 0 : m_document_->getLogicalUtf16Length();
   }
 
   TextRange EditorCore::textRangeFromUtf16Offsets(size_t start_offset, size_t end_offset) const {

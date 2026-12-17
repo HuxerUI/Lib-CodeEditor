@@ -6,6 +6,8 @@
 namespace huxerui::codeeditor::detail {
 namespace {
 
+constexpr TextOffset kMaxImeContextLength = 8192;
+
 TextAffinity Affinity(CaretAffinity affinity) {
   return affinity == CaretAffinity::UPSTREAM ? TextAffinity::Upstream : TextAffinity::Downstream;
 }
@@ -244,10 +246,41 @@ TextInputContext TextInputBridge::QueryTextInputContext(
   if (start < 0 || length < 0 || core_session_id_ == 0) {
     return {TextInputResultCode::Rejected, session};
   }
-  const auto context = core_->getImeContext(core_session_id_, ImeTextSource::EDITING, start, length);
   const auto state = State();
+  const auto total_length = static_cast<TextOffset>(document_->getLogicalUtf16Length());
+  TextOffset query_start = start;
+  TextOffset query_length = length;
+  if (start <= total_length) {
+    const TextOffset available = total_length - start;
+    const TextOffset clamped_length = std::min(length, available);
+    if (clamped_length > kMaxImeContextLength) {
+      // Honor HuxerUI's bounded-slice contract for large editors so platform queries such as
+      // Android getExtractedText(0, INT_MAX) or getCursorCapsMode(0, selStart) stay O(log N + window).
+      const TextOffset req_end = start + clamped_length;
+      const auto selection_range = state.selection.Range();
+      TextOffset focus_start = std::clamp(selection_range.start, start, req_end);
+      TextOffset focus_end = std::clamp(selection_range.end, start, req_end);
+      if (state.composition) {
+        focus_start = std::min(focus_start, std::clamp(state.composition->start, start, req_end));
+        focus_end = std::max(focus_end, std::clamp(state.composition->end, start, req_end));
+      }
+      if (focus_end - focus_start >= kMaxImeContextLength) {
+        const TextOffset focus_point = std::clamp(state.selection.active, start, req_end);
+        focus_start = focus_point;
+        focus_end = focus_point;
+      }
+      const TextOffset margin = (kMaxImeContextLength - (focus_end - focus_start)) / 2;
+      query_start = focus_start > start + margin ? focus_start - margin : start;
+      const TextOffset window_end = std::min(req_end, query_start + kMaxImeContextLength);
+      query_start = std::max(start, window_end - kMaxImeContextLength);
+      query_length = window_end - query_start;
+    } else {
+      query_length = clamped_length;
+    }
+  }
+  auto context = core_->getImeContext(core_session_id_, ImeTextSource::EDITING, query_start, query_length);
   return {ResultCode(context.result_code), session, context.slice_start_utf16, context.total_length_utf16,
-          context.text, state.selection, state.composition};
+          std::move(context.text), state.selection, state.composition};
 }
 
 TextInputGeometry TextInputBridge::QueryTextInputGeometry(TextInputSessionId session, huxerui::TextRange range) const {
@@ -261,9 +294,12 @@ TextInputGeometry TextInputBridge::QueryTextInputGeometry(TextInputSessionId ses
     const auto index = static_cast<std::size_t>(offset);
     const auto position = document_->getPositionFromCharIndex(index);
     if (document_->getCharIndexFromPosition(position) != index) return std::nullopt;
-    const auto& text = document_->getLineU16TextRef(position.line);
-    if (position.column < text.size() && text[position.column] >= 0xDC00 && text[position.column] <= 0xDFFF) {
-      return std::nullopt;
+    // Inspect only the single UTF-16 unit at column so ultra-long lines avoid full-line UTF-16 decoding.
+    if (position.column < document_->getLineColumns(position.line)) {
+      const U16String unit = document_->getLineSliceU16(position.line, position.column, 1);
+      if (!unit.empty() && unit[0] >= 0xDC00 && unit[0] <= 0xDFFF) {
+        return std::nullopt;
+      }
     }
     return position;
   };

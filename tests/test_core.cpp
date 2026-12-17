@@ -1363,3 +1363,52 @@ TEST_CASE("Core TextLayout LRU eviction (>2048 lines) and incremental max width 
   const double shrunk_content_w = editor.getScrollMetrics().content_width;
   REQUIRE(shrunk_content_w < wide_content_w * 0.5);
 }
+
+TEST_CASE("Core IME handles O(1) logical UTF-16 length and surrogate boundaries on ultra-long lines", "[core][ime][large]") {
+  // Verify CRLF counts as 1 logical UTF-16 unit and supplementary emoji counts as 2 units.
+  auto crlf_doc = std::make_shared<ce::CoreDocument>(std::string("ab\r\n\xF0\x9F\x99\x82z"));
+  REQUIRE(crlf_doc->getLogicalUtf16Length() == 6);  // 'a','b','\n',lead,trail,'z'
+
+  // Build a 1 MB single line with an embedded 4-byte emoji right at offset 500,000.
+  std::string long_line(1'000'000, 'x');
+  long_line.replace(500'000, 4, "\xF0\x9F\x99\x82");  // U+1F642 (2 UTF-16 code units, 4 UTF-8 bytes)
+
+  auto measurer = std::make_shared<FixedWidthMeasurer>();
+  ce::EditorCore editor(measurer, ce::CoreOptions{});
+  editor.setViewport({600.0F, 300.0F});
+  auto doc = std::make_shared<ce::CoreDocument>(std::move(long_line));
+  editor.loadDocument(doc);
+  REQUIRE(doc->getLogicalUtf16Length() == 999'998);
+
+  editor.setCursorPosition({0, 500'002});  // immediately after the emoji
+
+  // COMMAND session: slice query across emoji boundary must clamp safely without splitting surrogates.
+  const ce::ImeState cmd_state = editor.beginImeSession(ce::ImeMutationModel::COMMAND);
+  REQUIRE(cmd_state.result_code == ce::ImeResultCode::OK);
+  REQUIRE(cmd_state.selection.active_utf16 == 500'002);
+
+  const ce::ImeTextContext mid_surrogate =
+      editor.getImeContext(cmd_state.session_id, ce::ImeTextSource::EDITING, 500'001, 4);
+  REQUIRE(mid_surrogate.result_code == ce::ImeResultCode::OK);
+  REQUIRE(mid_surrogate.slice_start_utf16 == 500'002);
+  REQUIRE(mid_surrogate.total_length_utf16 == 999'998);
+  REQUIRE(mid_surrogate.text == "xxx");
+
+  // Applying a valid commit command at offset 500,002 succeeds in O(log N) without decoding the whole line.
+  ce::ImeCommand commit;
+  commit.kind = ce::ImeCommandKind::COMMIT_TEXT;
+  commit.text = "!";
+  const ce::EditorActionResult applied = editor.applyImeCommands({cmd_state.session_id, {commit}});
+  REQUIRE(applied.ime_state.result_code == ce::ImeResultCode::OK);
+  REQUIRE(doc->getLineSliceU8(0, 500'000, 4) == "\xF0\x9F\x99\x82!x");
+  REQUIRE(editor.endImeSession(cmd_state.session_id).ime_state.result_code == ce::ImeResultCode::OK);
+
+  // TEXT_UPDATE session: buildImeEditingBuffer must also clamp cleanly on the ultra-long line.
+  const ce::ImeState text_update_state = editor.beginImeSession(ce::ImeMutationModel::TEXT_UPDATE);
+  REQUIRE(text_update_state.result_code == ce::ImeResultCode::OK);
+  const ce::ImeTextContext buffer_ctx =
+      editor.getImeContext(text_update_state.session_id, ce::ImeTextSource::EDITING_BUFFER, 0, -1);
+  REQUIRE(buffer_ctx.result_code == ce::ImeResultCode::OK);
+  REQUIRE(buffer_ctx.text.size() <= 8192);
+  REQUIRE(editor.endImeSession(text_update_state.session_id).ime_state.result_code == ce::ImeResultCode::OK);
+}

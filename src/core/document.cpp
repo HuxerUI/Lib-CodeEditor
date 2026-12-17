@@ -86,6 +86,10 @@ size_t CoreDocument::getByteLength() const {
   return m_tree_.snapshot().getByteLength();
 }
 
+size_t CoreDocument::getLogicalUtf16Length() const {
+  return m_tree_.snapshot().getLogicalUtf16Length();
+}
+
 size_t CoreDocument::getLineCount() const {
   return m_tree_.snapshot().getLineCount();
 }

@@ -80,7 +80,10 @@ namespace huxerui::codeeditor {
            && static_cast<uint64_t>(selection.active_utf16) <= MAX_IME_WIRE_INTEGER;
   }
 
-  static U8String logicalizeLineEndings(const U8String& text) {
+  static U8String logicalizeLineEndings(U8String text) {
+    if (text.find('\r') == U8String::npos) {
+      return text;
+    }
     U8String logical;
     logical.reserve(text.size());
     for (size_t index = 0; index < text.size(); ++index) {
@@ -94,6 +97,18 @@ namespace huxerui::codeeditor {
       }
     }
     return logical;
+  }
+
+  static bool isCodePointBoundaryInDocument(const CoreDocument& document, const TextPosition& position) {
+    const uint32_t line_cols = document.getLineColumns(position.line);
+    if (position.column > line_cols) {
+      return false;
+    }
+    if (position.column == 0 || position.column == line_cols) {
+      return true;
+    }
+    const U16String pair = document.getLineSliceU16(position.line, position.column - 1, 2);
+    return pair.size() < 2 || !(UnicodeUtil::isLeadSurrogate(pair[0]) && UnicodeUtil::isTrailSurrogate(pair[1]));
   }
 
   static bool ownsCompositionText(const CompositionState& state) {
@@ -263,10 +278,14 @@ namespace huxerui::codeeditor {
     size_t end = context_end + right_length;
     TextPosition start_position = m_document_->getPositionFromCharIndex(start);
     TextPosition end_position = m_document_->getPositionFromCharIndex(end);
-    const U16String& start_line = m_document_->getLineU16TextRef(start_position.line);
-    const U16String& end_line = m_document_->getLineU16TextRef(end_position.line);
-    start_position.column = UnicodeUtil::clampColumnToCodePointBoundaryRight(start_line, start_position.column);
-    end_position.column = UnicodeUtil::clampColumnToCodePointBoundaryLeft(end_line, end_position.column);
+    // Clamp only the 2 UTF-16 units around each boundary so ultra-long lines stay O(log N).
+    if (!isCodePointBoundaryInDocument(*m_document_, start_position)) {
+      start_position.column =
+          std::min<size_t>(start_position.column + 1, m_document_->getLineColumns(start_position.line));
+    }
+    if (!isCodePointBoundaryInDocument(*m_document_, end_position) && end_position.column > 0) {
+      --end_position.column;
+    }
     start = m_document_->getCharIndexFromPosition(start_position);
     end = m_document_->getCharIndexFromPosition(end_position);
     EditingBufferState buffer;
@@ -954,12 +973,8 @@ namespace huxerui::codeeditor {
     if (range.start.line >= m_document_->getLineCount() || range.end.line >= m_document_->getLineCount()) {
       return false;
     }
-    const U16String& start_line = m_document_->getLineU16TextRef(range.start.line);
-    const U16String& end_line =
-        range.start.line == range.end.line ? start_line : m_document_->getLineU16TextRef(range.end.line);
-    return range.start.column <= start_line.size() && range.end.column <= end_line.size()
-           && UnicodeUtil::isCodePointBoundary(start_line, range.start.column)
-           && UnicodeUtil::isCodePointBoundary(end_line, range.end.column);
+    return isCodePointBoundaryInDocument(*m_document_, range.start)
+           && isCodePointBoundaryInDocument(*m_document_, range.end);
   }
 
   bool EditorCore::validateTransaction(const EditTransaction& transaction) const {

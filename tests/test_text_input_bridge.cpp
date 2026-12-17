@@ -1,0 +1,199 @@
+#include <catch2/catch_amalgamated.hpp>
+
+#include "codeeditor/text_input_bridge.h"
+#include "core/document.h"
+#include "core/editor_core.h"
+#include "core/utility.h"
+
+#include <chrono>
+#include <limits>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace {
+
+using namespace huxerui;
+namespace ce = huxerui::codeeditor;
+
+class StubMeasurer final : public ce::CoreTextMeasurer {
+ public:
+  float measureWidth(std::string_view utf8_text, int32_t) override {
+    return static_cast<float>(ce::StrUtil::utf16Length(utf8_text.data(), utf8_text.size())) * 8.0F;
+  }
+
+  float measureInlayHintWidth(std::string_view utf8_text) override {
+    return static_cast<float>(ce::StrUtil::utf16Length(utf8_text.data(), utf8_text.size())) * 7.0F;
+  }
+
+  float measureIconWidth(std::string_view) override { return 16.0F; }
+
+  ce::CoreFontMetrics getFontMetrics() override { return {-12.0F, 4.0F}; }
+};
+
+struct BridgeHarness {
+  std::shared_ptr<StubMeasurer> measurer = std::make_shared<StubMeasurer>();
+  std::shared_ptr<ce::EditorCore> core = std::make_shared<ce::EditorCore>(measurer, ce::CoreOptions{});
+  std::shared_ptr<ce::CoreDocument> document;
+  std::shared_ptr<ce::detail::TextInputBridge> bridge;
+  ce::EditorRenderModel model;
+
+  explicit BridgeHarness(std::string text) {
+    document = std::make_shared<ce::CoreDocument>(std::move(text));
+    core->setViewport({640.0F, 480.0F});
+    core->loadDocument(document);
+    core->buildRenderModel(model);
+    bridge = std::make_shared<ce::detail::TextInputBridge>(
+        core, document,
+        [](const ce::EditorActionResult&) {},
+        [](const KeyEvent&) { return false; },
+        [](Point) -> std::optional<std::pair<ce::TextPosition, ce::CaretAffinity>> { return std::nullopt; },
+        [](const ce::TextRange&) { return std::vector<Rect>{}; });
+  }
+};
+
+std::string BuildLargeCodeDocument(std::size_t line_count) {
+  std::string out;
+  out.reserve(line_count * 44);
+  for (std::size_t i = 0; i < line_count; ++i) {
+    out += "int line_";
+    out += std::to_string(i);
+    out += " = compute_value(alpha, beta);\n";
+  }
+  return out;
+}
+
+}  // namespace
+
+TEST_CASE("TextInputBridge bounds oversized IME context queries while keeping small queries exact", "[ui][ime][large]") {
+  // 1. Small documents still return complete text when queried with INT32_MAX (e.g. Android getExtractedText).
+  {
+    BridgeHarness small("hello world\nsecond line");
+    const auto state = small.bridge->BeginTextInput(1);
+    REQUIRE(state.session_id == 1);
+
+    const auto full = small.bridge->QueryTextInputContext(1, 0, std::numeric_limits<std::int32_t>::max());
+    REQUIRE(full.result_code == TextInputResultCode::Ok);
+    REQUIRE(full.slice_start == 0);
+    REQUIRE(full.total_length == 23);
+    REQUIRE(full.text == "hello world\nsecond line");
+
+    // Validation semantics remain unchanged for stale sessions and out-of-bounds offsets.
+    REQUIRE(small.bridge->QueryTextInputContext(99, 0, 10).result_code == TextInputResultCode::SessionMismatch);
+    REQUIRE(small.bridge->QueryTextInputContext(1, -1, 10).result_code == TextInputResultCode::Rejected);
+    REQUIRE(small.bridge->QueryTextInputContext(1, 0, -1).result_code == TextInputResultCode::Rejected);
+    REQUIRE(small.bridge->QueryTextInputContext(1, 24, 1).result_code == TextInputResultCode::Rejected);
+  }
+
+  // 2. Large document (~100K lines, ~4.5 MB): simulate Android getExtractedText(0, INT_MAX) and
+  //    getCursorCapsMode(0, selStart) at caret line 50,000.
+  BridgeHarness large(BuildLargeCodeDocument(100'000));
+  const auto total_u16 = static_cast<TextOffset>(large.document->getLogicalUtf16Length());
+  REQUIRE(total_u16 > 4'000'000);
+
+  large.core->setCursorPosition({50'000, 10});
+  const auto begin = large.bridge->BeginTextInput(7);
+  const TextOffset caret = begin.selection.active;
+  REQUIRE(caret > 2'000'000);
+
+  // Android getExtractedText(0, INT32_MAX): must return a bounded caret-centered window in sub-millisecond time.
+  const auto t0 = std::chrono::steady_clock::now();
+  const auto extracted = large.bridge->QueryTextInputContext(7, 0, std::numeric_limits<std::int32_t>::max());
+  const auto elapsed_extracted_ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  REQUIRE(extracted.result_code == TextInputResultCode::Ok);
+  REQUIRE(extracted.total_length == total_u16);
+  const auto extracted_u16 = static_cast<TextOffset>(ce::StrUtil::utf16Length(extracted.text));
+  REQUIRE(extracted_u16 == 8192);
+  REQUIRE(extracted.slice_start > 0);
+  REQUIRE(extracted.slice_start <= caret);
+  REQUIRE(caret <= extracted.slice_start + extracted_u16);
+  REQUIRE(extracted.selection.active == caret);
+  REQUIRE(elapsed_extracted_ms < 50.0);
+
+  // Verify the returned slice matches the exact document content at [slice_start, slice_start + extracted_u16).
+  const auto expected_slice = large.document->getU8Text(
+      {large.document->getPositionFromCharIndex(static_cast<std::size_t>(extracted.slice_start)),
+       large.document->getPositionFromCharIndex(static_cast<std::size_t>(extracted.slice_start + extracted_u16))});
+  REQUIRE(extracted.text == expected_slice);
+
+  // Android getCursorCapsMode(0, selStart): must clamp to a bounded suffix immediately before the caret.
+  const auto t1 = std::chrono::steady_clock::now();
+  const auto caps_prefix = large.bridge->QueryTextInputContext(7, 0, caret);
+  const auto elapsed_caps_ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
+  REQUIRE(caps_prefix.result_code == TextInputResultCode::Ok);
+  const auto caps_u16 = static_cast<TextOffset>(ce::StrUtil::utf16Length(caps_prefix.text));
+  REQUIRE(caps_u16 == 8192);
+  REQUIRE(caps_prefix.slice_start + caps_u16 == caret);
+  REQUIRE(elapsed_caps_ms < 50.0);
+
+  // Regular small surrounding queries (getTextBeforeCursor / getTextAfterCursor) stay exact.
+  const auto before = large.bridge->QueryTextInputContext(7, caret - 64, 64);
+  REQUIRE(before.result_code == TextInputResultCode::Ok);
+  REQUIRE(before.slice_start == caret - 64);
+  REQUIRE(static_cast<TextOffset>(ce::StrUtil::utf16Length(before.text)) == 64);
+
+  const auto after = large.bridge->QueryTextInputContext(7, caret, 64);
+  REQUIRE(after.result_code == TextInputResultCode::Ok);
+  REQUIRE(after.slice_start == caret);
+  REQUIRE(static_cast<TextOffset>(ce::StrUtil::utf16Length(after.text)) == 64);
+
+  // Caret at document start with getExtractedText(0, INT32_MAX) returns leading [0, 8192).
+  large.core->setCursorPosition({0, 5});
+  const auto leading = large.bridge->QueryTextInputContext(7, 0, std::numeric_limits<std::int32_t>::max());
+  REQUIRE(leading.result_code == TextInputResultCode::Ok);
+  REQUIRE(leading.slice_start == 0);
+  REQUIRE(static_cast<TextOffset>(ce::StrUtil::utf16Length(leading.text)) == 8192);
+
+  // Select All over the entire 4.5 MB document still returns a bounded slice containing the active caret.
+  large.core->selectAll();
+  const auto all_sel = large.bridge->QueryTextInputContext(7, 0, std::numeric_limits<std::int32_t>::max());
+  REQUIRE(all_sel.result_code == TextInputResultCode::Ok);
+  const auto all_sel_u16 = static_cast<TextOffset>(ce::StrUtil::utf16Length(all_sel.text));
+  REQUIRE(all_sel_u16 == 8192);
+  REQUIRE(all_sel.slice_start <= all_sel.selection.active);
+  REQUIRE(all_sel.selection.active <= all_sel.slice_start + all_sel_u16);
+}
+
+TEST_CASE("TextInputBridge preserves surrogate boundaries and avoids full-line decode on ultra-long lines",
+          "[ui][ime][unicode][large]") {
+  // 1. Document of 6,000 four-byte emoji (12,000 UTF-16 code units > 8,192 cap).
+  std::string emojis;
+  emojis.reserve(6'000 * 4);
+  for (std::size_t i = 0; i < 6'000; ++i) {
+    emojis += "\xF0\x9F\x98\x80";  // U+1F600
+  }
+  BridgeHarness emoji_doc(std::move(emojis));
+  emoji_doc.core->setCursorPosition({0, 6'000});  // middle of document
+  emoji_doc.bridge->BeginTextInput(3);
+
+  const auto ctx = emoji_doc.bridge->QueryTextInputContext(3, 0, std::numeric_limits<std::int32_t>::max());
+  REQUIRE(ctx.result_code == TextInputResultCode::Ok);
+  REQUIRE(ctx.total_length == 12'000);
+  REQUIRE(ctx.slice_start % 2 == 0);
+  const auto ctx_u16 = static_cast<TextOffset>(ce::StrUtil::utf16Length(ctx.text));
+  REQUIRE(ctx_u16 > 0);
+  REQUIRE(ctx_u16 <= 8192);
+  REQUIRE(ctx_u16 % 2 == 0);
+  REQUIRE(ctx.slice_start + ctx_u16 <= ctx.total_length);
+
+  // 2. 2 MB single line with one emoji at offset 1,000,000: QueryTextInputGeometry must reject a split
+  //    surrogate and resolve valid offsets in O(log N) without decoding the full 2 MB line.
+  std::string mega_line(2'000'000, 'a');
+  mega_line.replace(1'000'000, 4, "\xF0\x9F\x98\x80");
+  BridgeHarness mega(std::move(mega_line));
+  mega.core->gotoPosition(0, 1'000'002);
+  mega.core->buildRenderModel(mega.model);
+  mega.bridge->BeginTextInput(5);
+
+  const auto t0 = std::chrono::steady_clock::now();
+  const auto split_geom = mega.bridge->QueryTextInputGeometry(5, {1'000'001, 1'000'001});
+  const auto valid_geom = mega.bridge->QueryTextInputGeometry(5, {1'000'002, 1'000'002});
+  const auto elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+
+  REQUIRE(split_geom.result_code == TextInputResultCode::Rejected);
+  REQUIRE(valid_geom.result_code == TextInputResultCode::Ok);
+  REQUIRE(valid_geom.caret.height > 0.0F);
+  REQUIRE(elapsed_ms < 50.0);
+}

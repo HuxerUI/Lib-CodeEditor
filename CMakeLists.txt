@@ -133,6 +133,7 @@ if (HUXERUI_CODEEDITOR_BUILD_TESTS)
             tests/test_options_validation.cpp
             tests/test_editor_theme.cpp
             tests/test_editor_controller.cpp
+            tests/test_text_input_bridge.cpp
             tests/test_ui_interaction.cpp
             tests/test_diff_ui.cpp
     )
@@ -140,6 +141,9 @@ if (HUXERUI_CODEEDITOR_BUILD_TESTS)
     if (WIN32)
         target_compile_definitions(codeeditor_ui_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
     endif ()
+    target_include_directories(codeeditor_ui_tests PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    )
     target_link_libraries(codeeditor_ui_tests
             PRIVATE
                 codeeditor
