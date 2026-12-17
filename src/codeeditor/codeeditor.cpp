@@ -1222,6 +1222,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     if (!focused) {
       UpdatePointerModifiers(KeyModifier::NONE);
       DismissCompletion();
+      HideSelectionMenu(SelectionMenuPhase::Hidden);
     }
     Invalidate();
   }
@@ -1234,6 +1235,10 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
       defer_events_ = true;
       Dispatch(core_->setViewport(viewport_));
       defer_events_ = false;
+      if (selection_menu_phase_ == SelectionMenuPhase::Visible) {
+        HideSelectionMenu(SelectionMenuPhase::Pending);
+        selection_menu_deadline_ = frame_time_ + 0.10;
+      }
       decorations_pending_ = true;
       if (geometry_change_handler_) geometry_change_handler_();
     }
@@ -2192,6 +2197,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     ViewFactory factory = [surface] { return surface; };
     selection_menu_layer_ = popup_.ShowAtAnchor(editor_anchor_, *anchor, std::move(factory), {
         .placement = {.side = AnchorSide::Above, .alignment = AnchorAlignment::Center},
+        .dismiss_on_outside_press = false,
         .retain_anchor_focus = true,
         .on_dismiss_request = [weak = weak_from_this()] {
           if (const auto editor = weak.lock()) editor->HideSelectionMenu(SelectionMenuPhase::Hidden);

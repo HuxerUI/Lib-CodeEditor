@@ -341,3 +341,80 @@ TEST_CASE("UI layout responds to compact/wide viewports, word wrap, themes, scal
   ui.Pump();
   REQUIRE_FALSE(editor.InsertText("blocked"));
 }
+
+TEST_CASE("UI touch selection menu does not intercept editor touches and dismisses on focus loss", "[ui][touch][selection]") {
+  const ce::EditorController editor;
+  std::optional<ce::SelectionMenuItemClickEvent> clicked_menu_item;
+  const UiTestApp app([&] {
+    const auto other_field = UseState(TextEditingValue{});
+    return Column{
+        ce::CodeEditor(editor, {
+            .document = "line zero\nline one\nline two\nalpha beta gamma\nline four\nline five\nline six\n",
+        })
+            .On<ce::EditorEvents::SelectionMenuItemClicked>([&](const auto& event) { clicked_menu_item = event; })
+            .With(Grow{}),
+        TextField(other_field).Label("Other").Placeholder("Other")
+            .OnChanged([other_field](const TextEditingValue& v) { other_field = v; }),
+    }.With(CrossAlign(CrossAxisAlignment::Stretch));
+  });
+
+  UiTest ui(app.app, {.viewport = {480, 320}});
+  ui.UpdateWindowLifecycleState(WindowLifecycleState::Active);
+  ui.Pump();
+  REQUIRE(editor.SetSelectionMenuItemProvider([](const ce::TextRange&) {
+    return std::vector<ce::SelectionMenuItem>{{"custom_copy", "CustomCopy"}};
+  }));
+
+  const auto beta_rect = editor.GetPositionRect({3, 8});
+  const auto line5_rect = editor.GetPositionRect({5, 2});
+  REQUIRE(beta_rect);
+  REQUIRE(line5_rect);
+
+  const Point beta_pt{beta_rect->x + 1.0F, beta_rect->y + beta_rect->height * 0.5F};
+  const Point line5_pt{line5_rect->x + 1.0F, line5_rect->y + line5_rect->height * 0.5F};
+
+  // Double-tap with Touch selects "beta" and shows the selection menu above line 3 after the 200 ms delay.
+  ui.TapAt(beta_pt, {.device_kind = PointerDeviceKind::Touch});
+  ui.TapAt(beta_pt, {.device_kind = PointerDeviceKind::Touch});
+  ui.Pump();
+  REQUIRE(editor.GetSelectedText() == "beta");
+  ui.Pump(250ms);
+  ui.Pump();
+  REQUIRE(ui.Find(UiSelector::Text("CustomCopy")).Exists());
+
+  // The very first touch inside the editor (e.g. grabbing a selection handle or tapping text) must pass straight
+  // through instead of being swallowed by a modal popup barrier.
+  ui.TapAt(line5_pt, {.device_kind = PointerDeviceKind::Touch});
+  ui.Pump();
+  REQUIRE(editor.GetCursorPosition());
+  REQUIRE(editor.GetCursorPosition()->line == 5);
+  REQUIRE_FALSE(editor.GetSelection().has_value());
+  REQUIRE_FALSE(ui.Find(UiSelector::Text("CustomCopy")).Exists());
+
+  // Reopen selection menu and verify tapping an item inside the menu still works while retaining focus.
+  ui.TapAt(beta_pt, {.device_kind = PointerDeviceKind::Touch});
+  ui.TapAt(beta_pt, {.device_kind = PointerDeviceKind::Touch});
+  ui.Pump();
+  REQUIRE(editor.GetSelectedText() == "beta");
+  ui.Pump(250ms);
+  ui.Pump();
+  REQUIRE(ui.Find(UiSelector::Text("CustomCopy")).Exists());
+  ui.Find(UiSelector::Text("CustomCopy")).Tap();
+  ui.Pump();
+  REQUIRE(clicked_menu_item);
+  REQUIRE(clicked_menu_item->item.id == "custom_copy");
+  REQUIRE_FALSE(ui.Find(UiSelector::Text("CustomCopy")).Exists());
+
+  // Reopen selection menu, then focus another control to verify it dismisses automatically on focus loss.
+  ui.TapAt(beta_pt, {.device_kind = PointerDeviceKind::Touch});
+  ui.TapAt(beta_pt, {.device_kind = PointerDeviceKind::Touch});
+  ui.Pump();
+  REQUIRE(editor.GetSelectedText() == "beta");
+  ui.Pump(250ms);
+  ui.Pump();
+  REQUIRE(ui.Find(UiSelector::Text("CustomCopy")).Exists());
+
+  ui.TapAt({240.0F, 300.0F}, {.device_kind = PointerDeviceKind::Touch});
+  ui.Pump();
+  REQUIRE_FALSE(ui.Find(UiSelector::Text("CustomCopy")).Exists());
+}
