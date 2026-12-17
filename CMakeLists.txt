@@ -112,6 +112,10 @@ if (HUXERUI_CODEEDITOR_BUILD_TESTS)
             tests/test_main.cpp
             tests/test_core.cpp
             tests/test_diff_engine.cpp
+            tests/test_linked_editing.cpp
+            tests/test_interaction.cpp
+            tests/test_ime.cpp
+            tests/test_editing.cpp
     )
     target_compile_features(codeeditor_core_tests PRIVATE cxx_std_20)
     if (WIN32)

@@ -418,3 +418,225 @@ TEST_CASE("UI touch selection menu does not intercept editor touches and dismiss
   ui.Pump();
   REQUIRE_FALSE(ui.Find(UiSelector::Text("CustomCopy")).Exists());
 }
+
+TEST_CASE("UI ultra-long wrapped line click and scrollbar drag do not jump back on decoration refresh",
+          "[ui][wrap][scroll][decorations]") {
+  class WrapFoldDecorationProvider final : public ce::DecorationProvider {
+   public:
+    std::set<ce::DecorationType> GetCapabilities() const override {
+      using T = ce::DecorationType;
+      return {T::SyntaxHighlight, T::OverlayHighlight, T::FoldRegion};
+    }
+
+    Task<void> ProvideDecorations(ce::DecorationContext context, ce::DecorationReceiver receiver) override {
+      ce::DecorationResult stage1;
+      stage1.syntax_spans.mode = ce::ApplyMode::ReplaceRange;
+      std::vector<ce::StyleSpan> syn;
+      for (std::uint32_t c = 0; c < 4096; c += 8) {
+        syn.push_back({c, 4, 1});
+      }
+      stage1.syntax_spans.values[0] = std::move(syn);
+      receiver.Accept(std::move(stage1));
+
+      if (!context.viewport_settled) co_return;
+
+      ce::DecorationResult stage2;
+      stage2.overlay_spans.mode = ce::ApplyMode::ReplaceRange;
+      stage2.overlay_spans.values[0] = {{16, 1, 2}, {64, 1, 2}};
+      stage2.fold_regions = {{}, ce::ApplyMode::ReplaceAll};
+      receiver.Accept(std::move(stage2));
+      co_return;
+    }
+  };
+
+  std::string long_json(300'000, 'a');
+  const ce::EditorController editor;
+  const ce::Document doc(long_json);
+  auto provider = std::make_shared<WrapFoldDecorationProvider>();
+  const UiTestApp app([&] {
+    ce::EditorOptions opts;
+    opts.document = doc;
+    opts.settings.wrap_mode = ce::WrapMode::WORD_BREAK;
+    opts.decoration_providers.push_back(provider);
+    return ce::CodeEditor(editor, std::move(opts));
+  });
+
+  UiTest ui(app.app, {.viewport = {800, 480}});
+  ui.UpdateWindowLifecycleState(WindowLifecycleState::Active);
+  for (int i = 0; i < 4; ++i) ui.Pump();
+
+  // Scroll via mouse wheel well past the highlighted prefix (0..4096).
+  for (int i = 0; i < 20; ++i) {
+    ui.SendScroll({.position = {300, 240}, .delta_y = 600.0F});
+  }
+  ui.Pump();
+  const double scrolled_y = editor.GetScrollMetrics()->scroll_y;
+  REQUIRE(scrolled_y > 8'000.0);
+
+  // Clicking in the unhighlighted area triggers cursor-changed decoration refresh; neither scroll nor cursor may jump.
+  ui.TapAt({300, 240}, {.device_kind = PointerDeviceKind::Mouse});
+  for (int i = 0; i < 6; ++i) ui.Pump();
+  REQUIRE(editor.GetScrollMetrics()->scroll_y == Catch::Approx(scrolled_y));
+  REQUIRE(editor.GetCursorPosition());
+  REQUIRE(editor.GetCursorPosition()->line == 0);
+  REQUIRE(editor.GetCursorPosition()->column > 30'000);
+
+  // Dragging the vertical scrollbar thumb down (10px inward from the 800px right edge, clear of
+  // Windows custom-chrome resize borders) and releasing must preserve scroll_y after decorations settle.
+  REQUIRE(editor.SetScroll(0.0, 0.0));
+  ui.Pump();
+  ui.Drag({790, 10}, {790, 260});
+  const double dragged_y = editor.GetScrollMetrics()->scroll_y;
+  REQUIRE(dragged_y > 10'000.0);
+  for (int i = 0; i < 6; ++i) ui.Pump();
+  REQUIRE(editor.GetScrollMetrics()->scroll_y == Catch::Approx(dragged_y));
+}
+
+TEST_CASE("UI linked editing supports Shift+Tab, Escape, pointer cancellation, controller API, and snippet completion",
+          "[ui][linked_editing]") {
+  const ce::EditorController editor;
+  const UiTestApp app([&] {
+    return ce::CodeEditor(editor, {.document = "head\n  for\n"});
+  });
+
+  UiTest ui(app.app, {.viewport = {640, 360}});
+  ui.UpdateWindowLifecycleState(WindowLifecycleState::Active);
+  ui.TapAt({120, 12}, {.device_kind = PointerDeviceKind::Mouse});
+  ui.Pump();
+
+  // 1) Snippet completion with text_edit + additional_text_edits expands and enters linked editing.
+  REQUIRE(editor.SetCursorPosition({1, 5}));
+  REQUIRE(editor.ShowCompletionItems({
+      ce::CompletionItem{
+          .label = "for-loop",
+          .insert_text_format = ce::InsertTextFormat::Snippet,
+          .text_edit = ce::TextEdit{{{1, 2}, {1, 5}}, "for (int ${1:i} = 0; ${1:i} < ${2:n}; ++${1:i}) {\n  $0\n}"},
+          .additional_text_edits = {{{{0, 0}, {0, 0}}, "// loop\n"}},
+          .sort_key = "a",
+          .kind = ce::CompletionItemKind::Snippet,
+      },
+  }));
+  ui.Pump();
+  ui.PressKey(Key::Enter);
+  ui.Pump();
+
+  REQUIRE(editor.IsInLinkedEditing());
+  REQUIRE(editor.GetDocument()->GetLineText(0) == "// loop");
+  REQUIRE(editor.GetDocument()->GetLineText(1) == "head");
+  REQUIRE(editor.GetDocument()->GetLineText(2) == "  for (int i = 0; i < n; ++i) {");
+  REQUIRE(editor.GetSelection() == ce::TextRange{{2, 11}, {2, 12}});
+
+  // Edit $1 -> updates all 3 mirrors, Tab -> $2, Shift+Tab -> back to $1, Escape -> cancels in place.
+  REQUIRE(editor.InsertText("idx"));
+  REQUIRE(editor.GetDocument()->GetLineText(2) == "  for (int idx = 0; idx < n; ++idx) {");
+
+  ui.PressKey(Key::Tab);
+  ui.Pump();
+  REQUIRE(editor.IsInLinkedEditing());
+  REQUIRE(editor.GetSelection() == ce::TextRange{{2, 26}, {2, 27}});
+  REQUIRE(editor.InsertText("len"));
+  REQUIRE(editor.GetDocument()->GetLineText(2) == "  for (int idx = 0; idx < len; ++idx) {");
+
+  ui.PressKey(Key::Tab, {.shift = true});
+  ui.Pump();
+  REQUIRE(editor.IsInLinkedEditing());
+  REQUIRE(editor.GetSelection() == ce::TextRange{{2, 11}, {2, 14}});
+
+  ui.PressKey(Key::Escape);
+  ui.Pump();
+  REQUIRE_FALSE(editor.IsInLinkedEditing());
+
+  // 2) EditorController::StartLinkedEditing / LinkedEditingNext / LinkedEditingPrevious / CancelLinkedEditing.
+  REQUIRE(editor.LoadDocument(ce::Document("lead alpha mid alpha tail\nsecond")));
+  ui.Pump();
+  REQUIRE(editor.StartLinkedEditing({
+      ce::TabStopGroup{1, {{{0, 5}, {0, 10}}, {{0, 15}, {0, 20}}}, "alpha"},
+      ce::TabStopGroup{2, {{{0, 21}, {0, 25}}}, "tail"},
+      ce::TabStopGroup{0, {{{1, 6}, {1, 6}}}, ""},
+  }));
+  REQUIRE(editor.IsInLinkedEditing());
+  REQUIRE(editor.GetSelection() == ce::TextRange{{0, 5}, {0, 10}});
+  REQUIRE(editor.InsertText("beta"));
+  REQUIRE(editor.GetDocument()->GetLineText(0) == "lead beta mid beta tail");
+
+  REQUIRE(editor.LinkedEditingNext());
+  REQUIRE(editor.GetSelection() == ce::TextRange{{0, 19}, {0, 23}});
+  REQUIRE(editor.LinkedEditingPrevious());
+  REQUIRE(editor.GetSelection() == ce::TextRange{{0, 5}, {0, 9}});
+
+  // 3) Pointer tap inside an active tab stop keeps linked editing active; tap outside cancels it.
+  REQUIRE(editor.SetCursorPosition({0, 6}));
+  ui.Pump();
+  const auto inside_rect = editor.GetCursorRect();
+  REQUIRE(inside_rect.has_value());
+  ui.TapAt({inside_rect->x + 1.0F, inside_rect->y + inside_rect->height * 0.5F},
+           {.device_kind = PointerDeviceKind::Mouse});
+  ui.Pump();
+  REQUIRE(editor.IsInLinkedEditing());
+
+  // Tap on line 1 col 0 ("second"), outside all tab stops -> cancels linked editing.
+  REQUIRE(editor.SetCursorPosition({1, 0}));
+  ui.Pump();
+  const auto outside_rect = editor.GetCursorRect();
+  REQUIRE(outside_rect.has_value());
+  ui.TapAt({outside_rect->x + 1.0F, outside_rect->y + outside_rect->height * 0.5F},
+           {.device_kind = PointerDeviceKind::Mouse});
+  ui.Pump();
+  REQUIRE_FALSE(editor.IsInLinkedEditing());
+
+  // Explicit CancelLinkedEditing works cleanly.
+  REQUIRE(editor.StartLinkedEditing({
+      ce::TabStopGroup{1, {{{0, 0}, {0, 4}}}, "lead"},
+  }));
+  REQUIRE(editor.IsInLinkedEditing());
+  REQUIRE(editor.CancelLinkedEditing());
+  REQUIRE_FALSE(editor.IsInLinkedEditing());
+}
+
+TEST_CASE("UI mobile touch double-tap at bottom of wrapped ultra-long line selects word without freezing",
+          "[ui][wrap][touch][long_line]") {
+  std::string text;
+  text.reserve(2'050'000);
+  while (text.size() < 2'000'000) {
+    text += "{\"node\":\"piece_012345\",\"ok\":true},";
+  }
+  const std::size_t target_col = text.size() + 9;
+  text += "{\"node\":\"bottom_identifier_token\",\"ok\":false}";
+
+  const ce::EditorController editor;
+  const ce::Document doc(text);
+  const UiTestApp app([&] {
+    ce::EditorOptions opts;
+    opts.document = doc;
+    opts.settings.wrap_mode = ce::WrapMode::WORD_BREAK;
+    return ce::CodeEditor(editor, std::move(opts));
+  });
+
+  UiTest ui(app.app, {.viewport = {390, 844}});
+  ui.UpdateWindowLifecycleState(WindowLifecycleState::Active);
+  ui.Pump();
+
+  const auto metrics = editor.GetScrollMetrics();
+  REQUIRE(metrics.has_value());
+  REQUIRE(metrics->max_scroll_y > 100'000.0);
+  REQUIRE(editor.SetScroll(0.0, metrics->max_scroll_y));
+  ui.Pump();
+  const double bottom_y = editor.GetScrollMetrics()->scroll_y;
+
+  REQUIRE(editor.SetCursorPosition({0, target_col + 15}));
+  ui.Pump();
+  const auto rect = editor.GetCursorRect();
+  REQUIRE(rect.has_value());
+
+  const Point pt{rect->x + 1.0F, rect->y + rect->height * 0.5F};
+  const auto t0 = std::chrono::steady_clock::now();
+  ui.TapAt(pt, {.device_kind = PointerDeviceKind::Touch});
+  ui.TapAt(pt, {.device_kind = PointerDeviceKind::Touch});
+  ui.Pump(300ms);
+  const double elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+
+  REQUIRE(editor.GetSelection() == ce::TextRange{{0, target_col}, {0, target_col + 23}});
+  REQUIRE(editor.GetSelectedText() == "bottom_identifier_token");
+  REQUIRE(editor.GetScrollMetrics()->scroll_y == Catch::Approx(bottom_y));
+  REQUIRE(elapsed_ms < 250.0);
+}

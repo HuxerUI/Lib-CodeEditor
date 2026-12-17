@@ -197,3 +197,78 @@ TEST_CASE("TextInputBridge preserves surrogate boundaries and avoids full-line d
   REQUIRE(valid_geom.caret.height > 0.0F);
   REQUIRE(elapsed_ms < 50.0);
 }
+
+TEST_CASE("TextInputBridge synchronizes linked editing across composition, commit, cancel, and surrounding delete",
+          "[ui][ime][linked_editing]") {
+  BridgeHarness harness("");
+  REQUIRE(harness.core->insertSnippet("let ${1:val} = ${1:val} + ${2:num}; $0").handled);
+  REQUIRE(harness.core->isInLinkedEditing());
+  REQUIRE(harness.document->getU8Text() == "let val = val + num; ");
+
+  const auto state = harness.bridge->BeginTextInput(11);
+  REQUIRE(state.session_id == 11);
+  REQUIRE(state.selection == TextSelection{4, 7});
+
+  // 1) Live composition updates synchronize every mirror and expose composition range through TextInputBridge.
+  const auto comp_res = harness.bridge->ApplyTextInput({
+      11,
+      {TextInputCommand{.kind = TextInputCommandKind::UpdateComposition, .text = "tmp"}},
+  });
+  REQUIRE(comp_res.result_code == TextInputResultCode::Ok);
+  REQUIRE(harness.core->hasComposition());
+  REQUIRE(harness.core->isInLinkedEditing());
+  REQUIRE(harness.document->getU8Text() == "let tmp = tmp + num; ");
+  REQUIRE(harness.bridge->State().composition == huxerui::TextRange{4, 7});
+
+  // 2) CancelComposition rolls back every mirror and keeps linked editing active.
+  const auto cancel_res = harness.bridge->ApplyTextInput({
+      11,
+      {TextInputCommand{.kind = TextInputCommandKind::CancelComposition}},
+  });
+  REQUIRE(cancel_res.result_code == TextInputResultCode::Ok);
+  REQUIRE_FALSE(harness.core->hasComposition());
+  REQUIRE(harness.core->isInLinkedEditing());
+  REQUIRE(harness.document->getU8Text() == "let val = val + num; ");
+  REQUIRE_FALSE(harness.bridge->State().composition.has_value());
+
+  // 3) Composition + CommitText updates all mirrors and keeps linked editing active for follow-up DeleteSurrounding.
+  REQUIRE(harness.bridge->ApplyTextInput({
+      11,
+      {TextInputCommand{.kind = TextInputCommandKind::UpdateComposition, .text = "cou"}},
+  }).result_code == TextInputResultCode::Ok);
+  const auto commit_res = harness.bridge->ApplyTextInput({
+      11,
+      {TextInputCommand{.kind = TextInputCommandKind::CommitText, .text = "count"}},
+  });
+  REQUIRE(commit_res.result_code == TextInputResultCode::Ok);
+  REQUIRE_FALSE(harness.core->hasComposition());
+  REQUIRE(harness.core->isInLinkedEditing());
+  REQUIRE(harness.document->getU8Text() == "let count = count + num; ");
+  REQUIRE(harness.bridge->State().selection == TextSelection{9, 9});
+
+  // 4) DeleteSurrounding inside primary range deletes symmetrically across all mirrors.
+  const auto del_res = harness.bridge->ApplyTextInput({
+      11,
+      {TextInputCommand{.kind = TextInputCommandKind::DeleteSurrounding, .delete_before = 2}},
+  });
+  REQUIRE(del_res.result_code == TextInputResultCode::Ok);
+  REQUIRE(harness.core->isInLinkedEditing());
+  REQUIRE(harness.document->getU8Text() == "let cou = cou + num; ");
+
+  const auto ctx = harness.bridge->QueryTextInputContext(11, 0, 128);
+  REQUIRE(ctx.result_code == TextInputResultCode::Ok);
+  REQUIRE(ctx.text == "let cou = cou + num; ");
+  REQUIRE(ctx.selection == TextSelection{7, 7});
+
+  // 5) Direct CommitText outside the primary range cancels linked editing while applying the text cleanly.
+  const auto outside_res = harness.bridge->ApplyTextInput({
+      11,
+      {
+          TextInputCommand{.kind = TextInputCommandKind::SetSelection, .selection_after = TextSelection{0, 3}},
+          TextInputCommand{.kind = TextInputCommandKind::CommitText, .text = "var"},
+      },
+  });
+  REQUIRE(outside_res.result_code == TextInputResultCode::Ok);
+  REQUIRE_FALSE(harness.core->isInLinkedEditing());
+  REQUIRE(harness.document->getU8Text() == "var cou = cou + num; ");
+}

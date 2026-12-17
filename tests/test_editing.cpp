@@ -1,0 +1,364 @@
+#include <catch2/catch_amalgamated.hpp>
+
+#include "core/document.h"
+#include "core/editor_core.h"
+#include "core/utility.h"
+
+#include <memory>
+#include <string>
+
+namespace {
+
+namespace ce = huxerui::codeeditor;
+
+class EditingTestMeasurer final : public ce::CoreTextMeasurer {
+ public:
+  float measureWidth(std::string_view utf8_text, int32_t) override {
+    return static_cast<float>(ce::StrUtil::utf16Length(utf8_text.data(), utf8_text.size())) * 8.0F;
+  }
+
+  float measureInlayHintWidth(std::string_view utf8_text) override {
+    return static_cast<float>(ce::StrUtil::utf16Length(utf8_text.data(), utf8_text.size())) * 7.0F;
+  }
+
+  float measureIconWidth(std::string_view) override { return 16.0F; }
+
+  ce::CoreFontMetrics getFontMetrics() override { return {-12.0F, 4.0F}; }
+};
+
+struct EditHarness {
+  std::shared_ptr<EditingTestMeasurer> measurer = std::make_shared<EditingTestMeasurer>();
+  ce::EditorCore editor{measurer, ce::CoreOptions{}};
+  std::shared_ptr<ce::CoreDocument> doc;
+  ce::EditorRenderModel model;
+
+  explicit EditHarness(std::string initial_text, huxerui::Size viewport = {640.0F, 320.0F}) {
+    editor.setViewport(viewport);
+    doc = std::make_shared<ce::CoreDocument>(std::move(initial_text));
+    editor.loadDocument(doc);
+    editor.buildRenderModel(model);
+  }
+
+  ce::EditorActionResult pressKey(ce::KeyCode code, ce::KeyModifier mods = ce::KeyModifier::NONE) {
+    ce::CoreKeyEvent event;
+    event.key_code = code;
+    event.modifiers = mods;
+    return editor.handleKeyEvent(event);
+  }
+};
+
+}  // namespace
+
+TEST_CASE("EditorCore auto-closing pairs handle insert, skip-over, context guard, selection wrap, and pair backspace",
+          "[core][editing][auto_close]") {
+  EditHarness h("");
+  h.editor.setAutoClosingPairs({{'(', ')'}, {'[', ']'}, {'{', '}'}, {'"', '"'}});
+
+  // 1. Insert open bracket at EOL auto-closes and leaves caret between pair.
+  h.editor.insertText("(");
+  REQUIRE(h.doc->getU8Text() == "()");
+  REQUIRE(h.editor.getCursorPosition() == ce::TextPosition{0, 1});
+
+  // 2. Typing matching closing bracket skips over instead of duplicating.
+  h.editor.insertText(")");
+  REQUIRE(h.doc->getU8Text() == "()");
+  REQUIRE(h.editor.getCursorPosition() == ce::TextPosition{0, 2});
+
+  // 3. Backspace between empty pair deletes both characters.
+  h.editor.setCursorPosition({0, 1});
+  h.editor.backspace();
+  REQUIRE(h.doc->getU8Text().empty());
+  REQUIRE(h.editor.getCursorPosition() == ce::TextPosition{0, 0});
+
+  // 4. Symmetric quote pair auto-closes and skips over on second quote.
+  h.editor.insertText("\"");
+  REQUIRE(h.doc->getU8Text() == "\"\"");
+  REQUIRE(h.editor.getCursorPosition() == ce::TextPosition{0, 1});
+  h.editor.insertText("\"");
+  REQUIRE(h.doc->getU8Text() == "\"\"");
+  REQUIRE(h.editor.getCursorPosition() == ce::TextPosition{0, 2});
+
+  // 5. Context guard: does NOT auto-close directly before an identifier, DOES auto-close before ';' or ','.
+  h.doc = std::make_shared<ce::CoreDocument>("foo;,");
+  h.editor.loadDocument(h.doc);
+  h.editor.setCursorPosition({0, 0});
+  h.editor.insertText("(");
+  REQUIRE(h.doc->getU8Text() == "(foo;,");
+  REQUIRE(h.editor.getCursorPosition() == ce::TextPosition{0, 1});
+
+  h.editor.setCursorPosition({0, 4});  // right before ';'
+  h.editor.insertText("(");
+  REQUIRE(h.doc->getU8Text() == "(foo();,");
+  REQUIRE(h.editor.getCursorPosition() == ce::TextPosition{0, 5});
+
+  // 6. Typing open bracket with non-empty selection wraps the selection.
+  h.doc = std::make_shared<ce::CoreDocument>("alpha beta");
+  h.editor.loadDocument(h.doc);
+  h.editor.setSelection({{0, 6}, {0, 10}});
+  h.editor.insertText("[");
+  REQUIRE(h.doc->getU8Text() == "alpha [beta]");
+
+  // 7. Ultra-long line (> 4096 cols) auto-closes and deletes pair on backspace without full-line decode.
+  std::string long_line(6'000, 'a');
+  h.doc = std::make_shared<ce::CoreDocument>(std::move(long_line));
+  h.editor.loadDocument(h.doc);
+  h.editor.setCursorPosition({0, 6'000});
+  h.editor.insertText("{");
+  REQUIRE(h.doc->getLineColumns(0) == 6'002);
+  REQUIRE(h.doc->getLineSliceU8(0, 5'999, 3) == "a{}");
+  REQUIRE(h.editor.getCursorPosition() == ce::TextPosition{0, 6'001});
+  h.editor.backspace();
+  REQUIRE(h.doc->getLineColumns(0) == 6'000);
+  REQUIRE(h.editor.getCursorPosition() == ce::TextPosition{0, 6'000});
+
+  // 8. Clearing auto-closing pairs disables auto-closing.
+  h.editor.setAutoClosingPairs({});
+  h.doc = std::make_shared<ce::CoreDocument>("");
+  h.editor.loadDocument(h.doc);
+  h.editor.insertText("(");
+  REQUIRE(h.doc->getU8Text() == "(");
+}
+
+TEST_CASE("EditorCore indentation covers backspace_unindent, auto_indent_mode, and INSERT_TAB including ultra-long lines",
+          "[core][editing][indent]") {
+  SECTION("backspace_unindent snaps leading spaces to tab stops and merges blank indented lines") {
+    EditHarness h("top\n        code\n    ");
+    h.editor.setTabSize(4);
+    h.editor.setBackspaceUnindent(true);
+
+    // 8 leading spaces before non-whitespace -> snaps to 4 spaces.
+    h.editor.setCursorPosition({1, 8});
+    h.editor.backspace();
+    REQUIRE(h.doc->getLineU8Text(1) == "    code");
+    REQUIRE(h.editor.getCursorPosition() == ce::TextPosition{1, 4});
+
+    // Non-aligned 6 leading spaces -> snaps back to previous tab stop (4 spaces).
+    h.editor.insertText("  ");
+    REQUIRE(h.doc->getLineU8Text(1) == "      code");
+    h.editor.backspace();
+    REQUIRE(h.doc->getLineU8Text(1) == "    code");
+
+    // Blank indented line (line 2) merges with previous line in a single backspace.
+    h.editor.setCursorPosition({2, 4});
+    h.editor.backspace();
+    REQUIRE(h.doc->getLineCount() == 2);
+    REQUIRE(h.doc->getLineU8Text(1) == "    code");
+
+    // With backspace_unindent disabled, backspace deletes only one space.
+    h.editor.setBackspaceUnindent(false);
+    h.editor.setCursorPosition({1, 4});
+    h.editor.backspace();
+    REQUIRE(h.doc->getLineU8Text(1) == "   code");
+    REQUIRE(h.editor.getCursorPosition() == ce::TextPosition{1, 3});
+  }
+
+  SECTION("auto_indent_mode KEEP_INDENT vs NONE on Enter") {
+    EditHarness h("    hello world");
+    h.editor.setAutoIndentMode(ce::AutoIndentMode::KEEP_INDENT);
+    h.editor.setCursorPosition({0, 9});
+    h.pressKey(ce::KeyCode::ENTER);
+    REQUIRE(h.doc->getU8Text() == "    hello\n     world");
+
+    h.doc = std::make_shared<ce::CoreDocument>("    hello world");
+    h.editor.loadDocument(h.doc);
+    h.editor.setAutoIndentMode(ce::AutoIndentMode::NONE);
+    h.editor.setCursorPosition({0, 9});
+    h.pressKey(ce::KeyCode::ENTER);
+    REQUIRE(h.doc->getU8Text() == "    hello\n world");
+  }
+
+  SECTION("INSERT_TAB respects insert_spaces, tab stops, and ultra-long line fast path") {
+    EditHarness h("ab");
+    h.editor.setTabSize(4);
+
+    // insert_spaces = false -> literal '\t'.
+    h.editor.setInsertSpaces(false);
+    h.editor.setCursorPosition({0, 2});
+    h.pressKey(ce::KeyCode::TAB);
+    REQUIRE(h.doc->getU8Text() == "ab\t");
+
+    // insert_spaces = true -> pads to next multiple of 4 (col 2 -> +2 spaces, col 4 -> +4 spaces).
+    h.doc = std::make_shared<ce::CoreDocument>("ab");
+    h.editor.loadDocument(h.doc);
+    h.editor.setInsertSpaces(true);
+    h.editor.setCursorPosition({0, 2});
+    h.pressKey(ce::KeyCode::TAB);
+    REQUIRE(h.doc->getU8Text() == "ab  ");
+    REQUIRE(h.editor.getCursorPosition() == ce::TextPosition{0, 4});
+    h.pressKey(ce::KeyCode::TAB);
+    REQUIRE(h.doc->getU8Text() == "ab      ");
+    REQUIRE(h.editor.getCursorPosition() == ce::TextPosition{0, 8});
+
+    // Ultra-long line (> 4096 cols): col 5002 with tab_size 4 inserts 2 spaces -> col 5004.
+    h.doc = std::make_shared<ce::CoreDocument>(std::string(5'002, 'x'));
+    h.editor.loadDocument(h.doc);
+    h.editor.setCursorPosition({0, 5'002});
+    h.pressKey(ce::KeyCode::TAB);
+    REQUIRE(h.doc->getLineColumns(0) == 5'004);
+    REQUIRE(h.doc->getLineSliceU8(0, 5'000, 4) == "xx  ");
+    REQUIRE(h.editor.getCursorPosition() == ce::TextPosition{0, 5'004});
+  }
+}
+
+TEST_CASE("EditorCore line operations cover moveLineUp/Down, copyLineUp/Down, insertLineAbove/Below, and deleteLine",
+          "[core][editing][line_ops]") {
+  SECTION("moveLineUp and moveLineDown on single line, multi-line selection, and document boundaries") {
+    EditHarness h("zero\none\ntwo\nthree");
+
+    // At top line: moveLineUp is a no-op.
+    h.editor.setCursorPosition({0, 2});
+    h.editor.moveLineUp();
+    REQUIRE(h.doc->getU8Text() == "zero\none\ntwo\nthree");
+
+    // Single line moveLineDown & moveLineUp.
+    h.editor.setCursorPosition({1, 2});
+    h.editor.moveLineDown();
+    REQUIRE(h.doc->getU8Text() == "zero\ntwo\none\nthree");
+    REQUIRE(h.editor.getCursorPosition() == ce::TextPosition{2, 2});
+
+    h.editor.moveLineUp();
+    REQUIRE(h.doc->getU8Text() == "zero\none\ntwo\nthree");
+    REQUIRE(h.editor.getCursorPosition() == ce::TextPosition{1, 2});
+
+    // At last line: moveLineDown is a no-op.
+    h.editor.setCursorPosition({3, 1});
+    h.editor.moveLineDown();
+    REQUIRE(h.doc->getU8Text() == "zero\none\ntwo\nthree");
+
+    // Multi-line selection ending at col 0 of line 3 covers only lines [1, 2], NOT line 3.
+    h.editor.setSelection({{1, 0}, {3, 0}});
+    h.editor.moveLineUp();
+    REQUIRE(h.doc->getU8Text() == "one\ntwo\nzero\nthree");
+    REQUIRE(h.editor.getSelection() == ce::TextRange{{0, 0}, {2, 0}});
+
+    // Single undo restores the whole block move and selection.
+    h.editor.undo();
+    REQUIRE(h.doc->getU8Text() == "zero\none\ntwo\nthree");
+    REQUIRE(h.editor.getSelection() == ce::TextRange{{1, 0}, {3, 0}});
+  }
+
+  SECTION("copyLineUp and copyLineDown on single line and multi-line selection") {
+    EditHarness h("alpha\nbeta\ngamma");
+
+    h.editor.setCursorPosition({1, 2});
+    h.editor.copyLineUp();
+    REQUIRE(h.doc->getU8Text() == "alpha\nbeta\nbeta\ngamma");
+    h.editor.undo();
+    REQUIRE(h.doc->getU8Text() == "alpha\nbeta\ngamma");
+
+    h.editor.setSelection({{0, 1}, {1, 2}});
+    h.editor.copyLineDown();
+    REQUIRE(h.doc->getU8Text() == "alpha\nbeta\nalpha\nbeta\ngamma");
+    h.editor.undo();
+    REQUIRE(h.doc->getU8Text() == "alpha\nbeta\ngamma");
+  }
+
+  SECTION("insertLineAbove, insertLineBelow, deleteLine, and read-only protection") {
+    EditHarness h("first\nsecond\nthird");
+
+    // insertLineAbove from middle of line 1 does not split "second".
+    h.editor.setCursorPosition({1, 3});
+    h.editor.insertLineAbove();
+    REQUIRE(h.doc->getU8Text() == "first\n\nsecond\nthird");
+    REQUIRE(h.editor.getCursorPosition() == ce::TextPosition{1, 0});
+    h.editor.undo();
+    REQUIRE(h.doc->getU8Text() == "first\nsecond\nthird");
+    REQUIRE(h.editor.getCursorPosition() == ce::TextPosition{1, 3});
+
+    // insertLineBelow from middle of line 0 inserts blank line 1 without splitting "first".
+    h.editor.setCursorPosition({0, 2});
+    h.editor.insertLineBelow();
+    REQUIRE(h.doc->getU8Text() == "first\n\nsecond\nthird");
+    REQUIRE(h.editor.getCursorPosition() == ce::TextPosition{1, 0});
+
+    // deleteLine on middle line, then last line, then only line.
+    h.editor.deleteLine();
+    REQUIRE(h.doc->getU8Text() == "first\nsecond\nthird");
+    h.editor.setCursorPosition({2, 0});
+    h.editor.deleteLine();
+    REQUIRE(h.doc->getU8Text() == "first\nsecond");
+    h.editor.setSelection({{0, 0}, {1, 3}});
+    h.editor.deleteLine();
+    REQUIRE(h.doc->getU8Text().empty());
+    REQUIRE(h.doc->getLineCount() == 1);
+
+    // Read-only blocks all line operations.
+    h.doc = std::make_shared<ce::CoreDocument>("a\nb");
+    h.editor.loadDocument(h.doc);
+    h.editor.setReadOnly(true);
+    h.editor.setCursorPosition({0, 0});
+    h.editor.moveLineDown();
+    h.editor.copyLineDown();
+    h.editor.insertLineBelow();
+    h.editor.insertLineAbove();
+    h.editor.deleteLine();
+    REQUIRE(h.doc->getU8Text() == "a\nb");
+  }
+}
+
+TEST_CASE("EditorCore soft-wrap CaretAffinity distinguishes UPSTREAM and DOWNSTREAM at visual row boundaries",
+          "[core][editing][affinity][wrap]") {
+  // Narrow viewport forces the 36-char line to wrap into multiple visual rows.
+  EditHarness h("0123456789abcdefghijABCDEFGHIJ012345", {160.0F, 200.0F});
+  h.editor.setWrapMode(ce::WrapMode::CHAR_BREAK);
+  h.editor.buildRenderModel(h.model);
+
+  REQUIRE(h.model.lines.size() >= 2);
+  REQUIRE(h.model.lines[0].logical_line == 0);
+  REQUIRE(h.model.lines[1].logical_line == 0);
+  REQUIRE(h.model.lines[0].wrap_index == 0);
+  REQUIRE(h.model.lines[1].wrap_index == 1);
+  REQUIRE_FALSE(h.model.lines[1].runs.empty());
+
+  const std::size_t wrap_col = h.model.lines[1].runs[0].column;
+  REQUIRE(wrap_col > 1);
+  REQUIRE(wrap_col < 36);
+
+  // Step right from (wrap_col - 1) onto the wrap boundary -> lands at UPSTREAM (end of visual row 0).
+  h.editor.setCursorPosition({0, wrap_col - 1});
+  h.editor.moveCursorRight();
+  REQUIRE(h.editor.getCursorPosition() == ce::TextPosition{0, wrap_col});
+  REQUIRE(h.editor.getCaretAffinity() == ce::CaretAffinity::UPSTREAM);
+
+  h.editor.buildRenderModel(h.model);
+  const ce::PointF upstream_pos = h.model.cursor.position;
+
+  // Step right again -> stays at same logical wrap_col, transitions to DOWNSTREAM (start of visual row 1).
+  h.editor.moveCursorRight();
+  REQUIRE(h.editor.getCursorPosition() == ce::TextPosition{0, wrap_col});
+  REQUIRE(h.editor.getCaretAffinity() == ce::CaretAffinity::DOWNSTREAM);
+
+  h.editor.buildRenderModel(h.model);
+  const ce::PointF downstream_pos = h.model.cursor.position;
+  REQUIRE(downstream_pos.y > upstream_pos.y + 4.0F);
+  REQUIRE(downstream_pos.x < upstream_pos.x - 8.0F);
+
+  // Step left from (wrap_col, DOWNSTREAM) -> stays at wrap_col, switches back to UPSTREAM on visual row 0.
+  h.editor.moveCursorLeft();
+  REQUIRE(h.editor.getCursorPosition() == ce::TextPosition{0, wrap_col});
+  REQUIRE(h.editor.getCaretAffinity() == ce::CaretAffinity::UPSTREAM);
+
+  h.editor.buildRenderModel(h.model);
+  REQUIRE(h.model.cursor.position.y == Catch::Approx(upstream_pos.y));
+  REQUIRE(h.model.cursor.position.x == Catch::Approx(upstream_pos.x));
+
+  // Step left once more -> moves back to (wrap_col - 1, DOWNSTREAM).
+  h.editor.moveCursorLeft();
+  REQUIRE(h.editor.getCursorPosition() == ce::TextPosition{0, wrap_col - 1});
+  REQUIRE(h.editor.getCaretAffinity() == ce::CaretAffinity::DOWNSTREAM);
+
+  // Visual vertical navigation across wrapped rows of the same logical line.
+  h.editor.setCursorPosition({0, 2});
+  h.editor.buildRenderModel(h.model);
+  const float row0_y = h.model.cursor.position.y;
+  h.editor.moveCursorDown();
+  h.editor.buildRenderModel(h.model);
+  REQUIRE(h.editor.getCursorPosition().line == 0);
+  REQUIRE(h.editor.getCursorPosition().column >= wrap_col);
+  REQUIRE(h.model.cursor.position.y > row0_y + 4.0F);
+
+  h.editor.moveCursorUp();
+  h.editor.buildRenderModel(h.model);
+  REQUIRE(h.editor.getCursorPosition().column < wrap_col);
+  REQUIRE(h.model.cursor.position.y == Catch::Approx(row0_y));
+}
