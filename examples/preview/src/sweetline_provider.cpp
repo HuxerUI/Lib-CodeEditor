@@ -244,6 +244,21 @@ ce::LineDecorations<ce::StyleSpan> ExtractSyntaxSpans(const sl::HighlightResult&
   return out;
 }
 
+SyntaxTruncationStatus ExtractTruncationStatus(const sl::HighlightResult& highlight, std::uint32_t limit_bytes) {
+  SyntaxTruncationStatus status;
+  status.limit_bytes = limit_bytes;
+  for (std::size_t rel = 0; rel < highlight.lines.size(); ++rel) {
+    if (highlight.lines[rel].isTruncated()) {
+      if (!status.truncated) {
+        status.truncated = true;
+        status.first_line = static_cast<std::size_t>(highlight.start_line) + rel;
+      }
+      ++status.truncated_lines;
+    }
+  }
+  return status;
+}
+
 std::vector<ce::IndentGuide> ExtractIndentGuides(const sl::IndentGuideResult& guides) {
   std::vector<ce::IndentGuide> out;
   out.reserve(guides.guide_lines.size());
@@ -288,15 +303,18 @@ struct SweetLineDecorationProvider::Analysis {
   std::optional<std::uint64_t> revision;
   std::optional<std::vector<ce::FoldRegion>> cached_full_folds;
 
-  void AnalyzeAndPublish(const ce::DecorationContext& context, const ce::DecorationReceiver& receiver,
-                         const std::vector<std::pair<std::size_t, std::string>>& extra_gutter_icons,
-                         std::stop_token stop = {});
+  std::optional<SyntaxTruncationStatus> AnalyzeAndPublish(
+      const ce::DecorationContext& context, const ce::DecorationReceiver& receiver,
+      const std::vector<std::pair<std::size_t, std::string>>& extra_gutter_icons, std::stop_token stop = {});
 };
 
 SweetLineDecorationProvider::SweetLineDecorationProvider(std::string syntax_json, std::string document_key,
                                                          GutterIconSource gutter_icons,
-                                                         SweetLineProviderOptions options)
-    : analysis_(std::make_shared<Analysis>()), gutter_icons_(std::move(gutter_icons)) {
+                                                         SweetLineProviderOptions options,
+                                                         TruncationCallback on_truncation_changed)
+    : analysis_(std::make_shared<Analysis>()),
+      gutter_icons_(std::move(gutter_icons)),
+      on_truncation_changed_(std::move(on_truncation_changed)) {
   analysis_->syntax_json = std::move(syntax_json);
   analysis_->document_key = std::move(document_key);
   analysis_->options = options;
@@ -305,6 +323,16 @@ SweetLineDecorationProvider::SweetLineDecorationProvider(std::string syntax_json
 
 void SweetLineDecorationProvider::SetSyntaxEnabled(bool enabled) {
   analysis_->syntax_enabled.store(enabled, std::memory_order_relaxed);
+  if (!enabled && last_truncation_.truncated) {
+    last_truncation_ = SyntaxTruncationStatus{false, 0, 0, analysis_->options.max_line_bytes};
+    if (on_truncation_changed_) {
+      on_truncation_changed_(last_truncation_);
+    }
+  }
+}
+
+void SweetLineDecorationProvider::SetTruncationCallback(TruncationCallback callback) {
+  on_truncation_changed_ = std::move(callback);
 }
 
 std::set<ce::DecorationType> SweetLineDecorationProvider::GetCapabilities() const {
@@ -319,12 +347,12 @@ std::set<ce::DecorationType> SweetLineDecorationProvider::GetCapabilities() cons
           Type::Diagnostic, Type::InlayHint, Type::CodeLens, Type::Link, Type::GutterIcon};
 }
 
-void SweetLineDecorationProvider::Analysis::AnalyzeAndPublish(
+std::optional<SyntaxTruncationStatus> SweetLineDecorationProvider::Analysis::AnalyzeAndPublish(
     const ce::DecorationContext& context, const ce::DecorationReceiver& receiver,
     const std::vector<std::pair<std::size_t, std::string>>& extra_gutter_icons, std::stop_token stop) {
   if (stop.stop_requested() || receiver.IsCancelled() || !context.document.IsValid() ||
       context.visible_line_range.isEmpty()) {
-    return;
+    return std::nullopt;
   }
 
   // Plain-text or syntax-disabled mode: clear syntax families and keep breakpoints.
@@ -344,7 +372,7 @@ void SweetLineDecorationProvider::Analysis::AnalyzeAndPublish(
       minimal.gutter_icons.values[line].push_back(ce::GutterIcon{icon});
     }
     receiver.Accept(std::move(minimal));
-    return;
+    return SyntaxTruncationStatus{false, 0, 0, options.max_line_bytes};
   }
 
   std::atomic<bool> cancelled{stop.stop_requested() || receiver.IsCancelled()};
@@ -364,7 +392,7 @@ void SweetLineDecorationProvider::Analysis::AnalyzeAndPublish(
     engine = std::move(next);
   }
   if (!syntax || is_cancelled()) {
-    return;
+    return std::nullopt;
   }
 
   const std::uint32_t read_cap =
@@ -404,13 +432,13 @@ void SweetLineDecorationProvider::Analysis::AnalyzeAndPublish(
   }
 
   if (!analyzer || is_cancelled()) {
-    return;
+    return std::nullopt;
   }
 
   const auto visible = context.visible_line_range;
   const auto total_lines = source->lineCount();
   if (total_lines == 0) {
-    return;
+    return SyntaxTruncationStatus{false, 0, 0, options.max_line_bytes};
   }
   const auto vis_start = static_cast<std::uint32_t>(std::max<std::int32_t>(0, visible.start));
   const auto vis_count = static_cast<std::uint32_t>(std::max<std::int32_t>(0, visible.length()));
@@ -423,13 +451,14 @@ void SweetLineDecorationProvider::Analysis::AnalyzeAndPublish(
   query_opts.budget = sl::Budget{0, 0, 6000, &cancelled};
   analyzer->queryHighlight(vis_start, vis_count, highlight_buf, query_opts);
   if (is_cancelled()) {
-    return;
+    return std::nullopt;
   }
+  SyntaxTruncationStatus truncation = ExtractTruncationStatus(highlight_buf, options.max_line_bytes);
 
   sl::Budget guide_budget{0, 0, 4000, &cancelled};
   analyzer->queryIndentGuides(vis_start, vis_count, indent_buf, guide_budget);
   if (is_cancelled()) {
-    return;
+    return std::nullopt;
   }
 
   {
@@ -439,12 +468,12 @@ void SweetLineDecorationProvider::Analysis::AnalyzeAndPublish(
     fast_stage.indent_guides.mode = ce::ApplyMode::ReplaceAll;
     fast_stage.indent_guides.values = ExtractIndentGuides(indent_buf);
     if (!receiver.Accept(std::move(fast_stage))) {
-      return;
+      return std::nullopt;
     }
   }
 
   if (!context.viewport_settled || is_cancelled()) {
-    return;
+    return truncation;
   }
 
   // Stage 2: Settled viewport enrichments (rainbow brackets, folds, token adornments).
@@ -454,7 +483,7 @@ void SweetLineDecorationProvider::Analysis::AnalyzeAndPublish(
   sl::Budget bracket_budget{0, 0, 6000, &cancelled};
   analyzer->queryBracketPairs(vis_start, vis_count, bracket_buf, sl::ColumnUnit::UTF16_CODE_UNITS, bracket_budget);
   if (is_cancelled()) {
-    return;
+    return truncation;
   }
 
   rich_stage.overlay_spans.mode = ce::ApplyMode::ReplaceRange;
@@ -489,7 +518,7 @@ void SweetLineDecorationProvider::Analysis::AnalyzeAndPublish(
       sl::Budget full_fold_budget{0, 0, 20000, &cancelled};
       analyzer->queryIndentGuides(0, total_lines, fold_buf, full_fold_budget);
       if (is_cancelled()) {
-        return;
+        return truncation;
       }
       cached_full_folds = ExtractFoldRegions(fold_buf);
     }
@@ -500,7 +529,7 @@ void SweetLineDecorationProvider::Analysis::AnalyzeAndPublish(
     sl::Budget local_fold_budget{0, 0, 5000, &cancelled};
     analyzer->queryIndentGuides(req_start, req_count, fold_buf, local_fold_budget);
     if (is_cancelled()) {
-      return;
+      return truncation;
     }
     rich_stage.fold_regions = {ExtractFoldRegions(fold_buf), ce::ApplyMode::ReplaceAll};
   }
@@ -641,7 +670,7 @@ void SweetLineDecorationProvider::Analysis::AnalyzeAndPublish(
   }
 
   if (!receiver.Accept(std::move(rich_stage))) {
-    return;
+    return truncation;
   }
 
   // Stage 3: If Stage 1 used approximate lookback (e.g. jumped straight to line 900,000),
@@ -652,7 +681,7 @@ void SweetLineDecorationProvider::Analysis::AnalyzeAndPublish(
       sl::Budget chunk_budget{0, 0, 15000, &cancelled};
       const sl::AdvanceResult adv = analyzer->advanceHighlight(vis_end, chunk_budget);
       if (adv.status == sl::AdvanceStatus::CANCELLED || is_cancelled()) {
-        return;
+        return truncation;
       }
       if (adv.exact_frontier_line > vis_end || adv.status == sl::AdvanceStatus::COMPLETE) {
         sl::HighlightQueryOptions exact_opts;
@@ -661,15 +690,17 @@ void SweetLineDecorationProvider::Analysis::AnalyzeAndPublish(
         exact_opts.budget = sl::Budget{0, 0, 6000, &cancelled};
         analyzer->queryHighlight(vis_start, vis_count, highlight_buf, exact_opts);
         if (!is_cancelled() && !highlight_buf.is_approximate) {
+          truncation = ExtractTruncationStatus(highlight_buf, options.max_line_bytes);
           ce::DecorationResult refined;
           refined.syntax_spans.mode = ce::ApplyMode::ReplaceRange;
           refined.syntax_spans.values = ExtractSyntaxSpans(highlight_buf);
           receiver.Accept(std::move(refined));
         }
-        return;
+        return truncation;
       }
     }
   }
+  return truncation;
 }
 
 huxerui::Task<void> SweetLineDecorationProvider::ProvideDecorations(ce::DecorationContext context,
@@ -679,17 +710,23 @@ huxerui::Task<void> SweetLineDecorationProvider::ProvideDecorations(ce::Decorati
     extra_gutter_icons = gutter_icons_(static_cast<std::size_t>(context.visible_line_range.start),
                                        static_cast<std::size_t>(context.visible_line_range.end));
   }
+  std::optional<SyntaxTruncationStatus> status;
 #if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
-  analysis_->AnalyzeAndPublish(context, receiver, extra_gutter_icons);
-  co_return;
+  status = analysis_->AnalyzeAndPublish(context, receiver, extra_gutter_icons);
 #else
-  co_await worker_.Run(
+  status = co_await worker_.Run(
       [](std::stop_token stop, std::shared_ptr<Analysis> analysis, ce::DecorationContext request,
          ce::DecorationReceiver target, std::vector<std::pair<std::size_t, std::string>> icons) {
-        analysis->AnalyzeAndPublish(request, target, icons, stop);
+        return analysis->AnalyzeAndPublish(request, target, icons, stop);
       },
-      analysis_, std::move(context), std::move(receiver), std::move(extra_gutter_icons));
+      analysis_, std::move(context), receiver, std::move(extra_gutter_icons));
 #endif
+  if (status && !receiver.IsCancelled() && *status != last_truncation_) {
+    last_truncation_ = *status;
+    if (on_truncation_changed_) {
+      on_truncation_changed_(last_truncation_);
+    }
+  }
 }
 
 }  // namespace demo

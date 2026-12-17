@@ -162,6 +162,7 @@ struct SemanticColors {
   Color added;
   Color removed;
   Color modified;
+  Color warning;
   Color sidebar_bg;
 };
 
@@ -171,6 +172,7 @@ SemanticColors WorkbenchSemantics(bool dark) {
         .added = Color::Rgb(115, 201, 145),
         .removed = Color::Rgb(224, 108, 117),
         .modified = Color::Rgb(122, 162, 247),
+        .warning = Color::Rgb(224, 175, 104),
         .sidebar_bg = Color::Rgb(22, 25, 30),
     };
   }
@@ -178,6 +180,7 @@ SemanticColors WorkbenchSemantics(bool dark) {
       .added = Color::Rgb(26, 127, 55),
       .removed = Color::Rgb(207, 34, 46),
       .modified = Color::Rgb(9, 105, 218),
+      .warning = Color::Rgb(217, 119, 6),
       .sidebar_bg = Color::Rgb(243, 245, 248),
   };
 }
@@ -773,7 +776,7 @@ View ExplorerSidebar(std::string active_id, std::optional<std::string> local_tit
 }
 
 [[huxerui::composable]]
-View StatusAction(std::string label, Color text_color, const char* tooltip, std::function<void()> action) {
+View StatusAction(std::string label, Color text_color, std::string tooltip, std::function<void()> action) {
   const auto hovered = UseState(false);
   const auto& colors = UseTheme().colors;
   return Text(std::move(label))
@@ -783,7 +786,7 @@ View StatusAction(std::string label, Color text_color, const char* tooltip, std:
             Background(hovered.Get() ? colors.surface_container_high : Color::Transparent()),
             CornerRadius(3.0F),
             PointerCursor(PointerCursorKind::Hand),
-            Tooltip(tooltip))
+            Tooltip(std::move(tooltip)))
       .OnClick(std::move(action))
       .On<ViewEvents::Hover>([hovered](const HoverEvent& event) {
         if (event.type == HoverEventType::Enter) hovered = true;
@@ -971,6 +974,7 @@ View WorkbenchStatusBar(
     State<ce::TextPosition> cursor,
     State<std::optional<ce::TextRange>> selection,
     State<DiffSummaryStats> diff_stats,
+    State<demo::SyntaxTruncationStatus> syntax_truncation,
     std::function<void()> on_click_position,
     std::function<void()> on_toggle_wrap,
     std::function<void(bool)> on_toggle_syntax
@@ -1000,6 +1004,18 @@ View WorkbenchStatusBar(
   const std::string metrics = demo::FormatCount(total_lines) + " lines, " + demo::FormatByteSize(total_bytes);
   const std::string pos_label = "Ln " + demo::FormatCount(cursor->line + 1) + ", Col " +
       demo::FormatCount(cursor->column + 1);
+  const demo::SyntaxTruncationStatus trunc = syntax_truncation.Get();
+  View truncation_badge;
+  if (!is_diff && syntax_enabled && has_syntax && trunc.truncated) {
+    const std::string cap_label = demo::FormatByteSize(trunc.limit_bytes);
+    const std::string detail = "Ln " + demo::FormatCount(trunc.first_line + 1) +
+        " syntax highlighting capped at " + cap_label + " for long-line responsiveness";
+    truncation_badge = StatusAction(
+        compact ? ("HL " + cap_label) : ("HL capped (" + cap_label + ")"),
+        sem.warning,
+        detail,
+        [status, detail] { status = detail; });
+  }
 
   return Row {
     Text(status)
@@ -1007,6 +1023,7 @@ View WorkbenchStatusBar(
         .Overflow(TextOverflow::Ellipsis)
         .With(Grow(), ClipChildren(), Semantics{.live_region = SemanticLiveRegion::Polite}),
     std::move(diff_summary),
+    std::move(truncation_badge),
     compact ? View{} : Text(metrics).Style({Font::System(11.0F), colors.on_surface_variant}),
     !is_diff
         ? StatusAction(pos_label, colors.on_surface_variant, "Go to line (Cmd/Ctrl+G)", std::move(on_click_position))
@@ -1042,7 +1059,8 @@ ce::EditorOptions MakeEditorOptions(
     const FontFamily& font_family,
     State<std::vector<std::size_t>> breakpoints,
     std::map<std::string, std::shared_ptr<demo::SweetLineDecorationProvider>>& provider_cache,
-    const std::shared_ptr<DemoCompletionProvider>& completion
+    const std::shared_ptr<DemoCompletionProvider>& completion,
+    demo::SweetLineDecorationProvider::TruncationCallback on_truncation_changed
 ) {
   ce::EditorOptions options;
   options.completion_providers.push_back(completion);
@@ -1064,9 +1082,11 @@ ce::EditorOptions MakeEditorOptions(
           }
           return icons;
         },
-        provider_opts);
+        provider_opts,
+        std::move(on_truncation_changed));
     it = provider_cache.emplace(sample.id, std::move(created)).first;
   } else {
+    it->second->SetTruncationCallback(std::move(on_truncation_changed));
     it->second->SetSyntaxEnabled(settings.syntax_enabled);
   }
   options.decoration_providers.push_back(it->second);
@@ -1136,6 +1156,7 @@ View EditorWorkbench(State<DemoSettings> settings, DemoSearch search, State<bool
   const auto document_revision = UseState<std::size_t>(0);
   const auto live_line_count = UseState(std::size_t{active_sample.Get()->line_count});
   const auto live_byte_length = UseState(std::size_t{active_sample.Get()->byte_length});
+  const auto syntax_truncation = UseState(demo::SyntaxTruncationStatus{});
 
   const auto sample = active_sample.Get();
   const auto editor = search.Editor();
@@ -1145,7 +1166,8 @@ View EditorWorkbench(State<DemoSettings> settings, DemoSearch search, State<bool
 
   const auto commit_sample = [active_sample, search, goto_open, diff_controller_state, diff_mount_id, editor_mount_id,
                               diff_stats, breakpoints, cursor, selection, history, live_line_count, live_byte_length,
-                              sidebar_open, compact](std::shared_ptr<demo::LoadedSample> next) {
+                              syntax_truncation, providers, sidebar_open,
+                              compact](std::shared_ptr<demo::LoadedSample> next) {
     const bool was_diff = active_sample.Get() && active_sample.Get()->is_diff;
     const bool next_diff = next->is_diff;
     if (search.Mode() != SearchMode::Closed) search.Close();
@@ -1157,6 +1179,11 @@ View EditorWorkbench(State<DemoSettings> settings, DemoSearch search, State<bool
     diff_stats = DiffSummaryStats{};
     live_line_count = next->line_count;
     live_byte_length = next->byte_length;
+    if (const auto pit = providers->find(next->id); pit != providers->end()) {
+      syntax_truncation = pit->second->LastTruncationStatus();
+    } else {
+      syntax_truncation = demo::SyntaxTruncationStatus{};
+    }
 
     if (next_diff) {
       diff_controller_state = ce::DiffController{};
@@ -1290,7 +1317,13 @@ View EditorWorkbench(State<DemoSettings> settings, DemoSearch search, State<bool
   };
 
   const FontFamily font_family = settings->maple ? LoadMapleFamily(settings->ligatures) : FontFamily::Monospace();
-  auto options = MakeEditorOptions(*sample, settings, font_family, breakpoints, *providers, completion);
+  auto options = MakeEditorOptions(
+      *sample, settings, font_family, breakpoints, *providers, completion,
+      [active_sample, syntax_truncation, sample_id = sample->id](const demo::SyntaxTruncationStatus& status) {
+        if (active_sample.Get() && active_sample.Get()->id == sample_id) {
+          syntax_truncation = status;
+        }
+      });
   options.document = sample->document;
 
   const auto renderer = settings->custom_completion_rows ? DemoCompletionRows(*options.theme)
@@ -1483,7 +1516,7 @@ View EditorWorkbench(State<DemoSettings> settings, DemoSearch search, State<bool
     Divider(),
     WorkbenchStatusBar(sample->language, live_line_count.Get(), live_byte_length.Get(), is_diff,
                        settings->wrap, settings->syntax_enabled, !sample->syntax_json.empty(), dark,
-                       search.status, cursor, selection, diff_stats,
+                       search.status, cursor, selection, diff_stats, syntax_truncation,
                        [goto_open, search] {
                          if (search.Mode() != SearchMode::Closed) search.Close();
                          goto_open = true;
