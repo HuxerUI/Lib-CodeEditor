@@ -73,15 +73,17 @@ set(SWEETLINE_BUILD_WASM_EMBIND OFF CACHE BOOL "" FORCE)
 set(SWEETLINE_BUILD_APPLE_FRAMEWORK OFF CACHE BOOL "" FORCE)
 set(CODEEDITOR_SWEETLINE_GIT_REPOSITORY "https://github.com/FinalScave/SweetLine.git"
         CACHE STRING "Git repository for SweetLine fetched by the preview app")
-set(CODEEDITOR_SWEETLINE_GIT_TAG "1.3.2"
+set(CODEEDITOR_SWEETLINE_GIT_TAG "31a5fe3f8411aada3324d1388312b1581d284ac9"
         CACHE STRING "Git tag or commit for SweetLine fetched by the preview app")
 
 include(FetchContent)
 set(_sweetline_fetch_args
         GIT_REPOSITORY "${CODEEDITOR_SWEETLINE_GIT_REPOSITORY}"
         GIT_TAG "${CODEEDITOR_SWEETLINE_GIT_TAG}"
-        GIT_SHALLOW TRUE
 )
+if (NOT CODEEDITOR_SWEETLINE_GIT_TAG MATCHES "^[0-9a-fA-F]{40}$")
+    list(APPEND _sweetline_fetch_args GIT_SHALLOW TRUE)
+endif ()
 if (CMAKE_VERSION VERSION_GREATER_EQUAL "3.28")
     list(APPEND _sweetline_fetch_args EXCLUDE_FROM_ALL)
 endif ()

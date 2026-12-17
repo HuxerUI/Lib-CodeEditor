@@ -462,7 +462,7 @@ View CompletionPopupView(CompletionPopupContent content) {
          Padding(EdgeInsets::Symmetric(kCompletionPanelPaddingH, kCompletionPanelPaddingV)),
          CrossAlign(CrossAxisAlignment::Stretch), Background(content.colors.background),
          Border{content.colors.border}, CornerRadius(12.0F), ClipChildren(),
-         Shadow{.color = Color::Rgb(0, 0, 0, 0.26F), .offset = {0.0F, 4.0F}, .blur_radius = 10.0F});
+         Shadow{.color = Color::Rgb(0, 0, 0, 0.26F), .blur_radius = 10.0F});
 }
 
 // Converts "(){}[]" style pair strings into the core's bracket pair list.
@@ -2187,7 +2187,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
         .ScrollAxis(Axis::Horizontal)
         .With(huxerui::Frame{.height = kSelectionMenuHeight, .max_width = std::max(1.0F, viewport_.width - 16.0F)},
               Background(theme_.selection_menu_background_color), CornerRadius(8.0F), ClipChildren(),
-              Shadow{.color = Color::Rgb(0, 0, 0, 0.24F), .offset = {0.0F, 2.0F}, .blur_radius = 6.0F},
+              Shadow{.color = Color::Rgb(0, 0, 0, 0.24F), .blur_radius = 6.0F},
               Semantics{.role = SemanticRole::Menu});
     ViewFactory factory = [surface] { return surface; };
     selection_menu_layer_ = popup_.ShowAtAnchor(editor_anchor_, *anchor, std::move(factory), {

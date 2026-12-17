@@ -660,7 +660,7 @@ void PieceTree::initFromPage(const TextBufferPage& page) {
   m_root_ = buildTreeFromPieces(std::move(pieces));
 }
 
-PieceTreeSpan PieceTree::makePiece(const TextBufferPage& page, uint32_t byte_offset, uint32_t byte_length) {
+PieceTreeSpan PieceTree::makePiece(const TextBufferPage& page, size_t byte_offset, uint32_t byte_length) {
   PieceTreeSpan piece;
   piece.page = page;
   piece.byte_offset = byte_offset;
@@ -814,7 +814,7 @@ std::vector<PieceTreeSpan> PieceTree::chunkPage(const TextBufferPage& page, size
         }
       }
     }
-    result.push_back(makePiece(page, static_cast<uint32_t>(pos), static_cast<uint32_t>(chunk_end - pos)));
+    result.push_back(makePiece(page, pos, static_cast<uint32_t>(chunk_end - pos)));
     pos = chunk_end;
   }
   return result;

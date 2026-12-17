@@ -189,6 +189,12 @@ android {
         }
     }
 
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
+    }
+
     lintOptions {
         checkReleaseBuilds = false
         abortOnError = false

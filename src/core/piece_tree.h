@@ -55,7 +55,7 @@ struct TextBufferPage {
 /// across B-Tree nodes.
 struct PieceTreeSpan {
   TextBufferPage page;
-  uint32_t byte_offset{0};
+  size_t byte_offset{0};
   uint32_t byte_length{0};
   /// Logical UTF-16 length where each line ending (\n, \r, \r\n) counts as 1 code unit.
   uint32_t utf16_length{0};
@@ -193,7 +193,7 @@ class PieceTree {
 
   std::vector<PieceTreeSpan> appendToEditPages(std::string_view text);
 
-  static PieceTreeSpan makePiece(const TextBufferPage& page, uint32_t byte_offset, uint32_t byte_length);
+  static PieceTreeSpan makePiece(const TextBufferPage& page, size_t byte_offset, uint32_t byte_length);
 
   static PieceTreeSpan slicePiece(const PieceTreeSpan& piece, uint32_t sub_offset, uint32_t sub_length);
 

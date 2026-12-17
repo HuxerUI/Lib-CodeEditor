@@ -1,9 +1,15 @@
 #include "sweetline_provider.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <cstdint>
+#include <limits>
+#include <optional>
+#include <stop_token>
 #include <string_view>
 
-#include <sweetline/highlight.h>
+#include <sweetline/sweetline.h>
 
 namespace demo {
 namespace {
@@ -11,43 +17,56 @@ namespace {
 namespace ce = huxerui::codeeditor;
 namespace sl = sweetline;
 
-// Style names registered on the SweetLine engine; the ids match the
-// EditorStyle palette the editor registers on its core.
-void RegisterEngineStyles(const sl::SharedPtr<sl::HighlightEngine>& engine) {
-  const auto name = [&engine](const char* key, int32_t id) { engine->registerStyleName(key, static_cast<uint32_t>(id)); };
-  name("keyword", static_cast<int32_t>(ce::EditorStyle::Keyword));
-  name("type", static_cast<int32_t>(ce::EditorStyle::Type));
-  name("class", static_cast<int32_t>(ce::EditorStyle::Class));
-  name("method", static_cast<int32_t>(ce::EditorStyle::Function));
-  name("function", static_cast<int32_t>(ce::EditorStyle::Function));
-  name("variable", static_cast<int32_t>(ce::EditorStyle::Variable));
-  name("field", static_cast<int32_t>(ce::EditorStyle::Variable));
-  name("string", static_cast<int32_t>(ce::EditorStyle::String));
-  name("number", static_cast<int32_t>(ce::EditorStyle::Number));
-  name("comment", static_cast<int32_t>(ce::EditorStyle::Comment));
-  name("preprocessor", static_cast<int32_t>(ce::EditorStyle::Preprocessor));
-  name("macro", static_cast<int32_t>(ce::EditorStyle::Preprocessor));
-  name("builtin", static_cast<int32_t>(ce::EditorStyle::Builtin));
-  name("punctuation", static_cast<int32_t>(ce::EditorStyle::Punctuation));
-  name("annotation", static_cast<int32_t>(ce::EditorStyle::Annotation));
-  name("url", static_cast<int32_t>(ce::EditorStyle::Url));
+constexpr std::uint32_t kMaxFullFoldLines = 25000;
+constexpr std::uint32_t kDefaultReadColumnCap = 24576;
+
+void RegisterEngineStyles(sl::Engine& engine) {
+  const auto bind = [&engine](const char* key, ce::EditorStyle style) {
+    engine.registerStyle(key, static_cast<int32_t>(style));
+  };
+  bind("keyword", ce::EditorStyle::Keyword);
+  bind("type", ce::EditorStyle::Type);
+  bind("class", ce::EditorStyle::Class);
+  bind("method", ce::EditorStyle::Function);
+  bind("function", ce::EditorStyle::Function);
+  bind("variable", ce::EditorStyle::Variable);
+  bind("field", ce::EditorStyle::Variable);
+  bind("string", ce::EditorStyle::String);
+  bind("number", ce::EditorStyle::Number);
+  bind("comment", ce::EditorStyle::Comment);
+  bind("preprocessor", ce::EditorStyle::Preprocessor);
+  bind("macro", ce::EditorStyle::Preprocessor);
+  bind("builtin", ce::EditorStyle::Builtin);
+  bind("punctuation", ce::EditorStyle::Punctuation);
+  bind("annotation", ce::EditorStyle::Annotation);
+  bind("url", ce::EditorStyle::Url);
 }
 
-size_t FindIgnoreCase(std::string_view text, const char* needle) {
-  const std::string_view hay = text;
-  const std::string_view sub{needle};
-  if (sub.empty() || hay.size() < sub.size()) {
-    return std::string::npos;
+std::uint32_t CountLineBreaks(std::string_view text) {
+  std::uint32_t breaks = 0;
+  for (std::size_t i = 0; i < text.size(); ++i) {
+    if (text[i] == '\r') {
+      ++breaks;
+      if (i + 1 < text.size() && text[i + 1] == '\n') {
+        ++i;
+      }
+    } else if (text[i] == '\n') {
+      ++breaks;
+    }
   }
-  for (size_t index = 0; index + sub.size() <= hay.size(); ++index) {
+  return breaks;
+}
+
+std::size_t FindIgnoreCase(std::string_view hay, std::string_view sub) {
+  if (sub.empty() || hay.size() < sub.size()) {
+    return std::string_view::npos;
+  }
+  for (std::size_t index = 0; index + sub.size() <= hay.size(); ++index) {
     bool matched = true;
-    for (size_t offset = 0; offset < sub.size(); ++offset) {
-      const char left = hay[index + offset];
-      const char right = sub[offset];
-      const bool equal = left == right ||
-          (left >= 'a' && left <= 'z' ? left - 'a' + 'A' : left) ==
-              (right >= 'a' && right <= 'z' ? right - 'a' + 'A' : right);
-      if (!equal) {
+    for (std::size_t offset = 0; offset < sub.size(); ++offset) {
+      const unsigned char left = static_cast<unsigned char>(hay[index + offset]);
+      const unsigned char right = static_cast<unsigned char>(sub[offset]);
+      if (std::tolower(left) != std::tolower(right)) {
         matched = false;
         break;
       }
@@ -56,65 +75,198 @@ size_t FindIgnoreCase(std::string_view text, const char* needle) {
       return index;
     }
   }
-  return std::string::npos;
+  return std::string_view::npos;
 }
 
-// TokenSpan and BracketToken both expose a single-line `.range`.
-bool IsSingleLine(const auto& token) {
-  return token.range.start.line == token.range.end.line;
+int32_t HexNibble(char ch) {
+  if (ch >= '0' && ch <= '9') return ch - '0';
+  if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+  if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+  return -1;
 }
 
-std::string_view TokenLiteral(const sl::Document& document, const sl::TokenSpan& token) {
-  if (token.range.start.line >= document.getLineCount()) {
-    return {};
+// Parses #RGB, #RRGGBB, "#RGB", "#RRGGBB", or 0xAARRGGBB literals into 0xAARRGGBB.
+bool ParseColorLiteral(std::string_view literal, int32_t& value) {
+  if (literal.size() >= 2 &&
+      ((literal.front() == '"' && literal.back() == '"') || (literal.front() == '\'' && literal.back() == '\''))) {
+    literal = literal.substr(1, literal.size() - 2);
   }
-  const sl::DocumentLine& line = document.getLine(token.range.start.line);
-  const size_t column = token.range.start.column;
-  if (column >= line.text.size()) {
-    return {};
+  if (literal.size() == 10 && literal[0] == '0' && (literal[1] == 'x' || literal[1] == 'X')) {
+    std::uint32_t argb = 0;
+    for (std::size_t i = 2; i < 10; ++i) {
+      const int32_t nibble = HexNibble(literal[i]);
+      if (nibble < 0) return false;
+      argb = (argb << 4) | static_cast<std::uint32_t>(nibble);
+    }
+    if ((argb & 0xFF000000u) == 0u) return false;
+    value = static_cast<int32_t>(argb);
+    return true;
   }
-  const size_t length = token.range.end.column - token.range.start.column;
-  return std::string_view(line.text).substr(column, length);
-}
-
-// Parses a #RGB / #RRGGBB literal into a 0xAARRGGBB color for COLOR inlays.
-bool ParseHexColor(std::string_view literal, int32_t& value) {
   if (literal.size() < 4 || literal.front() != '#') {
     return false;
   }
   const std::string_view digits = literal.substr(1);
-  uint32_t result = 0;
+  std::uint32_t rgb = 0;
   if (digits.size() == 3) {
-    for (const char character : digits) {
-      const int32_t nibble = character >= '0' && character <= '9'
-          ? character - '0'
-          : character >= 'a' && character <= 'f' ? character - 'a' + 10
-          : character >= 'A' && character <= 'F' ? character - 'A' + 10
-                                                 : -1;
-      if (nibble < 0) {
-        return false;
-      }
-      result = (result << 8) | ((nibble << 4) | nibble);
+    for (const char ch : digits) {
+      const int32_t nibble = HexNibble(ch);
+      if (nibble < 0) return false;
+      rgb = (rgb << 8) | static_cast<std::uint32_t>((nibble << 4) | nibble);
     }
-    value = static_cast<int32_t>(0xFF000000u | result);
+    value = static_cast<int32_t>(0xFF000000u | rgb);
     return true;
   }
   if (digits.size() == 6) {
-    for (const char character : digits) {
-      const int32_t nibble = character >= '0' && character <= '9'
-          ? character - '0'
-          : character >= 'a' && character <= 'f' ? character - 'a' + 10
-          : character >= 'A' && character <= 'F' ? character - 'A' + 10
-                                                 : -1;
-      if (nibble < 0) {
-        return false;
-      }
-      result = (result << 4) | static_cast<uint32_t>(nibble);
+    for (const char ch : digits) {
+      const int32_t nibble = HexNibble(ch);
+      if (nibble < 0) return false;
+      rgb = (rgb << 4) | static_cast<std::uint32_t>(nibble);
     }
-    value = static_cast<int32_t>(0xFF000000u | result);
+    value = static_cast<int32_t>(0xFF000000u | rgb);
     return true;
   }
   return false;
+}
+
+// Monotonic UTF-16 code-unit cursor over a UTF-8 line for O(L) token slicing.
+struct Utf16LineCursor {
+  std::string text;
+  std::size_t byte_pos = 0;
+  std::uint32_t u16_pos = 0;
+  bool is_ascii = true;
+
+  explicit Utf16LineCursor(std::string line) : text(std::move(line)) {
+    for (const unsigned char ch : text) {
+      if (ch >= 0x80u) {
+        is_ascii = false;
+        break;
+      }
+    }
+  }
+
+  std::size_t AdvanceToU16(std::uint32_t target_u16) {
+    if (is_ascii) {
+      return std::min<std::size_t>(target_u16, text.size());
+    }
+    if (target_u16 < u16_pos) {
+      byte_pos = 0;
+      u16_pos = 0;
+    }
+    while (byte_pos < text.size() && u16_pos < target_u16) {
+      const unsigned char b0 = static_cast<unsigned char>(text[byte_pos]);
+      if (b0 < 0x80u) {
+        byte_pos += 1;
+        u16_pos += 1;
+      } else if ((b0 & 0xE0u) == 0xC0u) {
+        byte_pos = std::min(text.size(), byte_pos + 2);
+        u16_pos += 1;
+      } else if ((b0 & 0xF0u) == 0xE0u) {
+        byte_pos = std::min(text.size(), byte_pos + 3);
+        u16_pos += 1;
+      } else if ((b0 & 0xF8u) == 0xF0u) {
+        byte_pos = std::min(text.size(), byte_pos + 4);
+        u16_pos += 2;
+      } else {
+        byte_pos += 1;
+        u16_pos += 1;
+      }
+    }
+    return byte_pos;
+  }
+
+  std::string_view Slice(std::uint32_t start_u16, std::uint32_t length_u16) {
+    if (length_u16 == 0 || text.empty()) {
+      return {};
+    }
+    const std::size_t begin_byte = AdvanceToU16(start_u16);
+    const std::size_t end_byte = AdvanceToU16(start_u16 + length_u16);
+    if (begin_byte >= end_byte || end_byte > text.size()) {
+      return {};
+    }
+    return std::string_view(text).substr(begin_byte, end_byte - begin_byte);
+  }
+};
+
+// Zero-copy adapter backed directly by CodeEditor's O(1) COW DocumentSnapshot.
+class SnapshotLineSource final : public sl::LineSource {
+ public:
+  explicit SnapshotLineSource(std::uint32_t max_read_columns) : max_read_columns_(max_read_columns) {}
+
+  void SetSnapshot(ce::DocumentSnapshot snapshot) {
+    snapshot_ = std::move(snapshot);
+    line_count_ = static_cast<std::uint32_t>(
+        std::min<std::size_t>(snapshot_.IsValid() ? snapshot_.GetLineCount() : 0,
+                              std::numeric_limits<std::uint32_t>::max()));
+  }
+
+  const ce::DocumentSnapshot& Snapshot() const { return snapshot_; }
+
+  std::uint32_t lineCount() const override { return line_count_; }
+
+  bool readLine(std::uint32_t line, std::string_view& out_view, sl::U8String& scratch) const override {
+    if (line >= line_count_ || !snapshot_.IsValid()) {
+      return false;
+    }
+    if (max_read_columns_ > 0 && snapshot_.GetLineColumns(line) > max_read_columns_) {
+      scratch = snapshot_.GetLineSlice(line, 0, max_read_columns_);
+    } else {
+      scratch = snapshot_.GetLineText(line);
+    }
+    out_view = scratch;
+    return true;
+  }
+
+ private:
+  ce::DocumentSnapshot snapshot_;
+  std::uint32_t line_count_ = 0;
+  std::uint32_t max_read_columns_ = kDefaultReadColumnCap;
+};
+
+ce::LineDecorations<ce::StyleSpan> ExtractSyntaxSpans(const sl::HighlightResult& highlight) {
+  ce::LineDecorations<ce::StyleSpan> out;
+  for (std::size_t rel = 0; rel < highlight.lines.size(); ++rel) {
+    const auto tokens = highlight.tokensOfLine(rel);
+    if (tokens.empty()) {
+      continue;
+    }
+    std::vector<ce::StyleSpan> spans;
+    spans.reserve(tokens.size());
+    for (const sl::Token& token : tokens) {
+      if (token.style_id == 0 || token.length == 0) {
+        continue;
+      }
+      spans.push_back({token.start, token.length, static_cast<std::uint32_t>(token.style_id)});
+    }
+    if (!spans.empty()) {
+      out.emplace(static_cast<std::size_t>(highlight.start_line) + rel, std::move(spans));
+    }
+  }
+  return out;
+}
+
+std::vector<ce::IndentGuide> ExtractIndentGuides(const sl::IndentGuideResult& guides) {
+  std::vector<ce::IndentGuide> out;
+  out.reserve(guides.guide_lines.size());
+  for (const sl::IndentGuideLine& guide : guides.guide_lines) {
+    if (guide.start_line < 0 || guide.end_line < guide.start_line) {
+      continue;
+    }
+    const auto column = static_cast<std::size_t>(std::max(0, guide.column));
+    out.push_back({{static_cast<std::size_t>(guide.start_line), column},
+                   {static_cast<std::size_t>(guide.end_line), column}});
+  }
+  return out;
+}
+
+std::vector<ce::FoldRegion> ExtractFoldRegions(const sl::IndentGuideResult& guides) {
+  std::vector<ce::FoldRegion> out;
+  out.reserve(guides.guide_lines.size());
+  for (const sl::IndentGuideLine& guide : guides.guide_lines) {
+    if (guide.start_line >= 0 && guide.end_line > guide.start_line) {
+      out.push_back({static_cast<std::size_t>(guide.start_line), static_cast<std::size_t>(guide.end_line)});
+    }
+  }
+  return out;
 }
 
 }  // namespace
@@ -122,286 +274,422 @@ bool ParseHexColor(std::string_view literal, int32_t& value) {
 struct SweetLineDecorationProvider::Analysis {
   std::string syntax_json;
   std::string document_key;
-  sl::SharedPtr<sl::HighlightEngine> engine;
-  sl::SharedPtr<sl::Document> document;
-  sl::SharedPtr<sl::DocumentAnalyzer> analyzer;
+  SweetLineProviderOptions options;
+  std::atomic<bool> syntax_enabled{true};
+  std::unique_ptr<sl::Engine> engine;
+  sl::SharedPtr<const sl::Syntax> syntax;
+  sl::SharedPtr<SnapshotLineSource> source;
+  sl::UniquePtr<sl::Analyzer> analyzer;
+  sl::HighlightResult highlight_buf;
+  sl::IndentGuideResult indent_buf;
+  sl::IndentGuideResult fold_buf;
+  sl::BracketResult bracket_buf;
   std::uint64_t document_generation = 0;
   std::optional<std::uint64_t> revision;
-  std::optional<std::vector<ce::FoldRegion>> folds;
+  std::optional<std::vector<ce::FoldRegion>> cached_full_folds;
 
-  ce::DecorationResult Analyze(const ce::DecorationContext& context, std::stop_token stop = {});
+  void AnalyzeAndPublish(const ce::DecorationContext& context, const ce::DecorationReceiver& receiver,
+                         const std::vector<std::pair<std::size_t, std::string>>& extra_gutter_icons,
+                         std::stop_token stop = {});
 };
 
 SweetLineDecorationProvider::SweetLineDecorationProvider(std::string syntax_json, std::string document_key,
-                                                         GutterIconSource gutter_icons)
+                                                         GutterIconSource gutter_icons,
+                                                         SweetLineProviderOptions options)
     : analysis_(std::make_shared<Analysis>()), gutter_icons_(std::move(gutter_icons)) {
   analysis_->syntax_json = std::move(syntax_json);
   analysis_->document_key = std::move(document_key);
+  analysis_->options = options;
+  analysis_->syntax_enabled.store(options.enable_syntax, std::memory_order_relaxed);
+}
+
+void SweetLineDecorationProvider::SetSyntaxEnabled(bool enabled) {
+  analysis_->syntax_enabled.store(enabled, std::memory_order_relaxed);
 }
 
 std::set<ce::DecorationType> SweetLineDecorationProvider::GetCapabilities() const {
   using Type = ce::DecorationType;
+  if (analysis_->syntax_json.empty()) {
+    return {Type::GutterIcon};
+  }
+  if (!analysis_->options.enable_rich_decorations) {
+    return {Type::SyntaxHighlight, Type::IndentGuide, Type::FoldRegion, Type::OverlayHighlight, Type::GutterIcon};
+  }
   return {Type::SyntaxHighlight, Type::OverlayHighlight, Type::IndentGuide, Type::FoldRegion, Type::DocumentHighlight,
           Type::Diagnostic, Type::InlayHint, Type::CodeLens, Type::Link, Type::GutterIcon};
 }
 
-ce::DecorationResult SweetLineDecorationProvider::Analysis::Analyze(const ce::DecorationContext& context,
-                                                                    std::stop_token stop) {
-  ce::DecorationResult result;
-  if (stop.stop_requested() || !context.document.IsValid() || context.visible_line_range.isEmpty()) return result;
+void SweetLineDecorationProvider::Analysis::AnalyzeAndPublish(
+    const ce::DecorationContext& context, const ce::DecorationReceiver& receiver,
+    const std::vector<std::pair<std::size_t, std::string>>& extra_gutter_icons, std::stop_token stop) {
+  if (stop.stop_requested() || receiver.IsCancelled() || !context.document.IsValid() ||
+      context.visible_line_range.isEmpty()) {
+    return;
+  }
+
+  // Plain-text or syntax-disabled mode: clear syntax families and keep breakpoints.
+  if (!syntax_enabled.load(std::memory_order_relaxed) || syntax_json.empty()) {
+    ce::DecorationResult minimal;
+    minimal.syntax_spans.mode = ce::ApplyMode::ReplaceAll;
+    minimal.overlay_spans.mode = ce::ApplyMode::ReplaceAll;
+    minimal.indent_guides.mode = ce::ApplyMode::ReplaceAll;
+    minimal.fold_regions.mode = ce::ApplyMode::ReplaceAll;
+    minimal.document_highlights.mode = ce::ApplyMode::ReplaceAll;
+    minimal.inlay_hints.mode = ce::ApplyMode::ReplaceAll;
+    minimal.diagnostics.mode = ce::ApplyMode::ReplaceAll;
+    minimal.code_lens_items.mode = ce::ApplyMode::ReplaceAll;
+    minimal.links.mode = ce::ApplyMode::ReplaceAll;
+    minimal.gutter_icons.mode = ce::ApplyMode::ReplaceRange;
+    for (const auto& [line, icon] : extra_gutter_icons) {
+      minimal.gutter_icons.values[line].push_back(ce::GutterIcon{icon});
+    }
+    receiver.Accept(std::move(minimal));
+    return;
+  }
+
+  std::atomic<bool> cancelled{stop.stop_requested() || receiver.IsCancelled()};
+  std::stop_callback stop_cb(stop, [&cancelled] { cancelled.store(true, std::memory_order_relaxed); });
+  const auto is_cancelled = [&] {
+    if (cancelled.load(std::memory_order_relaxed) || receiver.IsCancelled()) {
+      cancelled.store(true, std::memory_order_relaxed);
+      return true;
+    }
+    return false;
+  };
+
   if (!engine) {
-    auto next = std::make_shared<sl::HighlightEngine>();
-    RegisterEngineStyles(next);
-    next->compileSyntaxFromJson(syntax_json);
+    auto next = std::make_unique<sl::Engine>();
+    RegisterEngineStyles(*next);
+    syntax = next->compileJson(syntax_json);
     engine = std::move(next);
   }
-  const auto visible = context.visible_line_range;
-  const sl::LineRange viewport{static_cast<std::size_t>(visible.start), static_cast<std::size_t>(visible.length())};
-  const auto requested = context.requested_line_range;
-  const sl::LineRange overscan{static_cast<std::size_t>(requested.start), static_cast<std::size_t>(requested.length())};
-  sl::SharedPtr<sl::DocumentHighlightSlice> slice;
-  if (!revision || context.document_generation != document_generation || *revision != context.text_revision) {
-    const bool incremental = analyzer && context.document_generation == document_generation &&
-        revision == context.previous_text_revision && !context.text_changes.empty();
-    revision.reset();
-    folds.reset();
+  if (!syntax || is_cancelled()) {
+    return;
+  }
+
+  const std::uint32_t read_cap =
+      options.max_line_bytes > 0 ? std::max<std::uint32_t>(options.max_line_bytes + 4096U, kDefaultReadColumnCap) : 0U;
+  if (!source) {
+    source = std::make_shared<SnapshotLineSource>(read_cap);
+  }
+
+  const bool same_doc = analyzer && context.document_generation == document_generation;
+  const bool revision_changed = !revision || !same_doc || *revision != context.text_revision;
+  source->SetSnapshot(context.document);
+
+  if (revision_changed) {
+    const bool incremental = same_doc && revision == context.previous_text_revision && !context.text_changes.empty();
+    cached_full_folds.reset();
     if (incremental) {
-      for (const auto& change : context.text_changes) {
-        if (stop.stop_requested()) return result;
-        slice = analyzer->analyzeIncrementalInLineRange(
-            {{change.range.start.line, change.range.start.column}, {change.range.end.line, change.range.end.column}},
-            change.new_text, overscan);
+      std::vector<sl::LineEdit> edits;
+      edits.reserve(context.text_changes.size());
+      for (const ce::TextChange& change : context.text_changes) {
+        const auto start_line = static_cast<std::uint32_t>(change.range.start.line);
+        const auto old_end_line = static_cast<std::uint32_t>(change.range.end.line);
+        const auto new_end_line = start_line + CountLineBreaks(change.new_text);
+        edits.push_back(sl::LineEdit{start_line, old_end_line, new_end_line});
       }
+      sl::Budget local_budget{32, 0, 2000, &cancelled};
+      analyzer->applyEdits(edits.data(), edits.size(), local_budget);
     } else {
-      engine->removeDocument(document_key);
-      document = std::make_shared<sl::Document>(document_key, context.document.GetText());
-      analyzer = engine->loadDocument(document);
+      sl::AnalyzerConfig config;
+      config.max_line_bytes = options.max_line_bytes;
+      config.approximate_lookback = 64;
+      config.enable_indent_guides = true;
+      config.enable_bracket_pairs = true;
+      analyzer = engine->createAnalyzer(syntax, source, config);
     }
     document_generation = context.document_generation;
     revision = context.text_revision;
   }
-  if (!analyzer || stop.stop_requested()) return result;
-  if (!slice) slice = analyzer->analyzeLineRange(overscan);
-  const std::size_t total_lines = document->getLineCount();
-  result.syntax_spans.mode = ce::ApplyMode::ReplaceRange;
-  result.indent_guides.mode = ce::ApplyMode::ReplaceAll;
 
-  // Syntax spans (fast path, kept up to date while scrolling).
-  if (slice) {
-    size_t line = slice->start_line;
-    for (const sl::LineHighlight& line_highlight : slice->lines) {
-      std::vector<ce::StyleSpan> spans;
-      for (const sl::TokenSpan& token : line_highlight.spans) {
-        if (token.style_id <= 0 || !IsSingleLine(token)) {
-          continue;
-        }
-        const uint32_t column = static_cast<uint32_t>(token.range.start.column);
-        const uint32_t length = static_cast<uint32_t>(token.range.end.column - token.range.start.column);
-        if (length == 0) {
-          continue;
-        }
-        spans.push_back({column, length, static_cast<uint32_t>(token.style_id)});
-      }
-      if (!spans.empty()) {
-        result.syntax_spans.values.emplace(line, std::move(spans));
-      }
-      ++line;
+  if (!analyzer || is_cancelled()) {
+    return;
+  }
+
+  const auto visible = context.visible_line_range;
+  const auto total_lines = source->lineCount();
+  if (total_lines == 0) {
+    return;
+  }
+  const auto vis_start = static_cast<std::uint32_t>(std::max<std::int32_t>(0, visible.start));
+  const auto vis_count = static_cast<std::uint32_t>(std::max<std::int32_t>(0, visible.length()));
+  const auto vis_end = vis_count > 0 ? std::min<std::uint32_t>(total_lines - 1, vis_start + vis_count - 1) : vis_start;
+
+  // Stage 1: Instant viewport syntax + indent guides (< 1 ms even on 1M lines).
+  sl::HighlightQueryOptions query_opts;
+  query_opts.column_unit = sl::ColumnUnit::UTF16_CODE_UNITS;
+  query_opts.mode = sl::HighlightMode::APPROXIMATE;
+  query_opts.budget = sl::Budget{0, 0, 6000, &cancelled};
+  analyzer->queryHighlight(vis_start, vis_count, highlight_buf, query_opts);
+  if (is_cancelled()) {
+    return;
+  }
+
+  sl::Budget guide_budget{0, 0, 4000, &cancelled};
+  analyzer->queryIndentGuides(vis_start, vis_count, indent_buf, guide_budget);
+  if (is_cancelled()) {
+    return;
+  }
+
+  {
+    ce::DecorationResult fast_stage;
+    fast_stage.syntax_spans.mode = ce::ApplyMode::ReplaceRange;
+    fast_stage.syntax_spans.values = ExtractSyntaxSpans(highlight_buf);
+    fast_stage.indent_guides.mode = ce::ApplyMode::ReplaceAll;
+    fast_stage.indent_guides.values = ExtractIndentGuides(indent_buf);
+    if (!receiver.Accept(std::move(fast_stage))) {
+      return;
     }
   }
 
-  // Indent guides follow the viewport immediately.
-  if (const sl::SharedPtr<sl::IndentGuideResult> guides = analyzer->analyzeIndentGuidesInLineRange(viewport)) {
-    for (const sl::IndentGuideLine& guide : guides->guide_lines) {
-      if (guide.start_line < 0 || guide.end_line < guide.start_line) {
+  if (!context.viewport_settled || is_cancelled()) {
+    return;
+  }
+
+  // Stage 2: Settled viewport enrichments (rainbow brackets, folds, token adornments).
+  ce::DecorationResult rich_stage;
+
+  // Rainbow brackets over visible lines.
+  sl::Budget bracket_budget{0, 0, 6000, &cancelled};
+  analyzer->queryBracketPairs(vis_start, vis_count, bracket_buf, sl::ColumnUnit::UTF16_CODE_UNITS, bracket_budget);
+  if (is_cancelled()) {
+    return;
+  }
+
+  rich_stage.overlay_spans.mode = ce::ApplyMode::ReplaceRange;
+  for (std::size_t rel = 0; rel < bracket_buf.lines.size(); ++rel) {
+    const sl::LineBrackets& line_pairs = bracket_buf.lines[rel];
+    if (line_pairs.tokens.empty()) {
+      continue;
+    }
+    std::vector<ce::StyleSpan> rainbow;
+    rainbow.reserve(line_pairs.tokens.size());
+    for (const sl::BracketToken& token : line_pairs.tokens) {
+      if (token.range.start.line != token.range.end.line) {
         continue;
       }
-      const auto column = static_cast<std::size_t>(std::max(0, guide.column));
-      result.indent_guides.values.push_back({{static_cast<std::size_t>(guide.start_line), column},
-                                            {static_cast<std::size_t>(guide.end_line), column}});
+      const std::uint32_t col = token.range.start.column;
+      const std::uint32_t len = token.range.end.column - token.range.start.column;
+      if (len == 0) {
+        continue;
+      }
+      const std::uint32_t depth = static_cast<std::uint32_t>(std::max(0, token.depth)) % 8U;
+      rainbow.push_back({col, len, static_cast<std::uint32_t>(ce::EditorStyle::RainbowFirst) + depth});
+    }
+    if (!rainbow.empty()) {
+      rich_stage.overlay_spans.values.emplace(static_cast<std::size_t>(bracket_buf.start_line) + rel,
+                                              std::move(rainbow));
     }
   }
 
-  if (stop.stop_requested()) return {};
-  if (context.viewport_settled) {
-    if (!folds) {
-      folds.emplace();
-      if (const auto full = analyzer->analyzeIndentGuidesInLineRange({0, total_lines})) {
-        for (const auto& guide : full->guide_lines) {
-          if (guide.start_line >= 0 && guide.end_line > guide.start_line) {
-            folds->push_back({static_cast<std::size_t>(guide.start_line), static_cast<std::size_t>(guide.end_line)});
-          }
-        }
+  // Fold regions: full-document cache for normal files, local window for huge files.
+  if (total_lines <= kMaxFullFoldLines) {
+    if (!cached_full_folds) {
+      sl::Budget full_fold_budget{0, 0, 20000, &cancelled};
+      analyzer->queryIndentGuides(0, total_lines, fold_buf, full_fold_budget);
+      if (is_cancelled()) {
+        return;
       }
+      cached_full_folds = ExtractFoldRegions(fold_buf);
     }
-    result.fold_regions = {*folds, ce::ApplyMode::ReplaceAll};
+    rich_stage.fold_regions = {*cached_full_folds, ce::ApplyMode::ReplaceAll};
+  } else {
+    const auto req_start = static_cast<std::uint32_t>(std::max<std::int32_t>(0, context.requested_line_range.start));
+    const auto req_count = static_cast<std::uint32_t>(std::max<std::int32_t>(0, context.requested_line_range.length()));
+    sl::Budget local_fold_budget{0, 0, 5000, &cancelled};
+    analyzer->queryIndentGuides(req_start, req_count, fold_buf, local_fold_budget);
+    if (is_cancelled()) {
+      return;
+    }
+    rich_stage.fold_regions = {ExtractFoldRegions(fold_buf), ce::ApplyMode::ReplaceAll};
   }
 
-  // Heavy decorations wait for the settled viewport.
-  if (context.viewport_settled && slice) {
-    result.overlay_spans.mode = ce::ApplyMode::ReplaceRange;
-    result.document_highlights.mode = ce::ApplyMode::ReplaceRange;
-    result.inlay_hints.mode = ce::ApplyMode::ReplaceRange;
-    result.diagnostics.mode = ce::ApplyMode::ReplaceRange;
-    result.code_lens_items.mode = ce::ApplyMode::ReplaceRange;
-    result.links.mode = ce::ApplyMode::ReplaceRange;
-    result.gutter_icons.mode = ce::ApplyMode::ReplaceRange;
-    // Rainbow brackets over the viewport.
-    if (const sl::SharedPtr<sl::BracketPairResult> brackets = analyzer->analyzeBracketPairsInLineRange(viewport)) {
-      size_t line = brackets->start_line;
-      for (const sl::LineBracketPairs& line_pairs : brackets->lines) {
-        std::vector<ce::StyleSpan> rainbow;
-        for (const sl::BracketToken& token : line_pairs.tokens) {
-          if (!IsSingleLine(token)) {
-            continue;
-          }
-          const uint32_t column = static_cast<uint32_t>(token.range.start.column);
-          const uint32_t length = static_cast<uint32_t>(token.range.end.column - token.range.start.column);
-          if (length == 0) {
-            continue;
-          }
-          const uint32_t depth = static_cast<uint32_t>(std::max(0, token.depth)) % 8;
-          rainbow.push_back({column, length, static_cast<uint32_t>(ce::EditorStyle::RainbowFirst) + depth});
-        }
-        if (!rainbow.empty()) {
-          result.overlay_spans.values.emplace(line, std::move(rainbow));
-        }
-        ++line;
+  rich_stage.gutter_icons.mode = ce::ApplyMode::ReplaceRange;
+  if (options.enable_rich_decorations) {
+    rich_stage.document_highlights.mode = ce::ApplyMode::ReplaceRange;
+    rich_stage.inlay_hints.mode = ce::ApplyMode::ReplaceRange;
+    rich_stage.diagnostics.mode = ce::ApplyMode::ReplaceRange;
+    rich_stage.code_lens_items.mode = ce::ApplyMode::ReplaceRange;
+    rich_stage.links.mode = ce::ApplyMode::ReplaceRange;
+
+    // Cache visible line texts once for O(L) monotonic UTF-16 token slicing.
+    std::vector<Utf16LineCursor> line_cursors;
+    line_cursors.reserve(highlight_buf.lines.size());
+    for (std::size_t rel = 0; rel < highlight_buf.lines.size(); ++rel) {
+      const std::size_t line = static_cast<std::size_t>(highlight_buf.start_line) + rel;
+      std::string text;
+      if (context.document.GetLineColumns(line) > kDefaultReadColumnCap) {
+        text = context.document.GetLineSlice(line, 0, kDefaultReadColumnCap);
+      } else {
+        text = context.document.GetLineText(line);
       }
+      line_cursors.emplace_back(std::move(text));
     }
 
-    // Word-under-cursor document highlights: reuse the token under the caret
-    // as the word to match.
-    std::string word;
-    if (slice) {
-      size_t line = slice->start_line;
-      for (const sl::LineHighlight& line_highlight : slice->lines) {
-        for (const sl::TokenSpan& token : line_highlight.spans) {
-          if (!IsSingleLine(token)) {
-            continue;
-          }
-          if (token.range.start.line == context.cursor_position.line && token.range.start.column <= context.cursor_position.column &&
-              context.cursor_position.column <= token.range.end.column) {
-            const std::string_view literal = TokenLiteral(*document, token);
-            const bool identifier = !literal.empty() &&
-                ((literal.front() >= 'A' && literal.front() <= 'Z') ||
-                 (literal.front() >= 'a' && literal.front() <= 'z') || literal.front() == '_');
-            if (identifier) {
-              word = std::string(literal);
-            }
-          }
-        }
-        ++line;
+    // Identify word under cursor for occurrence highlighting.
+    std::string active_word;
+    for (std::size_t rel = 0; rel < highlight_buf.lines.size(); ++rel) {
+      const std::size_t line = static_cast<std::size_t>(highlight_buf.start_line) + rel;
+      if (line != context.cursor_position.line) {
+        continue;
       }
-    }
-    if (!word.empty() && slice) {
-      size_t line = slice->start_line;
-      for (const sl::LineHighlight& line_highlight : slice->lines) {
-        std::vector<ce::DocumentHighlight> highlights;
-        for (const sl::TokenSpan& token : line_highlight.spans) {
-          if (!IsSingleLine(token) || TokenLiteral(*document, token) != word) {
-            continue;
+      const auto tokens = highlight_buf.tokensOfLine(rel);
+      for (const sl::Token& token : tokens) {
+        if (token.start <= context.cursor_position.column &&
+            context.cursor_position.column <= token.start + token.length) {
+          const std::string_view literal = line_cursors[rel].Slice(token.start, token.length);
+          const bool identifier = !literal.empty() &&
+              ((literal.front() >= 'A' && literal.front() <= 'Z') ||
+               (literal.front() >= 'a' && literal.front() <= 'z') || literal.front() == '_');
+          if (identifier) {
+            active_word = std::string(literal);
           }
-          const uint32_t column = static_cast<uint32_t>(token.range.start.column);
-          const uint32_t length = static_cast<uint32_t>(token.range.end.column - token.range.start.column);
-          if (length > 0) {
-            highlights.push_back({column, length, ce::DocumentHighlightKind::TEXT});
-          }
+          break;
         }
-        if (!highlights.empty()) {
-          result.document_highlights.values.emplace(line, std::move(highlights));
-        }
-        ++line;
       }
+      break;
     }
 
-    // Token-shaped decorations: TODO/FIXME diagnostics, color inlays, URL
-    // links, and code lens on declarations.
-    if (slice) {
-      size_t line = slice->start_line;
-      for (const sl::LineHighlight& line_highlight : slice->lines) {
-        std::vector<ce::InlayHint> inlays;
-        std::vector<ce::Diagnostic> diagnostics;
-        std::vector<ce::CodeLensItem> lenses;
-        std::vector<ce::LinkSpan> links;
-        std::vector<ce::GutterIcon> icons;
-        for (const sl::TokenSpan& token : line_highlight.spans) {
-          if (!IsSingleLine(token)) {
-            continue;
-          }
-          const uint32_t column = static_cast<uint32_t>(token.range.start.column);
-          const uint32_t length = static_cast<uint32_t>(token.range.end.column - token.range.start.column);
-          const std::string_view literal = TokenLiteral(*document, token);
+    for (std::size_t rel = 0; rel < highlight_buf.lines.size(); ++rel) {
+      const std::size_t line = static_cast<std::size_t>(highlight_buf.start_line) + rel;
+      const auto tokens = highlight_buf.tokensOfLine(rel);
+      if (tokens.empty()) {
+        continue;
+      }
+      Utf16LineCursor& cursor = line_cursors[rel];
+      std::vector<ce::DocumentHighlight> highlights;
+      std::vector<ce::InlayHint> inlays;
+      std::vector<ce::Diagnostic> diagnostics;
+      std::vector<ce::CodeLensItem> lenses;
+      std::vector<ce::LinkSpan> links;
+      std::vector<ce::GutterIcon> icons;
 
-          if (token.style_id == static_cast<int32_t>(ce::EditorStyle::Comment)) {
-            const size_t fixme = FindIgnoreCase(literal, "FIXME");
-            const size_t todo = FindIgnoreCase(literal, "TODO");
-            if (fixme != std::string::npos) {
-              diagnostics.push_back(
-                  {column + static_cast<uint32_t>(fixme), 5, ce::DiagnosticSeverity::DIAG_ERROR}
-              );
-            } else if (todo != std::string::npos) {
-              diagnostics.push_back(
-                  {column + static_cast<uint32_t>(todo), 4, ce::DiagnosticSeverity::DIAG_WARNING}
-              );
-            }
-          } else if (token.style_id == static_cast<int32_t>(ce::EditorStyle::String)) {
-            int32_t color = 0;
-            if (ParseHexColor(literal, color)) {
-              inlays.push_back(ce::InlayHint::Color(column, color));
-            }
-          } else if (token.style_id == static_cast<int32_t>(ce::EditorStyle::Url)) {
-            if (!literal.empty()) {
-              links.push_back({column, length, std::string(literal)});
-            }
-          } else if (token.style_id == static_cast<int32_t>(ce::EditorStyle::Class) && length > 0) {
-            lenses.push_back({static_cast<int32_t>(column), "run", "Run"});
+      bool line_has_type_icon = false;
+      bool line_has_lens = false;
+      const std::string_view trimmed_line = [&]() -> std::string_view {
+        std::string_view sv(cursor.text);
+        while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1);
+        return sv;
+      }();
+      const bool is_type_decl_line =
+          trimmed_line.starts_with("class ") || trimmed_line.starts_with("struct ") ||
+          trimmed_line.starts_with("enum ") || trimmed_line.starts_with("interface ") ||
+          trimmed_line.starts_with("object ") || trimmed_line.starts_with("data class ") ||
+          trimmed_line.starts_with("value class ") || trimmed_line.starts_with("public class ") ||
+          trimmed_line.starts_with("public final class ");
+
+      for (const sl::Token& token : tokens) {
+        if (token.length == 0) {
+          continue;
+        }
+        const std::string_view literal = cursor.Slice(token.start, token.length);
+        if (!active_word.empty() && literal == active_word) {
+          highlights.push_back({token.start, token.length, ce::DocumentHighlightKind::TEXT});
+        }
+
+        const auto style = static_cast<ce::EditorStyle>(token.style_id);
+        if (style == ce::EditorStyle::Comment) {
+          if (const std::size_t fixme = FindIgnoreCase(literal, "FIXME"); fixme != std::string_view::npos) {
+            diagnostics.push_back({token.start + static_cast<std::uint32_t>(fixme), 5,
+                                   ce::DiagnosticSeverity::DIAG_ERROR});
+          } else if (const std::size_t todo = FindIgnoreCase(literal, "TODO"); todo != std::string_view::npos) {
+            diagnostics.push_back({token.start + static_cast<std::uint32_t>(todo), 4,
+                                   ce::DiagnosticSeverity::DIAG_WARNING});
+          }
+        } else if (style == ce::EditorStyle::String || style == ce::EditorStyle::Number) {
+          int32_t argb = 0;
+          if (ParseColorLiteral(literal, argb)) {
+            inlays.push_back(ce::InlayHint::Color(token.start, argb));
+          }
+        } else if (style == ce::EditorStyle::Url) {
+          if (!literal.empty()) {
+            links.push_back({token.start, token.length, std::string(literal)});
+          }
+        } else if (style == ce::EditorStyle::Class && is_type_decl_line && !line_has_type_icon) {
+          line_has_type_icon = true;
+          icons.push_back({kTypeGutterIcon});
+          if (!line_has_lens) {
+            line_has_lens = true;
+            lenses.push_back({static_cast<int32_t>(token.start), "inspect", "Inspect"});
+          }
+        } else if (style == ce::EditorStyle::Function && literal == "main" && !line_has_lens) {
+          line_has_lens = true;
+          lenses.push_back({static_cast<int32_t>(token.start), "run", "Run"});
+          if (!line_has_type_icon) {
+            line_has_type_icon = true;
             icons.push_back({kTypeGutterIcon});
-          } else if (token.style_id == static_cast<int32_t>(ce::EditorStyle::Annotation) && length > 0) {
-            icons.push_back({kAnnotationGutterIcon});
           }
+        } else if (style == ce::EditorStyle::Annotation && !line_has_type_icon) {
+          line_has_type_icon = true;
+          icons.push_back({kAnnotationGutterIcon});
         }
-        if (!inlays.empty()) {
-          result.inlay_hints.values.emplace(line, std::move(inlays));
-        }
-        if (!diagnostics.empty()) {
-          result.diagnostics.values.emplace(line, std::move(diagnostics));
-        }
-        if (!lenses.empty()) {
-          result.code_lens_items.values.emplace(line, std::move(lenses));
-        }
-        if (!links.empty()) {
-          result.links.values.emplace(line, std::move(links));
-        }
-        if (!icons.empty()) {
-          result.gutter_icons.values.emplace(line, std::move(icons));
-        }
-        ++line;
       }
+
+      if (!highlights.empty()) rich_stage.document_highlights.values.emplace(line, std::move(highlights));
+      if (!inlays.empty()) rich_stage.inlay_hints.values.emplace(line, std::move(inlays));
+      if (!diagnostics.empty()) rich_stage.diagnostics.values.emplace(line, std::move(diagnostics));
+      if (!lenses.empty()) rich_stage.code_lens_items.values.emplace(line, std::move(lenses));
+      if (!links.empty()) rich_stage.links.values.emplace(line, std::move(links));
+      if (!icons.empty()) rich_stage.gutter_icons.values.emplace(line, std::move(icons));
     }
   }
 
-  return result;
+  for (const auto& [line, icon] : extra_gutter_icons) {
+    auto& icons = rich_stage.gutter_icons.values[line];
+    icons.insert(icons.begin(), ce::GutterIcon{icon});
+  }
+
+  if (!receiver.Accept(std::move(rich_stage))) {
+    return;
+  }
+
+  // Stage 3: If Stage 1 used approximate lookback (e.g. jumped straight to line 900,000),
+  // cooperatively converge exact lexical state up to the viewport and refine spans if needed.
+  if (highlight_buf.is_approximate && !is_cancelled()) {
+    constexpr int kMaxExactChunks = 16;
+    for (int chunk = 0; chunk < kMaxExactChunks && !is_cancelled(); ++chunk) {
+      sl::Budget chunk_budget{0, 0, 15000, &cancelled};
+      const sl::AdvanceResult adv = analyzer->advanceHighlight(vis_end, chunk_budget);
+      if (adv.status == sl::AdvanceStatus::CANCELLED || is_cancelled()) {
+        return;
+      }
+      if (adv.exact_frontier_line > vis_end || adv.status == sl::AdvanceStatus::COMPLETE) {
+        sl::HighlightQueryOptions exact_opts;
+        exact_opts.column_unit = sl::ColumnUnit::UTF16_CODE_UNITS;
+        exact_opts.mode = sl::HighlightMode::EXACT;
+        exact_opts.budget = sl::Budget{0, 0, 6000, &cancelled};
+        analyzer->queryHighlight(vis_start, vis_count, highlight_buf, exact_opts);
+        if (!is_cancelled() && !highlight_buf.is_approximate) {
+          ce::DecorationResult refined;
+          refined.syntax_spans.mode = ce::ApplyMode::ReplaceRange;
+          refined.syntax_spans.values = ExtractSyntaxSpans(highlight_buf);
+          receiver.Accept(std::move(refined));
+        }
+        return;
+      }
+    }
+  }
 }
 
 huxerui::Task<void> SweetLineDecorationProvider::ProvideDecorations(ce::DecorationContext context,
-                                                                   ce::DecorationReceiver receiver) {
-  const auto visible = context.visible_line_range;
-#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
-  auto result = analysis_->Analyze(context);
-#else
-  auto result = co_await worker_.Run([](std::stop_token stop, std::shared_ptr<Analysis> analysis,
-                                       ce::DecorationContext request) {
-    return analysis->Analyze(request, stop);
-  }, analysis_, std::move(context));
-#endif
-  if (receiver.IsCancelled()) co_return;
-  if (gutter_icons_ && result.gutter_icons.mode == ce::ApplyMode::ReplaceRange) {
-    for (const auto& [line, icon] : gutter_icons_(visible.start, visible.end)) {
-      auto& icons = result.gutter_icons.values[line];
-      icons.insert(icons.begin(), ce::GutterIcon{icon});
-    }
+                                                                    ce::DecorationReceiver receiver) {
+  std::vector<std::pair<std::size_t, std::string>> extra_gutter_icons;
+  if (gutter_icons_ && !context.visible_line_range.isEmpty()) {
+    extra_gutter_icons = gutter_icons_(static_cast<std::size_t>(context.visible_line_range.start),
+                                       static_cast<std::size_t>(context.visible_line_range.end));
   }
-  receiver.Accept(std::move(result));
+#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
+  analysis_->AnalyzeAndPublish(context, receiver, extra_gutter_icons);
+  co_return;
+#else
+  co_await worker_.Run(
+      [](std::stop_token stop, std::shared_ptr<Analysis> analysis, ce::DecorationContext request,
+         ce::DecorationReceiver target, std::vector<std::pair<std::size_t, std::string>> icons) {
+        analysis->AnalyzeAndPublish(request, target, icons, stop);
+      },
+      analysis_, std::move(context), std::move(receiver), std::move(extra_gutter_icons));
+#endif
 }
 
 }  // namespace demo

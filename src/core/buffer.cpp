@@ -53,10 +53,11 @@ namespace huxerui::codeeditor {
     if (m_file_handle_ == INVALID_HANDLE_VALUE) {
       return;
     }
-    m_size_ = GetFileSize(m_file_handle_, NULL);
-    if (m_size_ == 0) {
+    LARGE_INTEGER file_size{};
+    if (!GetFileSizeEx(m_file_handle_, &file_size) || file_size.QuadPart <= 0) {
       return;
     }
+    m_size_ = static_cast<size_t>(file_size.QuadPart);
     m_map_ = CreateFileMappingA(m_file_handle_, NULL, PAGE_READONLY, 0, 0, NULL);
     if (m_map_) {
       m_data_ = (char*)MapViewOfFile(m_map_, FILE_MAP_READ, 0, 0, 0);
