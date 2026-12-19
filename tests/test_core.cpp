@@ -8,10 +8,12 @@
 #include "core/sparse_line_tree.hpp"
 #include "core/utility.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <random>
 #include <stdexcept>
@@ -173,6 +175,86 @@ TEST_CASE("Core batch edits reject conflicts and apply valid edits atomically wi
 
   REQUIRE(editor.redo().handled);
   REQUIRE(doc->getU8Text() == "ONE two THREE");
+}
+
+TEST_CASE("An out-of-bounds edit rejects the entire document batch", "[core][document][edit]") {
+  ce::CoreDocument doc("one\r\ntwo\nthree");
+  const auto before = doc.createSnapshot();
+  const auto end = GENERATE(ce::TextPosition{1, 4}, ce::TextPosition{3, 0});
+  CAPTURE(end.line, end.column);
+  const ce::Vector<ce::TextEdit> edits{
+      {{{0, 0}, {0, 3}}, "ONE"},
+      {{{1, 0}, end}, "bad"},
+  };
+  REQUIRE_THROWS_AS(doc.replaceU8TextBatch(edits), std::out_of_range);
+  CHECK(doc.getU8Text() == "one\r\ntwo\nthree");
+  CHECK(doc.getU8Text() == before.getU8Text());
+  CHECK(doc.verifyInvariants());
+}
+
+TEST_CASE("Splitting a surrogate pair rejects the entire document batch", "[core][document][edit]") {
+  const std::string original = "first\na\xF0\x9F\x99\x82z\nlast";
+  ce::CoreDocument doc(original);
+  const auto invalid = GENERATE(ce::TextRange{{1, 2}, {1, 2}}, ce::TextRange{{1, 1}, {1, 2}},
+                                ce::TextRange{{1, 2}, {1, 3}});
+  CAPTURE(invalid.start.column, invalid.end.column);
+  const ce::Vector<ce::TextEdit> edits{
+      {{{0, 0}, {0, 5}}, "FIRST"},
+      {{{2, 0}, {2, 4}}, "LAST"},
+      {invalid, "bad"},
+  };
+  REQUIRE_THROWS_AS(doc.replaceU8TextBatch(edits), std::invalid_argument);
+  CHECK(doc.getU8Text() == original);
+  CHECK(doc.verifyInvariants());
+}
+
+TEST_CASE("Shuffled batches match a string reference through Undo and Redo", "[core][edit][undo]") {
+  std::mt19937 rng(0xC0DE1234U);
+  constexpr std::size_t pairs = 6;
+  const std::uint32_t columns[]{0, 1, 3, 4, 5};
+  const std::string replacements[]{"X", "", "\xE4\xB8\xAD\nnext", "Q\r\n\xF0\x9F\x99\x82"};
+  std::string original;
+  for (std::size_t i = 0; i < pairs; ++i) {
+    original += "a\xF0\x9F\x99\x82" "bc\r\ndefg\n";
+  }
+  ce::EditorCore editor(std::make_shared<FixedWidthMeasurer>(), ce::CoreOptions{});
+  editor.setViewport({400.0F, 240.0F});
+  for (int trial = 0; trial < 64; ++trial) {
+    CAPTURE(trial);
+    auto doc = std::make_shared<ce::CoreDocument>(original);
+    editor.loadDocument(doc);
+    ce::Vector<ce::TextEdit> edits;
+    std::string expected;
+    std::size_t consumed = 0;
+    // Each pair of lines owns one edit, so even multiline replacements cannot overlap.
+    for (std::size_t line = 0; line < pairs * 2; line += 2) {
+      const auto start = rng() % std::size(columns);
+      const ce::TextPosition from{line, columns[start]};
+      const ce::TextPosition to = rng() % 2
+          ? ce::TextPosition{line + 1, static_cast<std::uint32_t>(rng() % 5)}
+          : ce::TextPosition{line, columns[start + rng() % (std::size(columns) - start)]};
+      auto replacement = replacements[rng() % std::size(replacements)];
+      if (from == to && replacement.empty()) {
+        replacement = "insert";
+      }
+      edits.push_back({{from, to}, replacement});
+      expected.append(original, consumed, ReferenceByteOffset(original, from) - consumed);
+      expected += replacement;
+      consumed = ReferenceByteOffset(original, to);
+    }
+    expected.append(original, consumed);
+    std::shuffle(edits.begin(), edits.end(), rng);
+    REQUIRE(editor.applyTextEdits(std::move(edits)).handled);
+    REQUIRE(doc->getU8Text() == expected);
+    REQUIRE(doc->verifyInvariants());
+    REQUIRE(editor.undo().handled);
+    REQUIRE(doc->getU8Text() == original);
+    REQUIRE_FALSE(editor.canUndo());
+    REQUIRE(doc->verifyInvariants());
+    REQUIRE(editor.redo().handled);
+    REQUIRE(doc->getU8Text() == expected);
+    REQUIRE(doc->verifyInvariants());
+  }
 }
 
 TEST_CASE("Core search supports literal, regex, capture replacement, and error reporting", "[core][search]") {

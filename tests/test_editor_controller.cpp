@@ -5,6 +5,7 @@
 #include <huxerui/modifier.h>
 #include <huxerui/testing/ui_test.h>
 
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <limits>
@@ -262,6 +263,37 @@ TEST_CASE("CodeEditor replaces text-backed documents only when the declared text
   REQUIRE(loads == 3);
 }
 
+TEST_CASE("No-op batches preserve redo without publishing text changes", "[ui][edit][undo]") {
+  const ce::EditorController editor;
+  unsigned events = 0;
+  const TestApplication app([&] {
+    return ce::CodeEditor(editor, {.document = "one\r\ntwo"})
+        .On<ce::EditorEvents::TextChanged>([&](const auto&) { ++events; });
+  });
+  UiTest ui(app.app);
+  ui.Pump();
+  REQUIRE(editor.InsertText("prefix "));
+  REQUIRE(editor.Undo());
+  ui.Pump();
+  REQUIRE(events == 2);
+  REQUIRE(editor.CanRedo());
+  REQUIRE_FALSE(editor.CanUndo());
+
+  SECTION("Empty insertions") {
+    editor.ApplyTextEdits({{{{0, 1}, {0, 1}}, ""}, {{{1, 2}, {1, 2}}, ""}});
+  }
+  SECTION("Identical replacements") {
+    editor.ApplyTextEdits({{{{1, 0}, {1, 3}}, "two"}, {{{0, 0}, {0, 3}}, "one"}});
+  }
+  ui.Pump();
+  CHECK(events == 2);
+  CHECK(editor.GetDocument()->GetText() == "one\r\ntwo");
+  CHECK_FALSE(editor.CanUndo());
+  REQUIRE(editor.CanRedo());
+  REQUIRE(editor.Redo());
+  CHECK(editor.GetDocument()->GetText() == "prefix one\r\ntwo");
+}
+
 TEST_CASE("Conflicting batch edits preserve selection, redo history and event count", "[ui][edit][undo]") {
   const ce::EditorController editor;
   unsigned events = 0;
@@ -406,6 +438,156 @@ TEST_CASE("CodeEditor combines decoration updates and rejects retired receivers"
   REQUIRE(retired.IsCancelled());
   REQUIRE_FALSE(retired.Accept({}));
   REQUIRE(editor.GetLinkTargetAt({0, 6}).empty());
+}
+
+TEST_CASE("Empty ReplaceRange clears visible links but preserves offscreen links", "[ui][decoration]") {
+  const ce::EditorController editor;
+  const auto provider = std::make_shared<LinkProvider>();
+  std::string text = "row";
+  for (int i = 1; i < 100; ++i) text += "\nrow";
+  const TestApplication app([&] {
+    return ce::CodeEditor(editor, {.document = text, .decoration_providers = {provider}});
+  });
+  UiTest ui(app.app, {.viewport = {340, 150}});
+  ui.PumpUntil([&] { return provider->latest.has_value(); });
+  const auto& context = provider->last_context;
+  REQUIRE(context.visible_line_range.start == 0);
+  REQUIRE(context.visible_line_range.end > 0);
+  REQUIRE(context.requested_line_range.end > context.visible_line_range.end);
+  const auto last = static_cast<std::size_t>(context.visible_line_range.end);
+  auto initial = LinkUpdate("first");
+  initial.links.values[last].push_back({0, 2, "last"});
+  initial.links.values[last + 1].push_back({0, 2, "prefetched"});
+  initial.links.values[99].push_back({0, 2, "offscreen"});
+  REQUIRE(provider->latest->Accept(std::move(initial)));
+  ui.PumpUntil([&] { return editor.GetLinkTargetAt({0, 0}) == "first"; });
+  REQUIRE(editor.GetLinkTargetAt({last, 0}) == "last");
+  REQUIRE(editor.GetLinkTargetAt({last + 1, 0}) == "prefetched");
+  REQUIRE(editor.GetLinkTargetAt({99, 0}) == "offscreen");
+
+  ce::DecorationResult empty;
+  empty.links.mode = ce::ApplyMode::ReplaceRange;
+  REQUIRE(provider->latest->Accept(std::move(empty)));
+  ui.Pump();
+  ui.Pump();
+  CHECK(editor.GetLinkTargetAt({0, 0}).empty());
+  CHECK(editor.GetLinkTargetAt({last, 0}).empty());
+  CHECK(editor.GetLinkTargetAt({last + 1, 0}) == "prefetched");
+  CHECK(editor.GetLinkTargetAt({99, 0}) == "offscreen");
+}
+
+TEST_CASE("Successive ReplaceAll updates remove omitted links even for an empty result", "[ui][decoration]") {
+  const bool empty = GENERATE(false, true);
+  const ce::EditorController editor;
+  const auto provider = std::make_shared<LinkProvider>();
+  const TestApplication app([&] {
+    return ce::CodeEditor(editor, {.document = "first\nsecond", .decoration_providers = {provider}});
+  });
+  UiTest ui(app.app);
+  ui.PumpUntil([&] { return provider->latest.has_value(); });
+  auto initial = LinkUpdate("first");
+  initial.links.values[0].push_back({3, 2, "extra"});
+  initial.links.values[1].push_back({0, 2, "second"});
+  REQUIRE(provider->latest->Accept(std::move(initial)));
+  ui.PumpUntil([&] { return editor.GetLinkTargetAt({0, 0}) == "first"; });
+  REQUIRE(editor.GetLinkTargetAt({0, 3}) == "extra");
+  REQUIRE(editor.GetLinkTargetAt({1, 0}) == "second");
+
+  ce::DecorationResult next;
+  next.links.mode = ce::ApplyMode::ReplaceAll;
+  if (!empty) next.links.values[0].push_back({0, 2, "new"});
+  REQUIRE(provider->latest->Accept(std::move(next)));
+  ui.Pump();
+  ui.Pump();
+  CHECK(editor.GetLinkTargetAt({0, 0}) == (empty ? "" : "new"));
+  CHECK(editor.GetLinkTargetAt({0, 3}).empty());
+  CHECK(editor.GetLinkTargetAt({1, 0}).empty());
+}
+
+TEST_CASE("Providers cannot write undeclared decorations or out-of-range lines", "[ui][decoration]") {
+  const ce::EditorController editor;
+  const auto provider = std::make_shared<LinkProvider>();
+  const TestApplication app([&] {
+    return ce::CodeEditor(editor, {.document = "one\ntwo\nthree", .decoration_providers = {provider}});
+  });
+  UiTest ui(app.app);
+  ui.PumpUntil([&] { return provider->latest.has_value(); });
+  auto result = LinkUpdate("valid");
+  result.links.values[3].push_back({0, 2, "outside"});
+  result.links.values[999].push_back({0, 2, "far outside"});
+  result.fold_regions.mode = ce::ApplyMode::ReplaceAll;
+  result.fold_regions.values.push_back({0, 2, true});
+  REQUIRE(provider->latest->Accept(std::move(result)));
+  ui.PumpUntil([&] { return editor.GetLinkTargetAt({0, 0}) == "valid"; });
+  CHECK(editor.GetLinkTargetAt({3, 0}).empty());
+  CHECK(editor.GetLinkTargetAt({999, 0}).empty());
+  CHECK(editor.IsLineVisible(1));
+  CHECK_FALSE(editor.FoldAt(0));
+}
+
+TEST_CASE("Decoration requests clamp overscan at both ends of the document", "[ui][decoration][scroll]") {
+  const ce::EditorController editor;
+  const auto provider = std::make_shared<LinkProvider>();
+  std::string text = "row";
+  for (int i = 1; i < 120; ++i) text += "\nrow";
+  const TestApplication app([&] {
+    return ce::CodeEditor(editor, {.document = text,
+                                   .settings = {.decoration_overscan_viewport_multiplier = 1.0F},
+                                   .decoration_providers = {provider}});
+  });
+  UiTest ui(app.app, {.viewport = {340, 150}});
+  const auto check = [&](int line) {
+    CAPTURE(line);
+    ui.PumpUntil([&] { return provider->latest && provider->last_context.visible_line_range.contains(line); });
+    const auto& context = provider->last_context;
+    REQUIRE(context.total_line_count == 120);
+    const auto visible = editor.GetVisibleLineRange();
+    REQUIRE(context.visible_line_range == visible);
+    REQUIRE(visible.start >= 0);
+    REQUIRE(visible.end <= 119);
+    const auto margin = visible.end - visible.start + 1;
+    CHECK(context.requested_line_range.start == std::max(0, visible.start - margin));
+    CHECK(context.requested_line_range.end == std::min(119, visible.end + margin));
+  };
+  check(0);
+  REQUIRE(editor.ScrollToLine(60, ce::ScrollBehavior::GOTO_CENTER));
+  check(60);
+  REQUIRE(editor.ScrollToLine(119, ce::ScrollBehavior::GOTO_BOTTOM));
+  check(119);
+}
+
+TEST_CASE("Metadata and language changes retire requests and refresh the provider context", "[ui][decoration]") {
+  const ce::EditorController editor;
+  const auto provider = std::make_shared<LinkProvider>();
+  const TestApplication app([&] {
+    return ce::CodeEditor(editor, {.document = "source", .decoration_providers = {provider}});
+  });
+  UiTest ui(app.app);
+  ui.PumpUntil([&] { return provider->latest.has_value(); });
+  const auto original = *provider->latest;
+  const auto generation = provider->last_context.document_generation;
+  provider->latest.reset();
+  REQUIRE(editor.SetMetadata(std::string("project")));
+  ui.PumpUntil([&] { return provider->latest.has_value(); });
+  CHECK(original.IsCancelled());
+  CHECK_FALSE(original.Accept(LinkUpdate("old metadata")));
+  CHECK(std::any_cast<std::string>(provider->last_context.editor_metadata) == "project");
+  CHECK_FALSE(provider->last_context.language_configuration);
+
+  const auto previous = *provider->latest;
+  provider->latest.reset();
+  REQUIRE(editor.SetLanguageConfiguration(ce::LanguageConfiguration{.language_id = "cpp", .tab_size = 2}));
+  ui.PumpUntil([&] { return provider->latest.has_value(); });
+  CHECK(previous.IsCancelled());
+  CHECK_FALSE(previous.Accept(LinkUpdate("old language")));
+  const auto& context = provider->last_context;
+  CHECK(context.document_generation == generation);
+  CHECK(std::any_cast<std::string>(context.editor_metadata) == "project");
+  REQUIRE(context.language_configuration);
+  CHECK(context.language_configuration->language_id == "cpp");
+  CHECK(context.language_configuration->tab_size == 2);
+  REQUIRE(provider->latest->Accept(LinkUpdate("current")));
+  ui.PumpUntil([&] { return editor.GetLinkTargetAt({0, 0}) == "current"; });
 }
 
 TEST_CASE("Queued decoration updates cannot reach a replacement document", "[ui][decoration]") {
@@ -1400,6 +1582,51 @@ TEST_CASE("Editing a mapped document keeps changes in memory across undo and red
   const auto disk = source.file.ReadString();
   REQUIRE(disk.Succeeded());
   REQUIRE(disk.Value() == text);
+}
+
+TEST_CASE("Mapped and memory documents agree through consecutive edits and history", "[ui][document][file]") {
+  const TemporaryDocumentFile source;
+  const std::string smile = "\xF0\x9F\x99\x82";
+  const std::string original = "head\r\na" + smile + "b\ntail";
+  REQUIRE(source.file.WriteString(original));
+  const ce::EditorController editor;
+  const TestApplication app([&] { return ce::CodeEditor(editor); });
+  UiTest ui(app.app);
+  ui.Pump();
+  for (const bool mapped : {false, true}) {
+    CAPTURE(mapped);
+    const auto doc = mapped ? ce::Document::FromFile(source.file) : ce::Document(original);
+    REQUIRE(editor.LoadDocument(doc));
+    const auto before = doc.CreateSnapshot();
+    const auto check = [&](const auto& document, const std::string& text, const std::string& middle,
+                           std::size_t columns) {
+      REQUIRE(document.GetText() == text);
+      REQUIRE(document.GetByteLength() == text.size());
+      REQUIRE(document.GetLineCount() == 3);
+      CHECK(document.GetLineText(1) == middle);
+      CHECK(document.GetLineColumns(1) == columns);
+      CHECK(document.GetLineText(2) == "tail");
+    };
+    REQUIRE(editor.ReplaceText({{1, 1}, {1, 3}}, "XYZ"));
+    const auto midway = doc.CreateSnapshot();
+    check(doc, "head\r\naXYZb\ntail", "aXYZb", 5);
+    REQUIRE(editor.ReplaceText({{0, 2}, {1, 3}}, "llo\n" + smile));
+    const std::string edited = "hello\n" + smile + "Zb\ntail";
+    check(doc, edited, smile + "Zb", 4);
+    REQUIRE(editor.Undo());
+    check(doc, "head\r\naXYZb\ntail", "aXYZb", 5);
+    REQUIRE(editor.Undo());
+    check(doc, original, "a" + smile + "b", 4);
+    CHECK_FALSE(editor.CanUndo());
+    REQUIRE(editor.Redo());
+    REQUIRE(editor.Redo());
+    check(doc, edited, smile + "Zb", 4);
+    check(before, original, "a" + smile + "b", 4);
+    check(midway, "head\r\naXYZb\ntail", "aXYZb", 5);
+  }
+  const auto disk = source.file.ReadString();
+  REQUIRE(disk.Succeeded());
+  CHECK(disk.Value() == original);
 }
 
 TEST_CASE("A mapped snapshot retains its text after the document is destroyed", "[document][file]") {

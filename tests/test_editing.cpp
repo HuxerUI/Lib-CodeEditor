@@ -804,6 +804,150 @@ TEST_CASE("EditorCore line operations cover moveLineUp/Down, copyLineUp/Down, in
   }
 }
 
+TEST_CASE("Links and diagnostics follow their text after prefix edits", "[core][decoration]") {
+  const bool remove = GENERATE(false, true);
+  CAPTURE(remove);
+  const std::string prefix = std::string("123456") + kSmile.cluster;
+  EditHarness h((remove ? prefix : "") + "a target and more");
+  const std::uint32_t start = remove ? 10 : 2;
+  const std::uint32_t expected = remove ? 2 : 10;
+  h.editor.setLineLinks(0, {{start, 6, "url"}});
+  h.editor.setLineDiagnostics(0, {{start, 6, ce::DiagnosticSeverity::DIAG_WARNING}});
+  REQUIRE(h.editor.getLinkTargetAt(0, start) == "url");
+
+  REQUIRE(h.editor.replaceText({{0, 0}, {0, remove ? 8U : 0U}}, remove ? "" : prefix).handled);
+  REQUIRE(h.doc->getLineSliceU8(0, expected, 6) == "target");
+  const auto& decorations = h.doc->getDecorations();
+  const auto& links = decorations.getLineLinks(0);
+  const auto& diagnostics = decorations.getLineDiagnostics(0);
+  REQUIRE(links.size() == 1);
+  REQUIRE(diagnostics.size() == 1);
+  CHECK(links.front().column == expected);
+  CHECK(links.front().length == 6);
+  CHECK(diagnostics.front().column == expected);
+  CHECK(diagnostics.front().length == 6);
+  CHECK(diagnostics.front().severity == ce::DiagnosticSeverity::DIAG_WARNING);
+  CHECK(h.editor.getLinkTargetAt(0, start).empty());
+  CHECK(h.editor.getLinkTargetAt(0, expected) == "url");
+  CHECK(h.editor.getLinkTargetAt(0, expected + 5) == "url");
+  CHECK(h.editor.getLinkTargetAt(0, expected + 6).empty());
+}
+
+TEST_CASE("Document highlights follow their target after prefix edits", "[core][decoration]") {
+  const bool remove = GENERATE(false, true);
+  CAPTURE(remove);
+  EditHarness h(remove ? "prefix: a target and more" : "a target and more");
+  const std::uint32_t start = remove ? 10 : 2;
+  const std::uint32_t expected = remove ? 2 : 10;
+  h.editor.setLineDocumentHighlights(0, {{start, 6, ce::DocumentHighlightKind::READ}});
+  REQUIRE(h.doc->getDecorations().getLineDocumentHighlights(0).size() == 1);
+  REQUIRE(h.editor.replaceText({{0, 0}, {0, remove ? 8U : 0U}}, remove ? "" : "prefix: ").handled);
+  REQUIRE(h.doc->getLineSliceU8(0, expected, 6) == "target");
+  const auto& highlights = h.doc->getDecorations().getLineDocumentHighlights(0);
+  REQUIRE(highlights.size() == 1);
+  const auto& span = highlights.front();
+  CHECK(span.column == expected);
+  CHECK(span.length == 6);
+  CHECK(span.kind == ce::DocumentHighlightKind::READ);
+}
+
+TEST_CASE("Inlay hints and phantom text survive splitting and rejoining a line", "[core][decoration]") {
+  EditHarness h("abcdef\nuntouched");
+  const auto& decorations = h.doc->getDecorations();
+  h.editor.setLineInlayHints(0, {ce::InlayHint::Text(1, "left"), ce::InlayHint::Text(4, "right")});
+  h.editor.setLinePhantomTexts(0, {{2, "before"}, {5, "after"}});
+  REQUIRE(h.editor.replaceText({{0, 3}, {0, 3}}, "\n ").handled);
+  REQUIRE(h.doc->getU8Text() == "abc\n def\nuntouched");
+  CHECK(decorations.getLineInlayHints(0) == ce::Vector<ce::InlayHint>{ce::InlayHint::Text(1, "left")});
+  CHECK(decorations.getLineInlayHints(1) == ce::Vector<ce::InlayHint>{ce::InlayHint::Text(2, "right")});
+  CHECK(decorations.getLinePhantomTexts(0) == ce::Vector<ce::PhantomText>{{2, "before"}});
+  CHECK(decorations.getLinePhantomTexts(1) == ce::Vector<ce::PhantomText>{{3, "after"}});
+
+  REQUIRE(h.editor.replaceText({{0, 3}, {1, 1}}, "").handled);
+  REQUIRE(h.doc->getU8Text() == "abcdef\nuntouched");
+  CHECK(decorations.getLineInlayHints(0) ==
+        ce::Vector<ce::InlayHint>{ce::InlayHint::Text(1, "left"), ce::InlayHint::Text(4, "right")});
+  CHECK(decorations.getLinePhantomTexts(0) == ce::Vector<ce::PhantomText>{{2, "before"}, {5, "after"}});
+  CHECK(decorations.getLineInlayHints(1).empty());
+  CHECK(decorations.getLinePhantomTexts(1).empty());
+}
+
+TEST_CASE("Clearing layout decorations restores scrolling and hit testing", "[core][decoration][layout]") {
+  EditHarness h("abcdefghijklmnopqrstuvwxyz0123456789\none\ntwo\nthree\nfour\nfive\nsix", {200.0F, 80.0F});
+  const auto baseline = h.editor.getScrollMetrics();
+  const ce::TextPosition position{0, 5};
+  const auto rect = h.editor.getPositionScreenRect(position);
+  REQUIRE(baseline.max_scroll_x > 0);
+  REQUIRE(baseline.max_scroll_y > 0);
+
+  SECTION("Code lens") {
+    h.editor.setLineCodeLens(0, {{0, "run", "Run"}});
+    h.editor.buildRenderModel(h.model);
+    REQUIRE(h.editor.getScrollMetrics().content_height > baseline.content_height);
+    REQUIRE(h.editor.getPositionScreenRect(position).y > rect.y);
+    h.editor.clearCodeLens();
+  }
+  SECTION("Inlay hint") {
+    h.editor.setLineInlayHints(0, {ce::InlayHint::Text(2, "hint")});
+    h.editor.buildRenderModel(h.model);
+    REQUIRE(h.editor.getScrollMetrics().content_width > baseline.content_width);
+    REQUIRE(h.editor.getPositionScreenRect(position).x > rect.x);
+    h.editor.clearInlayHints();
+  }
+  SECTION("Phantom text") {
+    h.editor.setLinePhantomTexts(0, {{2, "ghost"}});
+    h.editor.buildRenderModel(h.model);
+    REQUIRE(h.editor.getScrollMetrics().content_width > baseline.content_width);
+    REQUIRE(h.editor.getPositionScreenRect(position).x > rect.x);
+    h.editor.clearPhantomTexts();
+  }
+
+  h.editor.buildRenderModel(h.model);
+  const auto restored = h.editor.getScrollMetrics();
+  CHECK(restored.content_width == Catch::Approx(baseline.content_width));
+  CHECK(restored.content_height == Catch::Approx(baseline.content_height));
+  CHECK(restored.max_scroll_x == Catch::Approx(baseline.max_scroll_x));
+  CHECK(restored.max_scroll_y == Catch::Approx(baseline.max_scroll_y));
+  CHECK(h.editor.getPositionScreenRect(position).x == Catch::Approx(rect.x));
+  CHECK(h.editor.getPositionScreenRect(position).y == Catch::Approx(rect.y));
+  ce::GestureEvent click;
+  click.points.push_back({rect.x + 1.0F, rect.y + rect.height * 0.5F});
+  click.type = ce::EventType::MOUSE_DOWN;
+  h.editor.handleGestureEvent(click);
+  click.type = ce::EventType::MOUSE_UP;
+  h.editor.handleGestureEvent(click);
+  CHECK(h.editor.getCursorPosition() == position);
+}
+
+TEST_CASE("Clearing all decorations restores folded lines and the automatic gutter", "[core][decoration][fold]") {
+  std::string text;
+  for (int i = 0; i < 60; ++i) {
+    text += "line\n";
+  }
+  EditHarness h(text, {240.0F, 120.0F});
+  h.editor.setFoldArrowMode(ce::FoldArrowMode::AUTO);
+  h.editor.buildRenderModel(h.model);
+  const auto baseline = h.editor.getScrollMetrics();
+  const auto row = h.editor.getPositionScreenRect({4, 0});
+  h.editor.setFoldRegions({{1, 30, false}});
+  REQUIRE(h.editor.foldAt(1).handled);
+  h.editor.buildRenderModel(h.model);
+  REQUIRE_FALSE(h.editor.isLineVisible(4));
+  const auto folded = h.editor.getScrollMetrics();
+  REQUIRE(folded.text_area_x > baseline.text_area_x);
+  REQUIRE(folded.content_height < baseline.content_height);
+  REQUIRE(folded.max_scroll_y < baseline.max_scroll_y);
+
+  h.editor.clearAllDecorations();
+  h.editor.buildRenderModel(h.model);
+  const auto restored = h.editor.getScrollMetrics();
+  CHECK(h.editor.isLineVisible(4));
+  CHECK(restored.text_area_x == Catch::Approx(baseline.text_area_x));
+  CHECK(restored.content_height == Catch::Approx(baseline.content_height));
+  CHECK(restored.max_scroll_y == Catch::Approx(baseline.max_scroll_y));
+  CHECK(h.editor.getPositionScreenRect({4, 0}).y == Catch::Approx(row.y));
+}
+
 TEST_CASE("Vertical navigation preserves the preferred column across a short line", "[core][navigation]") {
   EditHarness h("abcdefghij\nx\n0123456789");
   REQUIRE(h.editor.setCursorPosition({0, 7}).handled);

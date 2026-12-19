@@ -143,6 +143,204 @@ TEST_CASE("Reverting during debounce never overwrites a line shifted into a stal
   }
 }
 
+TEST_CASE("Side-by-side hunk navigation moves both cursors and respects wrap", "[ui][diff][navigation]") {
+  LiveDiff live;
+  REQUIRE(live.diff.LoadDocuments(ce::Document("head\nmiddle\nstable\nold\ntail"),
+                                  ce::Document("head\ninserted\nmiddle\nstable\nnew\ntail")));
+  live.ui.Pump();
+  REQUIRE(live.diff.GetDiffResult()->hunks.size() == 2);
+  const auto check = [&](std::size_t index, std::size_t left, std::size_t right) {
+    CHECK(live.diff.GetActiveHunkIndex() == index);
+    CHECK(live.diff.GetOriginalEditor().GetCursorPosition() == ce::TextPosition{left, 0});
+    CHECK(live.diff.GetModifiedEditor().GetCursorPosition() == ce::TextPosition{right, 0});
+  };
+  REQUIRE(live.diff.GoToHunk(0));
+  check(0, 1, 1);
+  CHECK_FALSE(live.diff.GoToPreviousHunk(false));
+  check(0, 1, 1);
+  REQUIRE(live.diff.GoToPreviousHunk(true));
+  check(1, 3, 4);
+  CHECK_FALSE(live.diff.GoToNextHunk(false));
+  check(1, 3, 4);
+  REQUIRE(live.diff.GoToNextHunk(true));
+  check(0, 1, 1);
+  REQUIRE(live.diff.GoToNextHunk(false));
+  check(1, 3, 4);
+  REQUIRE(live.diff.GoToPreviousHunk(false));
+  check(0, 1, 1);
+}
+
+TEST_CASE("Expanding an unknown or already expanded unchanged region is a no-op", "[ui][diff][collapse]") {
+  const auto original = MakeNumberedDoc(100);
+  auto modified = original;
+  modified.replace(modified.find("item_50"), 7, "changed");
+  const auto check = [&](UiTest& ui, const ce::EditorController& pane, const ce::DiffResult& result, auto expand) {
+    const auto regions = result.ComputeUnchangedRegions(2, 4);
+    REQUIRE(regions.size() == 2);
+    const auto height = [&] { return pane.GetScrollMetrics()->content_height; };
+    const double collapsed = height();
+    CHECK_FALSE(expand(regions.back().id + 1));
+    ui.Pump();
+    CHECK(height() == Catch::Approx(collapsed));
+    REQUIRE(expand(regions.front().id));
+    ui.Pump();
+    const double expanded = height();
+    REQUIRE(expanded > collapsed);
+    CHECK_FALSE(expand(regions.front().id));
+    ui.Pump();
+    CHECK(height() == Catch::Approx(expanded));
+    REQUIRE(expand(regions.back().id));
+    ui.Pump();
+    CHECK(height() > expanded);
+  };
+
+  SECTION("Inline editor") {
+    const ce::EditorController editor;
+    const DiffUiTestApp app([&] { return ce::CodeEditor(editor, {.document = modified}); });
+    UiTest ui(app.app);
+    ui.Pump();
+    ce::InlineDiffOptions options;
+    options.collapse_unchanged_regions = true;
+    options.unchanged_context_lines = 2;
+    options.min_collapse_lines = 4;
+    REQUIRE(editor.SetDiffOriginal(original, options));
+    ui.Pump();
+    const auto result = editor.GetDiffResult();
+    REQUIRE(result);
+    check(ui, editor, *result, [&](auto id) { return editor.ExpandDiffUnchangedRegion(id); });
+  }
+  SECTION("Side-by-side editor") {
+    LiveDiff live;
+    REQUIRE(live.diff.LoadDocuments(ce::Document(original), ce::Document(modified)));
+    auto settings = *live.diff.GetDiffSettings();
+    settings.collapse_unchanged_regions = true;
+    settings.unchanged_context_lines = 2;
+    settings.min_collapse_lines = 4;
+    REQUIRE(live.diff.ApplyDiffSettings(settings));
+    live.ui.Pump();
+    const auto result = live.diff.GetDiffResult();
+    REQUIRE(result);
+    check(live.ui, live.diff.GetModifiedEditor(), *result,
+          [&](auto id) { return live.diff.ExpandUnchangedRegion(id); });
+  }
+}
+
+TEST_CASE("Reloading one diff pane preserves the other document and its undo history", "[ui][diff][document]") {
+  const bool load_original = GENERATE(false, true);
+  CAPTURE(load_original);
+  LiveDiff live;
+  REQUIRE(live.diff.SetReadOnly(ce::DiffSide::Original, false));
+  const auto other = load_original ? live.diff.GetModifiedEditor() : live.diff.GetOriginalEditor();
+  const auto retained = other.GetDocument();
+  REQUIRE(retained);
+  const std::string before = retained->GetText();
+  REQUIRE(other.InsertTextAt({0, 0}, "kept\n"));
+  REQUIRE(other.CanUndo());
+  const ce::Document replacement("fresh\nhead\nreplacement\ntail");
+  REQUIRE((load_original ? live.diff.LoadOriginal(replacement) : live.diff.LoadModified(replacement)));
+  live.ui.Pump(200ms);
+  const auto left = load_original ? replacement : *retained;
+  const auto right = load_original ? *retained : replacement;
+  CHECK(live.diff.GetOriginalDocument() == left);
+  CHECK(live.diff.GetModifiedDocument() == right);
+  CHECK(live.diff.GetOriginalEditor().GetDocument() == left);
+  CHECK(live.diff.GetModifiedEditor().GetDocument() == right);
+  CHECK(retained->GetText() == "kept\n" + before);
+  CHECK(live.diff.GetDiffResult() == ce::ComputeDiff(left, right));
+  REQUIRE(other.CanUndo());
+  REQUIRE(other.Undo());
+  REQUIRE(retained->GetText() == before);
+  CHECK(replacement.GetText() == "fresh\nhead\nreplacement\ntail");
+  const auto expected = ce::ComputeDiff(left, right);
+  live.ui.PumpUntil([&] { return live.diff.GetDiffResult() == expected; }, {.timeout = 5s, .step = 1ms});
+  CHECK(other.CanRedo());
+}
+
+TEST_CASE("Shared settings and view switches respect each diff pane's read-only state", "[ui][diff][settings]") {
+  const bool original_locked = GENERATE(false, true);
+  CAPTURE(original_locked);
+  LiveDiff live;
+  REQUIRE(live.diff.SetReadOnly(ce::DiffSide::Original, original_locked));
+  REQUIRE(live.diff.SetReadOnly(ce::DiffSide::Modified, !original_locked));
+  const auto direction = original_locked ? ce::DiffActionDirection::ModifiedToOriginal
+                                         : ce::DiffActionDirection::OriginalToModified;
+  const auto check = [&](const ce::EditorController& pane, bool locked) {
+    const auto settings = pane.GetSettings();
+    REQUIRE(settings);
+    const auto current = settings->Get();
+    REQUIRE(current);
+    CHECK(current->tab_size == 7);
+    CHECK(current->read_only == locked);
+  };
+  const auto reject = [&] {
+    CHECK_FALSE(live.diff.ApplyHunk(0, direction));
+    CHECK_FALSE(live.diff.ApplyAllHunks(direction));
+    CHECK(live.diff.GetOriginalDocument()->GetText() == "head\nold\ntail");
+    CHECK(live.diff.GetModifiedDocument()->GetText() == "head\nnew\ntail");
+  };
+  ce::EditorSettings shared;
+  shared.tab_size = 7;
+  shared.read_only = false;
+  REQUIRE(live.diff.ApplyEditorSettings(shared));
+  check(live.diff.GetOriginalEditor(), original_locked);
+  check(live.diff.GetModifiedEditor(), !original_locked);
+  reject();
+
+  REQUIRE(live.diff.SetViewMode(ce::DiffViewMode::Unified));
+  live.ui.PumpUntil([&] { return !live.diff.GetOriginalEditor().GetDocument(); });
+  shared.read_only = true;
+  REQUIRE(live.diff.ApplyEditorSettings(shared));
+  check(live.diff.GetModifiedEditor(), !original_locked);
+  reject();
+  REQUIRE(live.diff.SetViewMode(ce::DiffViewMode::SideBySide));
+  live.ui.PumpUntil([&] { return live.diff.GetOriginalEditor().GetDocument().has_value(); });
+  check(live.diff.GetOriginalEditor(), original_locked);
+  check(live.diff.GetModifiedEditor(), !original_locked);
+  reject();
+  CHECK_FALSE(live.diff.GetOriginalEditor().CanUndo());
+  CHECK_FALSE(live.diff.GetModifiedEditor().CanUndo());
+  const auto allowed = original_locked ? ce::DiffActionDirection::OriginalToModified
+                                       : ce::DiffActionDirection::ModifiedToOriginal;
+  REQUIRE(live.diff.ApplyHunk(0, allowed));
+  CHECK(live.diff.GetDiffResult()->IsEmpty());
+}
+
+TEST_CASE("Changing whitespace policy retires pending diff results", "[ui][diff][async]") {
+  const auto elapsed = GENERATE(40ms, 80ms);
+  CAPTURE(elapsed);
+  LiveDiff live;
+  const auto right = live.diff.GetModifiedEditor();
+  REQUIRE(right.ReplaceText({{1, 0}, {1, 3}}, "  old  "));
+  live.ui.Pump();
+  // Switch either during debounce or as the timer expires, before the next UI callback batch.
+  live.ui.Pump(elapsed);
+  REQUIRE(live.updates.empty());
+  auto settings = *live.diff.GetDiffSettings();
+  REQUIRE(settings.compare.whitespace == ce::DiffWhitespaceMode::Exact);
+  const auto left_doc = *live.diff.GetOriginalDocument();
+  const auto right_doc = *live.diff.GetModifiedDocument();
+  REQUIRE_FALSE(ce::ComputeDiff(left_doc, right_doc, settings.compare).IsEmpty());
+  settings.compare.whitespace = ce::DiffWhitespaceMode::IgnoreLeadingTrailing;
+  REQUIRE(live.diff.ApplyDiffSettings(settings));
+  live.ui.Pump(200ms);
+  live.ui.Pump();
+  const auto expected = ce::ComputeDiff(left_doc, right_doc, settings.compare);
+  REQUIRE(expected.IsEmpty());
+  REQUIRE(live.updates.size() == 1);
+  CHECK(live.updates.front() == expected);
+  CHECK(live.diff.GetDiffResult() == expected);
+  CHECK_FALSE(live.diff.GetActiveHunkIndex());
+
+  REQUIRE(right.InsertTextAt({2, 4}, "!"));
+  live.ui.PumpUntil([&] { return live.updates.size() >= 2; }, {.timeout = 5s, .step = 1ms});
+  live.ui.Pump(200ms);
+  const auto latest = ce::ComputeDiff(left_doc, right_doc, settings.compare);
+  REQUIRE(latest.hunks.size() == 1);
+  CHECK(live.updates.size() == 2);
+  CHECK(live.updates.back() == latest);
+  CHECK(live.diff.GetDiffResult() == latest);
+}
+
 TEST_CASE("Loading another document pair retires queued diff results", "[ui][diff][async]") {
   LiveDiff live;
   REQUIRE(live.diff.GetModifiedEditor().InsertTextAt({0, 0}, "stale\n"));
