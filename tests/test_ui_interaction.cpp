@@ -97,6 +97,172 @@ TEST_CASE("UI pointer interactions place caret, double-tap selects words, and dr
   REQUIRE(editor.GetSelectedText() == "second");
 }
 
+TEST_CASE("Split editors keep completions, focus and undo histories independent", "[ui][ide][session]") {
+  const ce::EditorController left;
+  const ce::EditorController right;
+  const UiTestApp app([&] {
+    return Row{
+        ce::CodeEditor(left, {.document = "left"}).With(Grow{}),
+        ce::CodeEditor(right, {.document = "right"}).With(Grow{}),
+    }.With(CrossAlign(CrossAxisAlignment::Stretch));
+  });
+  UiTest ui(app.app, {.viewport = {800, 240}});
+  ui.TapAt({80, 12});
+  REQUIRE(left.SetCursorPosition({0, 4}));
+  REQUIRE(left.InsertText("."));
+  REQUIRE(left.ShowCompletionItems({{.label = "leftOnly"}}));
+  ui.PumpUntil([&] { return ui.Find(UiSelector::Text("leftOnly")).Exists(); });
+  // The popup consumes an outside press. Focus the other pane after it closes.
+  ui.TapAt({520, 12});
+  REQUIRE_FALSE(ui.Find(UiSelector::Text("leftOnly")).Exists());
+  ui.TapAt({520, 12});
+  REQUIRE(right.SetCursorPosition({0, 5}));
+  ui.Pump();
+  REQUIRE(ui.ActiveTextInput());
+  REQUIRE(ui.ActiveTextInput()->selection.active == 5);
+  REQUIRE(right.InsertText("!"));
+  ui.PressKey(Key::Z, {.control = true});
+  CHECK(right.GetDocument()->GetText() == "right");
+  CHECK(right.CanRedo());
+  CHECK(left.GetDocument()->GetText() == "left.");
+  CHECK(left.CanUndo());
+  ui.TapAt({80, 12});
+  ui.PressKey(Key::Z, {.control = true});
+  CHECK(left.GetDocument()->GetText() == "left");
+  REQUIRE(right.Redo());
+  CHECK(right.GetDocument()->GetText() == "right!");
+  CHECK(left.CanRedo());
+}
+
+TEST_CASE("Replacing a built-in shortcut dispatches only the custom command until reset", "[ui][ide][keymap]") {
+  const ce::EditorController editor;
+  auto keys = ce::EditorKeyMap::DefaultKeyMap();
+  unsigned calls = 0;
+  keys.RegisterCommand({{ce::KeyModifier::CTRL, ce::KeyCode::A}}, [&](const auto&, const auto&) { ++calls; });
+  const UiTestApp app([&] { return ce::CodeEditor(editor, {.document = "code"}); });
+  UiTest ui(app.app);
+  ui.TapAt({85, 12});
+  REQUIRE(editor.SetKeyMap(std::move(keys)));
+  ui.PressKey(Key::A, {.control = true});
+  CHECK(calls == 1);
+  CHECK_FALSE(editor.GetSelection());
+  REQUIRE(editor.SetKeyMap(ce::EditorKeyMap::DefaultKeyMap()));
+  ui.PressKey(Key::A, {.control = true});
+  CHECK(calls == 1);
+  CHECK(editor.GetSelectedText() == "code");
+  CHECK_FALSE(editor.CanUndo());
+}
+
+TEST_CASE("Changing settings on the same document preserves both sides of the undo stack", "[ui][ide][session]") {
+  const ce::EditorController editor;
+  const ce::Document source("file");
+  const UiTestApp app([&] {
+    const auto wrap = UseState(false);
+    return Column{
+        Button("Wrap").OnClick([wrap] { wrap = true; }),
+        ce::CodeEditor(editor, {.document = source, .settings = {
+            .wrap_mode = wrap.Get() ? ce::WrapMode::WORD_BREAK : ce::WrapMode::NONE,
+        }}).With(Grow{}),
+    }.With(CrossAlign(CrossAxisAlignment::Stretch));
+  });
+  UiTest ui(app.app);
+  ui.Pump();
+  REQUIRE(editor.SetCursorPosition({0, 4}));
+  REQUIRE(editor.InsertText("()"));
+  REQUIRE(editor.InsertText("\n"));
+  REQUIRE(editor.Undo());
+  ui.Find(UiSelector::Text("Wrap")).Tap();
+  REQUIRE(editor.GetSettings()->Get()->wrap_mode == ce::WrapMode::WORD_BREAK);
+  REQUIRE(editor.GetDocument() == source);
+  REQUIRE(editor.CanUndo());
+  REQUIRE(editor.CanRedo());
+  REQUIRE(editor.Redo());
+  CHECK(source.GetText() == "file()\n");
+  REQUIRE(editor.Undo());
+  REQUIRE(editor.Undo());
+  CHECK(source.GetText() == "file");
+}
+
+TEST_CASE("DocumentLoaded can install language rules, links and folds for each new file", "[ui][ide][session]") {
+  const ce::EditorController editor;
+  unsigned loaded = 0;
+  const UiTestApp app([&] {
+    return ce::CodeEditor(editor, {.document = "first {\nbody\n}"})
+        .On<ce::EditorEvents::DocumentLoaded>([&] {
+          ++loaded;
+          const auto name = editor.GetDocument()->GetLineText(0);
+          editor.SetLanguageConfiguration(ce::LanguageConfiguration{.language_id = "cpp"});
+          editor.SetLineLinks(0, {{0, 3, name}});
+          editor.SetFoldRegions({{0, 2}});
+          editor.FoldAt(0);
+        });
+  });
+  UiTest ui(app.app);
+  ui.Pump();
+  REQUIRE(loaded == 1);
+  CHECK(editor.GetLinkTargetAt({0, 0}) == "first {");
+  CHECK_FALSE(editor.IsLineVisible(1));
+  REQUIRE(editor.LoadDocument(ce::Document("next {\ncode\n}")));
+  ui.Pump();
+  CHECK(loaded == 2);
+  REQUIRE(editor.GetLanguageConfiguration());
+  CHECK(editor.GetLanguageConfiguration()->language_id == "cpp");
+  CHECK(editor.GetLinkTargetAt({0, 0}) == "next {");
+  CHECK_FALSE(editor.IsLineVisible(1));
+  CHECK_FALSE(editor.CanUndo());
+}
+
+TEST_CASE("Changing language rules during composition preserves the IME replacement target", "[ui][ide][ime]") {
+  const ce::EditorController editor;
+  const UiTestApp app([&] { return ce::CodeEditor(editor, {.document = "x = old;"}); });
+  UiTest ui(app.app);
+  ui.TapAt({80, 12});
+  REQUIRE(editor.SetSelection({{0, 4}, {0, 7}}));
+  const auto input = ui.ActiveTextInput();
+  REQUIRE(input);
+  const TextInputCommand update{.kind = TextInputCommandKind::UpdateComposition, .text = "ni"};
+  REQUIRE(ui.SendTextInput({input->session_id, {update}}).result_code == TextInputResultCode::Ok);
+  REQUIRE(editor.GetDocument()->GetText() == "x = ni;");
+  REQUIRE(editor.SetLanguageConfiguration(ce::LanguageConfiguration{.language_id = "cpp", .tab_size = 2}));
+  ui.Pump();
+  const auto current = ui.ActiveTextInput();
+  REQUIRE(current);
+  REQUIRE(current->composition == huxerui::TextRange{4, 6});
+  const TextInputCommand commit{.kind = TextInputCommandKind::CommitText, .text = "\xE4\xBD\xA0"};
+  REQUIRE(ui.SendTextInput({current->session_id, {commit}}).result_code == TextInputResultCode::Ok);
+  CHECK(editor.GetDocument()->GetText() == "x = \xE4\xBD\xA0;");
+  REQUIRE(editor.Undo());
+  CHECK(editor.GetDocument()->GetText() == "x = old;");
+  CHECK_FALSE(editor.CanUndo());
+}
+
+TEST_CASE("A late IME commit cannot write into the newly opened file", "[ui][ide][ime][session]") {
+  const ce::EditorController editor;
+  const UiTestApp app([&] { return ce::CodeEditor(editor, {.document = "first"}); });
+  UiTest ui(app.app);
+  ui.TapAt({80, 12});
+  const auto old = ui.ActiveTextInput();
+  REQUIRE(old);
+  const TextInputCommand start{.kind = TextInputCommandKind::UpdateComposition, .text = "ni"};
+  REQUIRE(ui.SendTextInput({old->session_id, {start}}).result_code == TextInputResultCode::Ok);
+  REQUIRE(ui.ActiveTextInput());
+  REQUIRE(ui.ActiveTextInput()->composition);
+  REQUIRE(editor.LoadDocument(ce::Document("other")));
+  ui.Pump();
+  const auto fresh = ui.ActiveTextInput();
+  REQUIRE(fresh);
+  CHECK_FALSE(fresh->composition);
+  REQUIRE(fresh->session_id != old->session_id);
+  const TextInputCommand commit{.kind = TextInputCommandKind::CommitText, .text = "\xE4\xBD\xA0"};
+  CHECK(ui.SendTextInput({old->session_id, {commit}}).result_code == TextInputResultCode::SessionMismatch);
+  CHECK(editor.GetDocument()->GetText() == "other");
+  CHECK_FALSE(editor.CanUndo());
+  REQUIRE(ui.SendTextInput({fresh->session_id, {commit}}).result_code == TextInputResultCode::Ok);
+  CHECK(editor.GetDocument()->GetText() == "\xE4\xBD\xA0other");
+  REQUIRE(editor.Undo());
+  CHECK(editor.GetDocument()->GetText() == "other");
+}
+
 TEST_CASE("UI keyboard editing handles auto-indent, line ops, undo/redo, and linked snippets", "[ui][keyboard]") {
   const ce::EditorController editor;
   const UiTestApp app([&] {
@@ -289,6 +455,184 @@ TEST_CASE("UI completion popup supports custom row renderer, arrow navigation, a
   ui.Find(UiSelector::Text("> push_back")).Tap();
   ui.Pump();
   REQUIRE(editor.GetDocument()->GetText() == "std::vector.push_back()");
+}
+
+TEST_CASE("A completion near the bottom right of a narrow editor remains clickable", "[ui][ide][completion]") {
+  const ce::EditorController editor;
+  const std::string original = std::string(20, '\n') + std::string(90, 'x') + ".";
+  const UiTestApp app([&] { return ce::CodeEditor(editor, {.document = original}); });
+  UiTest ui(app.app, {.viewport = {260, 150}});
+  ui.TapAt({80, 12});
+  REQUIRE(editor.GotoPosition({20, 91}));
+  REQUIRE(editor.ScrollToLine(20, ce::ScrollBehavior::GOTO_BOTTOM));
+  ui.Pump();
+  REQUIRE(editor.ShowCompletionItems({{.label = "begin"}, {.label = "end"}, {.label = "size"}}));
+  ui.PumpUntil([&] { return ui.Find(UiSelector::Text("begin")).Exists(); });
+  ui.PressKey(Key::ArrowDown);
+  const auto row = ui.Find(UiSelector::Text("end"));
+  ui.PumpUntil([&] { return row.Exists() && row.One().in_viewport; });
+  row.Tap();
+  CHECK(editor.GetDocument()->GetText() == original + "end");
+  REQUIRE(editor.Undo());
+  CHECK(editor.GetDocument()->GetText() == original);
+}
+
+TEST_CASE("Completion on a snippet placeholder updates its mirrors and retains the next stop",
+          "[ui][ide][completion][snippet]") {
+  const ce::EditorController editor;
+  const UiTestApp app([&] { return ce::CodeEditor(editor, {.document = ""}); });
+  UiTest ui(app.app);
+  ui.TapAt({80, 12});
+  REQUIRE(editor.InsertSnippet("let ${1:name} = ${2:value}; use(${1:name});$0"));
+  REQUIRE(editor.GetSelection());
+  REQUIRE(editor.GetSelectedText() == "name");
+  REQUIRE(editor.ShowCompletionItems({{.label = "count", .text_edit = ce::TextEdit{*editor.GetSelection(), "count"}}}));
+  ui.PressKey(Key::Tab);
+  CHECK(editor.GetDocument()->GetText() == "let count = value; use(count);");
+  CHECK(editor.IsInLinkedEditing());
+  if (editor.IsInLinkedEditing()) {
+    ui.PressKey(Key::Tab);
+    CHECK(editor.GetSelectedText() == "value");
+  }
+  REQUIRE(editor.Undo());
+  CHECK(editor.GetDocument()->GetText() == "let name = value; use(name);");
+  REQUIRE(editor.Undo());
+  CHECK(editor.GetDocument()->GetText().empty());
+}
+
+TEST_CASE("Accepting a multiline inline suggestion inserts it once and undoes it as one edit",
+          "[ui][ide][suggestion]") {
+  const ce::EditorController editor;
+  unsigned accepted = 0;
+  unsigned dismissed = 0;
+  const UiTestApp app([&] {
+    return ce::CodeEditor(editor, {.document = "if (ok) "})
+        .On<ce::EditorEvents::InlineSuggestionAccepted>([&](const auto&) { ++accepted; })
+        .On<ce::EditorEvents::InlineSuggestionDismissed>([&](const auto&) { ++dismissed; });
+  });
+  UiTest ui(app.app);
+  ui.TapAt({80, 12});
+  REQUIRE(editor.SetCursorPosition({0, 8}));
+  const std::string body = "{\r\n  log('\xF0\x9F\x99\x82');\r\n}";
+  REQUIRE(editor.ShowInlineSuggestion({0, 8, body}));
+  ui.PressKey(Key::Tab);
+  REQUIRE(editor.GetDocument()->GetText() == "if (ok) " + body);
+  CHECK(editor.GetCursorPosition() == ce::TextPosition{2, 1});
+  CHECK_FALSE(editor.IsInlineSuggestionShowing());
+  REQUIRE(editor.Undo());
+  CHECK(editor.GetDocument()->GetText() == "if (ok) ");
+  CHECK_FALSE(editor.CanUndo());
+  REQUIRE(editor.Redo());
+  CHECK(editor.GetDocument()->GetText() == "if (ok) " + body);
+  CHECK(accepted == 1);
+  CHECK(dismissed == 0);
+}
+
+TEST_CASE("A folded code block can be copied without losing hidden text", "[ui][ide][clipboard][fold]") {
+  const ce::EditorController editor;
+  const std::string block = "fn() {\n  body();\n}\n";
+  const UiTestApp app([&] { return ce::CodeEditor(editor, {.document = block + "tail"}); });
+  UiTest ui(app.app);
+  ui.Pump();
+  REQUIRE(editor.SetFoldRegions({{0, 2}}));
+  REQUIRE(editor.FoldAt(0));
+  REQUIRE_FALSE(editor.IsLineVisible(1));
+  REQUIRE(editor.SetSelection({{0, 0}, {3, 0}}));
+  REQUIRE(editor.CopyToClipboard());
+  REQUIRE(editor.SetCursorPosition({3, 0}));
+  REQUIRE(editor.PasteFromClipboard());
+  CHECK(editor.GetDocument()->GetText() == block + block + "tail");
+  REQUIRE(editor.Undo());
+  CHECK(editor.GetDocument()->GetText() == block + "tail");
+  CHECK_FALSE(editor.CanUndo());
+}
+
+TEST_CASE("A read-only editor permits copying but cannot cut or paste", "[ui][ide][clipboard]") {
+  const ce::EditorController editor;
+  std::shared_ptr<Clipboard> clipboard;
+  const UiTestApp app([&] {
+    clipboard = UseApplication().Clipboard();
+    return ce::CodeEditor(editor, {.document = "let value", .settings = {.read_only = true}});
+  });
+  UiTest ui(app.app);
+  ui.Pump();
+  const ce::TextRange selection{{0, 4}, {0, 9}};
+  REQUIRE(editor.SetSelection(selection));
+  REQUIRE(editor.CopyToClipboard());
+  REQUIRE(clipboard);
+  CHECK(clipboard->ReadText() == "value");
+  REQUIRE(clipboard->WriteText("keep"));
+  CHECK_FALSE(editor.CutToClipboard());
+  CHECK_FALSE(editor.PasteFromClipboard());
+  CHECK(clipboard->ReadText() == "keep");
+  CHECK(editor.GetDocument()->GetText() == "let value");
+  CHECK(editor.GetSelection() == selection);
+  CHECK_FALSE(editor.CanUndo());
+}
+
+TEST_CASE("Pasting a single character inserts the literal clipboard contents", "[ui][ide][clipboard]") {
+  const auto text = GENERATE(std::string("("), std::string("\""), std::string("\n"));
+  CAPTURE(text);
+  const ce::EditorController editor;
+  std::shared_ptr<Clipboard> clipboard;
+  const UiTestApp app([&] {
+    clipboard = UseApplication().Clipboard();
+    return ce::CodeEditor(editor, {
+        .document = "  body", .settings = {.auto_indent_mode = ce::AutoIndentMode::KEEP_INDENT},
+    });
+  });
+  UiTest ui(app.app);
+  ui.Pump();
+  REQUIRE(clipboard);
+  REQUIRE(clipboard->WriteText(text));
+  REQUIRE(editor.SetCursorPosition({0, 6}));
+  REQUIRE(editor.PasteFromClipboard());
+  CHECK(editor.GetDocument()->GetText() == "  body" + text);
+  REQUIRE(editor.Undo());
+  CHECK(editor.GetDocument()->GetText() == "  body");
+  CHECK_FALSE(editor.CanUndo());
+}
+
+TEST_CASE("An empty paste leaves selected code and its redo history intact", "[ui][ide][clipboard]") {
+  const ce::EditorController editor;
+  std::shared_ptr<Clipboard> clipboard;
+  const UiTestApp app([&] {
+    clipboard = UseApplication().Clipboard();
+    return ce::CodeEditor(editor, {.document = "value()"});
+  });
+  UiTest ui(app.app);
+  ui.Pump();
+  REQUIRE(clipboard);
+  REQUIRE(clipboard->WriteText(""));
+  REQUIRE(editor.InsertText("!"));
+  REQUIRE(editor.Undo());
+  const ce::TextRange selection{{0, 0}, {0, 5}};
+  REQUIRE(editor.SetSelection(selection));
+  editor.PasteFromClipboard();
+  CHECK(editor.GetDocument()->GetText() == "value()");
+  CHECK(editor.GetSelection() == selection);
+  CHECK_FALSE(editor.CanUndo());
+  CHECK(editor.CanRedo());
+}
+
+TEST_CASE("Cut and paste round-trip a backwards Unicode selection across CRLF", "[ui][ide][clipboard]") {
+  const ce::EditorController editor;
+  const std::string middle = "\xF0\x9F\x99\x82\r\n\xE4\xB8\xAD";
+  const std::string original = "A" + middle + "B";
+  const UiTestApp app([&] { return ce::CodeEditor(editor, {.document = original}); });
+  UiTest ui(app.app);
+  ui.Pump();
+  const ce::TextRange selection{{1, 1}, {0, 1}};
+  REQUIRE(editor.SetSelection(selection));
+  REQUIRE(editor.CutToClipboard());
+  REQUIRE(editor.GetDocument()->GetText() == "AB");
+  REQUIRE(editor.PasteFromClipboard());
+  CHECK(editor.GetDocument()->GetText() == original);
+  REQUIRE(editor.Undo());
+  CHECK(editor.GetDocument()->GetText() == "AB");
+  REQUIRE(editor.Undo());
+  CHECK(editor.GetDocument()->GetText() == original);
+  CHECK(editor.GetSelection() == selection);
 }
 
 TEST_CASE("UI layout responds to compact/wide viewports, word wrap, themes, scale, and semantics", "[ui][layout][semantics]") {

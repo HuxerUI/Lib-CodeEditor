@@ -472,6 +472,66 @@ TEST_CASE("Insertions at both primary range boundaries keep the caret inside the
   CHECK(h.editor.getCursorPosition() == ce::TextPosition{0, 6});
 }
 
+TEST_CASE("A workspace rename updates hundreds of UTF-16 ranges in a single file", "[core][ide][edit][undo]") {
+  const std::string prefix = std::string("/*") + kSmile.cluster + "\xE4\xB8\xAD*/ ";
+  std::string original;
+  std::string renamed;
+  std::vector<ce::TextEdit> edits;
+  for (size_t line = 0; line < 300; ++line) {
+    const std::string end = line == 299 ? ";" : ";\r\n";
+    original += prefix + "id = f(id)" + end;
+    renamed += prefix + "userId = f(userId)" + end;
+    edits.push_back({{{line, 15}, {line, 17}}, "userId"});
+    edits.push_back({{{line, 8}, {line, 10}}, "userId"});
+  }
+  EditHarness h(original);
+  const auto result = h.editor.applyTextEdits(std::move(edits));
+  REQUIRE(result.handled);
+  CHECK(result.text_changes.size() == 600);
+  REQUIRE(h.doc->getU8Text() == renamed);
+  CHECK(h.editor.getCursorPosition() == ce::TextPosition{0, 25});
+  REQUIRE(h.doc->verifyInvariants());
+  REQUIRE(h.editor.undo().handled);
+  REQUIRE(h.doc->getU8Text() == original);
+  CHECK_FALSE(h.editor.canUndo());
+  REQUIRE(h.editor.redo().handled);
+  REQUIRE(h.doc->getU8Text() == renamed);
+  CHECK(h.doc->verifyInvariants());
+}
+
+TEST_CASE("Formatting a file and typing afterwards have independent undo steps", "[core][ide][edit][undo]") {
+  const std::string original = "fn(){\n  old();  \n}";
+  const std::string formatted = "import lib;\nfn() {\n    run();\n}";
+  EditHarness h(original);
+  const ce::TextRange selection{{1, 5}, {1, 2}};
+  REQUIRE(h.editor.setSelection(selection).handled);
+  const auto result = h.editor.applyTextEdits({
+      {{{1, 2}, {1, 5}}, "run"},
+      {{{1, 9}, {1, 10}}, ""},
+      {{{0, 4}, {0, 4}}, " "},
+      {{{2, 0}, {2, 1}}, "}"},
+      {{{1, 0}, {1, 2}}, "    "},
+      {{{0, 0}, {0, 0}}, "import lib;\n"},
+      {{{1, 8}, {1, 9}}, ""},
+  });
+  REQUIRE(result.handled);
+  CHECK(result.text_changes.size() == 6);
+  REQUIRE(h.doc->getU8Text() == formatted);
+  REQUIRE(h.editor.getCursorPosition() == ce::TextPosition{2, 7});
+  REQUIRE(h.editor.insertText("X").handled);
+  REQUIRE(h.doc->getU8Text() == "import lib;\nfn() {\n    runX();\n}");
+  REQUIRE(h.editor.undo().handled);
+  REQUIRE(h.doc->getU8Text() == formatted);
+  REQUIRE(h.editor.undo().handled);
+  REQUIRE(h.doc->getU8Text() == original);
+  CHECK(h.editor.getSelection() == selection);
+  CHECK_FALSE(h.editor.canUndo());
+  REQUIRE(h.editor.redo().handled);
+  REQUIRE(h.doc->getU8Text() == formatted);
+  REQUIRE(h.editor.redo().handled);
+  CHECK(h.doc->getU8Text() == "import lib;\nfn() {\n    runX();\n}");
+}
+
 TEST_CASE("An empty primary edit keeps the caret inside a call after imports change", "[core][edit][undo]") {
   const bool remove_import = GENERATE(false, true);
   CAPTURE(remove_import);
@@ -555,6 +615,62 @@ TEST_CASE("Undo restores the direction of a replaced multiline Unicode selection
   REQUIRE(h.editor.redo().handled);
   REQUIRE(h.doc->getU8Text() == "PXT");
   REQUIRE_FALSE(h.editor.hasSelection());
+}
+
+TEST_CASE("Undo preserves the base character when an edit extends an existing grapheme", "[core][ide][undo][unicode]") {
+  const std::string person = "\xF0\x9F\x91\xA9";
+  const std::string laptop = "\xF0\x9F\x92\xBB";
+  const auto check = [](const std::string& prefix, const std::string& suffix, size_t column, const std::string& added) {
+    EditHarness h(prefix + suffix);
+    REQUIRE(h.editor.setCursorPosition({0, column}).handled);
+    REQUIRE(h.editor.insertText(added).handled);
+    REQUIRE(h.doc->getU8Text() == prefix + added + suffix);
+    REQUIRE(h.editor.undo().handled);
+    CHECK(h.doc->getU8Text() == prefix + suffix);
+    CHECK(h.editor.getCursorPosition() == ce::TextPosition{0, column});
+    CHECK(h.doc->verifyInvariants());
+    REQUIRE(h.editor.redo().handled);
+    CHECK(h.doc->getU8Text() == prefix + added + suffix);
+  };
+  SECTION("Combining accent") { check("cafe", "()", 4, "\xCC\x81"); }
+  SECTION("Skin tone modifier") { check(person, "!", 2, "\xF0\x9F\x8F\xBD"); }
+  SECTION("Join two existing emoji") { check(person, laptop, 2, "\xE2\x80\x8D"); }
+}
+
+TEST_CASE("Deleting a separator between CR and LF can be undone without moving it", "[core][ide][undo][eol]") {
+  const std::string original = "a\rX\nb";
+  EditHarness h(original);
+  SECTION("Delete a selection") {
+    REQUIRE(h.editor.setSelection({{1, 0}, {1, 1}}).handled);
+    REQUIRE(h.editor.backspace().handled);
+  }
+  SECTION("Replace the only match") {
+    REQUIRE(h.editor.search({.pattern = "X"}).handled);
+    REQUIRE(h.editor.getSearchState().match_count == 1);
+    REQUIRE(h.editor.replaceAllSearchMatches("").handled);
+  }
+  REQUIRE(h.doc->getU8Text() == "a\r\nb");
+  REQUIRE(h.editor.undo().handled);
+  CHECK(h.doc->getU8Text() == original);
+  CHECK(h.doc->getLineCount() == 3);
+  REQUIRE(h.editor.redo().handled);
+  CHECK(h.doc->getU8Text() == "a\r\nb");
+}
+
+TEST_CASE("Undo of an inserted line ending preserves the neighboring original terminator", "[core][ide][undo][eol]") {
+  const bool append_lf = GENERATE(true, false);
+  CAPTURE(append_lf);
+  const std::string original = append_lf ? "head\rtail\nend" : "head\ntail\nend";
+  const ce::TextPosition point = append_lf ? ce::TextPosition{1, 0} : ce::TextPosition{0, 4};
+  EditHarness h(original);
+  REQUIRE(h.editor.setCursorPosition(point).handled);
+  REQUIRE(h.editor.insertText(append_lf ? "\n" : "\r").handled);
+  REQUIRE(h.doc->getU8Text() == "head\r\ntail\nend");
+  REQUIRE(h.editor.undo().handled);
+  CHECK(h.doc->getU8Text() == original);
+  CHECK(h.editor.getCursorPosition() == point);
+  REQUIRE(h.editor.redo().handled);
+  CHECK(h.doc->getU8Text() == "head\r\ntail\nend");
 }
 
 TEST_CASE("Undo groups consecutive typing and separates newlines and expired edits", "[core][edit][undo]") {
@@ -1050,6 +1166,56 @@ TEST_CASE("EditorCore indentation covers backspace_unindent, auto_indent_mode, a
   }
 }
 
+TEST_CASE("Moving and duplicating code blocks keep a CRLF file consistent", "[core][ide][line_ops][eol]") {
+  const std::string original = "head\r\none\r\ntwo\r\ntail";
+  EditHarness h(original);
+  const ce::TextRange block{{1, 0}, {3, 0}};
+  REQUIRE(h.editor.setSelection(block).handled);
+  std::string expected;
+  SECTION("Move up") {
+    REQUIRE(h.editor.moveLineUp().handled);
+    expected = "one\r\ntwo\r\nhead\r\ntail";
+  }
+  SECTION("Move down") {
+    REQUIRE(h.editor.moveLineDown().handled);
+    expected = "head\r\ntail\r\none\r\ntwo";
+  }
+  SECTION("Duplicate above") {
+    REQUIRE(h.editor.copyLineUp().handled);
+    expected = "head\r\none\r\ntwo\r\none\r\ntwo\r\ntail";
+  }
+  SECTION("Duplicate below") {
+    REQUIRE(h.editor.copyLineDown().handled);
+    expected = "head\r\none\r\ntwo\r\none\r\ntwo\r\ntail";
+  }
+  CHECK(h.doc->getU8Text() == expected);
+  REQUIRE(h.editor.undo().handled);
+  CHECK(h.doc->getU8Text() == original);
+  CHECK(h.editor.getSelection() == block);
+  REQUIRE_FALSE(h.editor.canUndo());
+  REQUIRE(h.editor.redo().handled);
+  CHECK(h.doc->getU8Text() == expected);
+}
+
+TEST_CASE("Moving a whole-line selection to EOF keeps the last line selected", "[core][ide][line_ops][undo]") {
+  const bool reverse = GENERATE(false, true);
+  CAPTURE(reverse);
+  EditHarness h("one\ntwo\nend");
+  const ce::TextRange block = reverse ? ce::TextRange{{2, 0}, {0, 0}} : ce::TextRange{{0, 0}, {2, 0}};
+  const ce::TextRange moved = reverse ? ce::TextRange{{2, 3}, {1, 0}} : ce::TextRange{{1, 0}, {2, 3}};
+  REQUIRE(h.editor.setSelection(block).handled);
+  REQUIRE(h.editor.moveLineDown().handled);
+  REQUIRE(h.doc->getU8Text() == "end\none\ntwo");
+  CHECK(h.editor.getSelectedText() == "one\ntwo");
+  CHECK(h.editor.getSelection() == moved);
+  CHECK(h.editor.getCursorPosition() == moved.end);
+  REQUIRE(h.editor.undo().handled);
+  CHECK(h.doc->getU8Text() == "one\ntwo\nend");
+  CHECK(h.editor.getSelection() == block);
+  REQUIRE(h.editor.redo().handled);
+  CHECK(h.editor.getSelection() == moved);
+}
+
 TEST_CASE("EditorCore line operations cover moveLineUp/Down, copyLineUp/Down, insertLineAbove/Below, and deleteLine",
           "[core][editing][line_ops]") {
   SECTION("moveLineUp and moveLineDown on single line, multi-line selection, and document boundaries") {
@@ -1241,6 +1407,48 @@ TEST_CASE("Point decorations stay at an insertion but follow the end of a replac
     REQUIRE(h.editor.redo().handled);
     check(10, 15);
   }
+}
+
+TEST_CASE("Removing a line drops its diagnostics without erasing the next line's warning",
+          "[core][ide][decoration]") {
+  EditHarness h("head\nbad()\nwarn()\ntail");
+  const ce::Diagnostic warning{0, 4, ce::DiagnosticSeverity::DIAG_WARNING};
+  h.editor.setLineDiagnostics(1, {{0, 3, ce::DiagnosticSeverity::DIAG_ERROR}});
+  h.editor.setLineDiagnostics(2, {warning});
+  REQUIRE(h.editor.deleteText({{1, 0}, {2, 0}}).handled);
+  REQUIRE(h.doc->getU8Text() == "head\nwarn()\ntail");
+  const auto& decorations = h.doc->getDecorations();
+  CHECK(decorations.getLineDiagnostics(1) == ce::Vector<ce::Diagnostic>{warning});
+  CHECK(decorations.getLineDiagnostics(2).empty());
+}
+
+TEST_CASE("Formatting above a folded function shifts its decorations together", "[core][ide][fold][decoration]") {
+  EditHarness h("header\nfn() {\n  call();\n}\ntail");
+  h.editor.setFoldRegions({{1, 3}});
+  REQUIRE(h.editor.foldAt(1).handled);
+  h.editor.setLineCodeLens(1, {{0, "run", "Run"}});
+  h.editor.setLineInlayHints(2, {ce::InlayHint::Text(7, "arg:")});
+  h.editor.setLineDiagnostics(2, {{2, 4, ce::DiagnosticSeverity::DIAG_WARNING}});
+  const auto check = [&](size_t start) {
+    const auto& decorations = h.doc->getDecorations();
+    CHECK(decorations.getFoldRegions() == ce::Vector<ce::FoldRegion>{{start, start + 2, true}});
+    CHECK_FALSE(h.editor.isLineVisible(start + 1));
+    CHECK(decorations.getLineCodeLens(start) == ce::Vector<ce::CodeLensItem>{{0, "run", "Run"}});
+    CHECK(decorations.getLineInlayHints(start + 1) == ce::Vector<ce::InlayHint>{ce::InlayHint::Text(7, "arg:")});
+    CHECK(decorations.getLineDiagnostics(start + 1) ==
+          ce::Vector<ce::Diagnostic>{{2, 4, ce::DiagnosticSeverity::DIAG_WARNING}});
+  };
+  check(1);
+  REQUIRE(h.editor.applyTextEdits({
+      {{{0, 0}, {0, 0}}, "import lib;\n"},
+      {{{0, 6}, {0, 6}}, "\n"},
+  }).handled);
+  REQUIRE(h.doc->getU8Text() == "import lib;\nheader\n\nfn() {\n  call();\n}\ntail");
+  check(3);
+  REQUIRE(h.editor.undo().handled);
+  check(1);
+  REQUIRE(h.editor.redo().handled);
+  check(3);
 }
 
 TEST_CASE("Document highlights expire across all lines when the text changes", "[core][decoration]") {
@@ -1621,6 +1829,71 @@ TEST_CASE("Clearing all decorations removes offscreen CodeLens height below a wr
   const auto [before, after] = h.clearBelowWrappedLine(true);
   CHECK(after.content_height == Catch::Approx(before.content_height));
   CHECK(after.max_scroll_y == Catch::Approx(before.max_scroll_y));
+}
+
+namespace {
+
+struct FoldedCode : EditHarness {
+  FoldedCode() : EditHarness("outer {\n  if {\n    target();\n  }\n}\nnext {\n  other();\n}") {
+    editor.setFoldRegions({{0, 4}, {1, 3}, {5, 7}});
+    REQUIRE(editor.foldAt(1).handled);
+    REQUIRE(editor.foldAt(0).handled);
+    REQUIRE(editor.foldAt(5).handled);
+    REQUIRE_FALSE(editor.isLineVisible(2));
+    REQUIRE_FALSE(editor.isLineVisible(6));
+  }
+};
+
+}  // namespace
+
+TEST_CASE("Go to definition reveals a nested target without opening unrelated folds", "[core][ide][fold]") {
+  FoldedCode h;
+  REQUIRE(h.editor.gotoPosition(2, 4).handled);
+  CHECK(h.editor.getCursorPosition() == ce::TextPosition{2, 4});
+  CHECK(h.editor.isLineVisible(1));
+  CHECK(h.editor.isLineVisible(2));
+  CHECK_FALSE(h.editor.isLineVisible(6));
+  CHECK_FALSE(h.editor.canUndo());
+}
+
+TEST_CASE("Searching inside nested folds reveals the selected occurrence", "[core][ide][fold][search]") {
+  FoldedCode h;
+  REQUIRE(h.editor.search({.pattern = "target"}).handled);
+  REQUIRE(h.editor.getSearchState().match_count == 1);
+  SECTION("Find next") { REQUIRE(h.editor.findNextSearchMatch().handled); }
+  SECTION("Find previous") { REQUIRE(h.editor.findPreviousSearchMatch().handled); }
+  CHECK(h.editor.getSelectedText() == "target");
+  CHECK(h.editor.getSelection() == ce::TextRange{{2, 4}, {2, 10}});
+  CHECK(h.editor.isLineVisible(2));
+  CHECK_FALSE(h.editor.isLineVisible(6));
+}
+
+TEST_CASE("Replace All edits a hidden match and preserves surrounding functions on undo", "[core][ide][fold][search]") {
+  FoldedCode h;
+  const auto original = h.doc->getU8Text();
+  REQUIRE(h.editor.search({.pattern = "target"}).handled);
+  REQUIRE(h.editor.replaceAllSearchMatches("renamed").handled);
+  CHECK(h.doc->getU8Text() == "outer {\n  if {\n    renamed();\n  }\n}\nnext {\n  other();\n}");
+  CHECK(h.editor.isLineVisible(2));
+  CHECK_FALSE(h.editor.isLineVisible(6));
+  REQUIRE(h.editor.undo().handled);
+  CHECK(h.doc->getU8Text() == original);
+  CHECK_FALSE(h.editor.canUndo());
+}
+
+TEST_CASE("Deleting a selection across a fold includes all hidden lines in history", "[core][ide][fold][undo]") {
+  FoldedCode h;
+  const auto original = h.doc->getU8Text();
+  const ce::TextRange block{{5, 0}, {0, 0}};
+  REQUIRE(h.editor.setSelection(block).handled);
+  REQUIRE(h.editor.getSelectedText() == "outer {\n  if {\n    target();\n  }\n}\n");
+  REQUIRE(h.editor.deleteForward().handled);
+  REQUIRE(h.doc->getU8Text() == "next {\n  other();\n}");
+  REQUIRE(h.editor.undo().handled);
+  CHECK(h.doc->getU8Text() == original);
+  CHECK(h.editor.getSelection() == block);
+  REQUIRE(h.editor.redo().handled);
+  CHECK(h.doc->getU8Text() == "next {\n  other();\n}");
 }
 
 TEST_CASE("Vertical navigation preserves the preferred column across a short line", "[core][navigation]") {
