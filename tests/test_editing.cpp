@@ -637,6 +637,38 @@ TEST_CASE("Undo preserves the base character when an edit extends an existing gr
   SECTION("Join two existing emoji") { check(person, laptop, 2, "\xE2\x80\x8D"); }
 }
 
+TEST_CASE("History replays only the added code points in a batch on a long line", "[core][undo][unicode]") {
+  const std::string prefix(100'000, 'x');
+  const std::string accent = "\xCC\x81";
+  EditHarness h(prefix + "e\nb");
+  REQUIRE(h.editor.applyTextEdits({{{{0, 100001}, {0, 100001}}, accent}, {{{1, 1}, {1, 1}}, accent}}).handled);
+  const auto undo = h.editor.undo();
+  REQUIRE(undo.text_changes.size() == 2);
+  CHECK(undo.text_changes[0].old_text == accent);
+  CHECK(undo.text_changes[1].range == ce::TextRange{{0, 100001}, {0, 100002}});
+  CHECK(h.doc->getU8Text() == prefix + "e\nb");
+  REQUIRE(h.editor.redo().handled);
+  CHECK(h.doc->getU8Text() == prefix + "e" + accent + "\nb" + accent);
+}
+
+TEST_CASE("Typing after a joined emoji cannot merge across the adjusted caret", "[core][undo][unicode]") {
+  const std::string left = "\xF0\x9F\x91\xA9";
+  const std::string right = "\xF0\x9F\x92\xBB";
+  EditHarness h(left + right);
+  h.editor.setCursorPosition({0, 2});
+  REQUIRE(h.editor.insertText("\xE2\x80\x8D").handled);
+  const auto joined = h.doc->getU8Text();
+  REQUIRE(h.editor.insertText("x").handled);
+  const auto typed = h.doc->getU8Text();
+  REQUIRE(h.editor.undo().handled);
+  CHECK(h.doc->getU8Text() == joined);
+  REQUIRE(h.editor.undo().handled);
+  CHECK(h.doc->getU8Text() == left + right);
+  REQUIRE(h.editor.redo().handled);
+  REQUIRE(h.editor.redo().handled);
+  CHECK(h.doc->getU8Text() == typed);
+}
+
 TEST_CASE("Deleting a separator between CR and LF can be undone without moving it", "[core][ide][undo][eol]") {
   const std::string original = "a\rX\nb";
   EditHarness h(original);

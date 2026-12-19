@@ -2548,8 +2548,9 @@ namespace huxerui::codeeditor {
   TextEditResult EditorCore::replaceTextInternal(const TextRange& range, const U8String& new_text) {
     if (m_document_ == nullptr || m_settings_.read_only) return {};
 
+    const TextRange safe_range = clampDocumentRange(range.normalized(), true, false);
     if (isInLinkedEditing()) {
-      TextEditResult result = applyLinkedEditWithResult(range, new_text);
+      TextEditResult result = applyLinkedEditWithResult(safe_range, new_text);
       if (result.handled) {
         LOGD("EditorCore::replaceText(linked), cursor = %s", m_caret_.active.dump().c_str());
         return result;
@@ -2557,7 +2558,7 @@ namespace huxerui::codeeditor {
       cancelLinkedEditingInternal();
     }
 
-    TextEditResult result = applyEdit(range, new_text);
+    TextEditResult result = applyEdit(safe_range, new_text);
     LOGD("EditorCore::replaceText, cursor = %s", m_caret_.active.dump().c_str());
     return result;
   }
@@ -3165,18 +3166,8 @@ namespace huxerui::codeeditor {
     owners.clear();
     if (!hasValidLinkedEditingGroup() || m_document_ == nullptr || range.end < range.start) return false;
     const TabStopGroup* group = m_linked_editing_session_->currentGroup();
-    const size_t line_count = m_document_->getLineCount();
     for (const TextRange& group_range : group->ranges) {
-      if (group_range.start.line >= line_count || group_range.end.line >= line_count) return false;
-      const U16String& start_line = m_document_->getLineU16TextRef(group_range.start.line);
-      const U16String& end_line = group_range.start.line == group_range.end.line
-                                      ? start_line
-                                      : m_document_->getLineU16TextRef(group_range.end.line);
-      if (group_range.start.column > start_line.size() || group_range.end.column > end_line.size()
-          || !UnicodeUtil::isCodePointBoundary(start_line, group_range.start.column)
-          || !UnicodeUtil::isCodePointBoundary(end_line, group_range.end.column)) {
-        return false;
-      }
+      if (!isDocumentRangeValid(group_range)) return false;
     }
     const TextRange& primary = group->ranges[0];
     if (range.start < primary.start || primary.end < range.end) return false;
@@ -3662,7 +3653,7 @@ namespace huxerui::codeeditor {
     const size_t line_count = m_document_->getLineCount();
 
     for (const TextEdit& edit : edits) {
-      TextRange safe_range = clampDocumentRange(edit.range, true, false).normalized();
+      const TextRange& safe_range = edit.range;
       if (safe_range.isCollapsed() && edit.new_text.empty()) continue;
 
       PendingEdit item;

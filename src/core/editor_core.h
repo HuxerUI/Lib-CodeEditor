@@ -865,7 +865,7 @@ namespace huxerui::codeeditor {
     void selectSearchMatch(size_t index);
     /// Calculate new cursor position after inserting UTF8 text
     TextPosition calcPositionAfterInsert(const TextPosition& start, const U8String& text) const;
-    /// Apply non-overlapping replacements that share one pre-edit coordinate space.
+    /// Apply normalized ranges in pre-edit coordinates. Never expand history or IME ranges to grapheme boundaries.
     TextEditResult applyEditBatch(const Vector<TextEdit>& edits, bool update_fold_state = true);
     /// Build and store one atomic history entry after the final caret is known.
     void recordHistory(const Vector<TextChange>& changes, const CaretState& caret_before, const CaretState& caret_after,

@@ -25,7 +25,8 @@ namespace huxerui::codeeditor {
     if (isSingleInsertion(*this) && isSingleInsertion(next)) {
       const auto& next_text = next.redo_replacements[0].new_text;
       return next_text.size() == 1 && next_text[0] != '\n' && next_text[0] != '\r'
-             && next.redo_replacements[0].range.start == caret_after.active;
+             && next.redo_replacements[0].range.start == caret_after.active
+             && undo_replacements[0].range.end == caret_after.active;
     }
 
     if (isSingleDeletion(*this) && isSingleDeletion(next)) {
