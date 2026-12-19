@@ -69,6 +69,12 @@ void ValidateDiffSettings(const DiffSettings& settings) {
   }
 }
 
+bool CollapseSettingsChanged(const DiffSettings& current, const DiffSettings& next) {
+  return current.collapse_unchanged_regions != next.collapse_unchanged_regions ||
+         current.unchanged_context_lines != next.unchanged_context_lines ||
+         current.min_collapse_lines != next.min_collapse_lines;
+}
+
 void ValidateSharedEditorSettings(const EditorSettings& settings) {
   const auto positive = [](float value) { return std::isfinite(value) && value > 0.0F; };
   const auto nonnegative = [](float value) { return std::isfinite(value) && value >= 0.0F; };
@@ -214,26 +220,28 @@ class DiffSession : public std::enable_shared_from_this<DiffSession> {
     const EditorTheme resolved_theme = next.theme.value_or(EditorTheme::Dark());
     ValidateTheme(resolved_theme);
 
-    bool need_recompute = false;
-    bool need_presentations = false;
-    bool need_recompose = false;
+    const bool original_changed = next.original.document != previous.original.document;
+    const bool modified_changed = next.modified.document != previous.modified.document;
+    const bool documents_changed = original_changed || modified_changed;
+    const bool settings_changed = next.diff_settings != previous.diff_settings;
+    if (documents_changed || (settings_changed && CollapseSettingsChanged(diff_settings_, next.diff_settings))) {
+      expanded_regions_.clear();
+    }
 
-    if (next.original.document != previous.original.document) {
+    if (original_changed) {
       original_document_ = ResolvePaneDocument(next.original.document);
       original_lines_ = splitDiffLinesUtf8(original_document_.GetText());
       original_syntax_spans_.clear();
       if (diff_settings_.view_mode == DiffViewMode::SideBySide && original_loaded_) {
         original_controller_.LoadDocument(original_document_);
       }
-      need_recompute = true;
     }
-    if (next.modified.document != previous.modified.document) {
+    if (modified_changed) {
       modified_document_ = ResolvePaneDocument(next.modified.document);
       modified_lines_ = splitDiffLinesUtf8(modified_document_.GetText());
       if (modified_loaded_) {
         modified_controller_.LoadDocument(modified_document_);
       }
-      need_recompute = true;
     }
     if (next.original.read_only != previous.original.read_only) {
       original_read_only_ = next.original.read_only;
@@ -257,9 +265,9 @@ class DiffSession : public std::enable_shared_from_this<DiffSession> {
       }
       InvalidateDivider();
     }
-    if (next.diff_settings != previous.diff_settings) {
+    const bool compare_changed = settings_changed && next.diff_settings.compare != diff_settings_.compare;
+    if (settings_changed) {
       const bool mode_changed = next.diff_settings.view_mode != diff_settings_.view_mode;
-      const bool compare_changed = next.diff_settings.compare != diff_settings_.compare;
       const bool width_changed = next.diff_settings.divider_width != diff_settings_.divider_width;
       diff_settings_ = next.diff_settings;
       if (width_changed) {
@@ -268,16 +276,11 @@ class DiffSession : public std::enable_shared_from_this<DiffSession> {
       if (mode_changed) {
         TransitionViewMode(diff_settings_.view_mode);
       }
-      if (compare_changed) {
-        need_recompute = true;
-      } else {
-        need_presentations = true;
-      }
     }
 
-    if (need_recompute) {
+    if (documents_changed || compare_changed) {
       RecomputeNow();
-    } else if (need_presentations) {
+    } else if (settings_changed) {
       ApplyPresentations();
     }
   }
@@ -351,10 +354,7 @@ class DiffSession : public std::enable_shared_from_this<DiffSession> {
     ValidateDiffSettings(settings);
     const bool mode_changed = settings.view_mode != diff_settings_.view_mode;
     const bool compare_changed = settings.compare != diff_settings_.compare;
-    const bool collapse_reset =
-        settings.collapse_unchanged_regions != diff_settings_.collapse_unchanged_regions ||
-        settings.unchanged_context_lines != diff_settings_.unchanged_context_lines ||
-        settings.min_collapse_lines != diff_settings_.min_collapse_lines;
+    const bool collapse_reset = CollapseSettingsChanged(diff_settings_, settings);
     const bool width_changed = settings.divider_width != diff_settings_.divider_width;
     diff_settings_ = settings;
     if (collapse_reset) {

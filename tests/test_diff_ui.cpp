@@ -321,13 +321,26 @@ TEST_CASE("Expanding and collapsing all regions resets individual expansion on b
 
 TEST_CASE("New diff documents do not inherit expanded regions with reused IDs", "[ui][diff][collapse][document]") {
   const bool declarative = GENERATE(false, true);
-  CAPTURE(declarative);
+  const auto mode = GENERATE(ce::DiffViewMode::SideBySide, ce::DiffViewMode::Unified);
+  CAPTURE(declarative, mode);
   const auto original = MakeNumberedDoc(100);
   auto modified = original;
   modified.replace(modified.find("item_25"), 7, "changed");
-  const auto next_original = MakeNumberedDoc(100, "next_");
-  auto next_modified = next_original;
-  next_modified.replace(next_modified.find("next_75"), 7, "updated");
+  auto next_original = original;
+  auto next_modified = modified;
+  SECTION("Original only") {
+    next_original = modified;
+    next_original.replace(next_original.find("item_75"), 7, "updated");
+  }
+  SECTION("Modified only") {
+    next_modified = original;
+    next_modified.replace(next_modified.find("item_75"), 7, "updated");
+  }
+  SECTION("Both documents") {
+    next_original = MakeNumberedDoc(100, "next_");
+    next_modified = next_original;
+    next_modified.replace(next_modified.find("next_75"), 7, "updated");
+  }
   const ce::DiffController diff;
   std::function<void()> switch_files;
   const DiffUiTestApp app([&] {
@@ -336,6 +349,7 @@ TEST_CASE("New diff documents do not inherit expanded regions with reused IDs", 
     ce::DiffOptions options;
     options.original.document = next.Get() ? next_original : original;
     options.modified.document = next.Get() ? next_modified : modified;
+    options.diff_settings.view_mode = mode;
     options.diff_settings.collapse_unchanged_regions = true;
     options.diff_settings.unchanged_context_lines = 2;
     options.diff_settings.min_collapse_lines = 4;
@@ -353,6 +367,10 @@ TEST_CASE("New diff documents do not inherit expanded regions with reused IDs", 
   REQUIRE(diff.GetModifiedEditor().GetScrollMetrics()->content_height > initial_height);
   if (declarative) {
     switch_files();
+  } else if (next_modified == modified) {
+    REQUIRE(diff.LoadOriginal(ce::Document(next_original)));
+  } else if (next_original == original) {
+    REQUIRE(diff.LoadModified(ce::Document(next_modified)));
   } else {
     REQUIRE(diff.LoadDocuments(ce::Document(next_original), ce::Document(next_modified)));
   }
@@ -368,6 +386,124 @@ TEST_CASE("New diff documents do not inherit expanded regions with reused IDs", 
   REQUIRE(diff.ExpandUnchangedRegion(second.front().id));
   ui.Pump();
   CHECK(pane.GetScrollMetrics()->content_height > collapsed);
+}
+
+TEST_CASE("Changing diff collapse settings resets expanded regions through either API", "[ui][diff][collapse][settings]") {
+  const bool declarative = GENERATE(false, true);
+  CAPTURE(declarative);
+  const auto original = MakeNumberedDoc(100);
+  auto modified = original;
+  modified.replace(modified.find("item_10"), 7, "changed");
+  const ce::DiffSettings initial{.collapse_unchanged_regions = true, .unchanged_context_lines = 2,
+                                 .min_collapse_lines = 4};
+  const ce::DiffController diff;
+  std::function<void(ce::DiffSettings)> update;
+  const DiffUiTestApp app([&] {
+    const auto settings = UseState(initial);
+    update = [settings](ce::DiffSettings next) { settings = next; };
+    ce::DiffOptions options;
+    options.original.document = original;
+    options.modified.document = modified;
+    options.diff_settings = settings.Get();
+    return ce::DiffEditor(diff, std::move(options));
+  });
+  UiTest ui(app.app, {.viewport = {800, 320}});
+  ui.Pump();
+  const auto result = diff.GetDiffResult();
+  REQUIRE(result);
+  const auto regions = result->ComputeUnchangedRegions(initial.unchanged_context_lines, initial.min_collapse_lines);
+  REQUIRE(regions.size() == 2);
+  const auto id = regions.front().id;
+  REQUIRE(diff.ExpandUnchangedRegion(id));
+  ui.Pump();
+
+  auto next = initial;
+  const auto apply = [&] {
+    if (declarative) {
+      update(next);
+    } else {
+      REQUIRE(diff.ApplyDiffSettings(next));
+    }
+    ui.Pump();
+    REQUIRE(diff.GetDiffSettings() == next);
+  };
+  SECTION("Disable and re-enable collapsing") {
+    next.collapse_unchanged_regions = false;
+    apply();
+    CHECK_FALSE(diff.ExpandUnchangedRegion(id));
+    next.collapse_unchanged_regions = true;
+  }
+  SECTION("More context makes the first region too short to collapse") {
+    next.unchanged_context_lines = 7;
+  }
+  SECTION("A higher minimum removes the first region") {
+    next.min_collapse_lines = 9;
+  }
+  apply();
+  if (next != initial) {
+    const auto remaining = result->ComputeUnchangedRegions(next.unchanged_context_lines, next.min_collapse_lines);
+    REQUIRE(remaining.size() == 1);
+    REQUIRE(remaining.front().id == id);
+    REQUIRE(remaining.front().modified_range != regions.front().modified_range);
+  }
+  const auto pane = diff.GetModifiedEditor();
+  const auto collapsed = pane.GetScrollMetrics()->content_height;
+  REQUIRE(diff.ExpandUnchangedRegion(id));
+  ui.Pump();
+  CHECK(pane.GetScrollMetrics()->content_height > collapsed);
+  CHECK_FALSE(diff.ExpandUnchangedRegion(id));
+}
+
+TEST_CASE("Diff expansion survives recomposition, display changes and live edits", "[ui][diff][collapse][settings]") {
+  const auto original = MakeNumberedDoc(100);
+  auto modified = original;
+  modified.replace(modified.find("item_50"), 7, "changed");
+  const ce::DiffController diff;
+  unsigned updates = 0;
+  std::function<void()> recompose;
+  const DiffUiTestApp app([&] {
+    const auto show_markers = UseState(true);
+    recompose = [show_markers] { show_markers = false; };
+    ce::DiffOptions options;
+    options.original.document = original;
+    options.modified.document = modified;
+    options.diff_settings.collapse_unchanged_regions = true;
+    options.diff_settings.show_gutter_markers = show_markers.Get();
+    return ce::DiffEditor(diff, std::move(options))
+        .On<ce::DiffEvents::DiffUpdated>([&](const auto&) { ++updates; });
+  });
+  UiTest ui(app.app, {.viewport = {800, 320}});
+  ui.Pump();
+  const auto settings = *diff.GetDiffSettings();
+  const auto result = diff.GetDiffResult();
+  REQUIRE(result);
+  const auto regions = result->ComputeUnchangedRegions(settings.unchanged_context_lines, settings.min_collapse_lines);
+  REQUIRE(regions.size() == 2);
+  const auto id = regions.front().id;
+  REQUIRE(diff.ExpandUnchangedRegion(id));
+  ui.Pump();
+  const auto expanded = diff.GetModifiedEditor().GetScrollMetrics()->content_height;
+  recompose();
+  ui.Pump();
+  REQUIRE_FALSE(diff.GetDiffSettings()->show_gutter_markers);
+  CHECK_FALSE(diff.ExpandUnchangedRegion(id));
+  auto unified = *diff.GetDiffSettings();
+  unified.view_mode = ce::DiffViewMode::Unified;
+  REQUIRE(diff.ApplyDiffSettings(unified));
+  ui.Pump();
+  REQUIRE(diff.GetViewMode() == ce::DiffViewMode::Unified);
+  CHECK_FALSE(diff.ExpandUnchangedRegion(id));
+  REQUIRE(diff.SetViewMode(ce::DiffViewMode::SideBySide));
+  ui.Pump();
+  const auto pane = diff.GetModifiedEditor();
+  CHECK(pane.GetScrollMetrics()->content_height == Catch::Approx(expanded));
+  const auto before_edit = updates;
+  REQUIRE(pane.InsertTextAt({50, 0}, "edited "));
+  ui.PumpUntil([&] { return updates > before_edit; }, {.timeout = 5s, .step = 1ms});
+  CHECK(pane.GetDocument()->GetLineText(50) == "edited changed");
+  CHECK_FALSE(diff.ExpandUnchangedRegion(id));
+  CHECK(pane.GetScrollMetrics()->content_height == Catch::Approx(expanded));
+  CHECK(diff.ExpandUnchangedRegion(regions.back().id));
 }
 
 TEST_CASE("Reloading one diff pane preserves the other document and its undo history", "[ui][diff][document]") {
