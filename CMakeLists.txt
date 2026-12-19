@@ -102,6 +102,7 @@ if (HUXERUI_CODEEDITOR_BUILD_TESTS)
             tests/test_interaction.cpp
             tests/test_ime.cpp
             tests/test_editing.cpp
+            tests/test_edit_history.cpp
     )
     target_link_libraries(codeeditor_core_tests PRIVATE codeeditor_core Catch2::Catch2)
     add_test(NAME codeeditor_core_tests COMMAND codeeditor_core_tests)

@@ -14,7 +14,9 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #if defined(__APPLE__)
@@ -62,6 +64,13 @@ std::string MakeMixedUnicodeText(std::size_t repeats) {
     out += "const auto msg = \"Hello \xE4\xB8\x96\xE7\x95\x8C \xF0\x9F\x99\x82\";\n";
   }
   return out;
+}
+
+// Fail a sample instead of reporting a fast no-op if an edit or its undo stops applying.
+void UndoBenchmarkEdit(ce::EditorCore& editor, const ce::EditorActionResult& edit, std::size_t expected = 1) {
+  if (edit.text_changes.size() != expected || editor.undo().text_changes.size() != expected) {
+    throw std::runtime_error("Unexpected change count in edit/undo benchmark");
+  }
 }
 
 thread_local std::function<View()> bench_root;
@@ -151,6 +160,95 @@ TEST_CASE("Benchmark document loading, editing, and render model rebuild", "[ben
     editor.undo();
     return doc->getLineCount();
   };
+}
+
+TEST_CASE("Benchmark editor command cycles", "[benchmark][editing]") {
+  ce::EditorCore editor(std::make_shared<BenchMeasurer>(), ce::CoreOptions{});
+  editor.setViewport({960, 480});
+  const auto doc = std::make_shared<ce::CoreDocument>("head\n  value\nend");
+  editor.loadDocument(doc);
+  editor.setCursorPosition({1, 2});
+
+  BENCHMARK("Move line down + Undo") {
+    UndoBenchmarkEdit(editor, editor.moveLineDown());
+  };
+
+  const std::string paste(256 * 1024, 'x');
+  BENCHMARK("Paste 256 KiB + Undo") {
+    UndoBenchmarkEdit(editor, editor.insertLiteralText(paste));
+  };
+  REQUIRE(doc->getU8Text() == "head\n  value\nend");
+
+  const auto session = editor.beginImeSession(ce::ImeMutationModel::COMMAND);
+  REQUIRE(session.result_code == ce::ImeResultCode::OK);
+  const ce::ImeCommandBatch short_text{
+      session.session_id, {{.kind = ce::ImeCommandKind::UPDATE_COMPOSITION, .text = "ni"}}};
+  const ce::ImeCommandBatch long_text{
+      session.session_id, {{.kind = ce::ImeCommandKind::UPDATE_COMPOSITION, .text = "nihao"}}};
+  bool extend = false;
+  BENCHMARK("IME composition update (alternating ni and nihao)") {
+    extend = !extend;
+    const auto result = editor.applyImeCommands(extend ? long_text : short_text);
+    if (result.ime_state.result_code != ce::ImeResultCode::OK || result.text_changes.empty()) {
+      throw std::runtime_error("IME benchmark did not update the composition");
+    }
+    return result.ime_state.state_revision;
+  };
+  editor.endImeSession(session.session_id);
+
+  constexpr std::size_t count = 300;
+  std::string source;
+  std::vector<ce::TextEdit> edits;
+  for (std::size_t line = 0; line < count; ++line) {
+    source += "foo();\n";
+    edits.push_back({{{line, 0}, {line, 3}}, "renamed"});
+  }
+  const auto batch_doc = std::make_shared<ce::CoreDocument>(source);
+  editor.loadDocument(batch_doc);
+  BENCHMARK_ADVANCED("Rename 300 occurrences + Undo")(Catch::Benchmark::Chronometer meter) {
+    std::vector<std::vector<ce::TextEdit>> batches(meter.runs(), edits);
+    meter.measure([&](int i) {
+      UndoBenchmarkEdit(editor, editor.applyTextEdits(std::move(batches[i])), count);
+    });
+  };
+  REQUIRE(batch_doc->getU8Text() == source);
+}
+
+TEST_CASE("Benchmark editing in large documents and ultra-long lines", "[.large-file][editing]") {
+  ce::EditorCore editor(std::make_shared<BenchMeasurer>(), ce::CoreOptions{});
+  editor.setViewport({960, 480});
+  editor.loadDocument(std::make_shared<ce::CoreDocument>(MakeCodeDocument(1'000'000)));
+  editor.setCursorPosition({500'000, 5});
+  BENCHMARK("Insert + Undo (middle of 1M lines)") {
+    UndoBenchmarkEdit(editor, editor.insertText("x"));
+  };
+  REQUIRE(editor.getCursorPosition() == ce::TextPosition{500'000, 5});
+
+  constexpr std::size_t bytes = 10 * 1024 * 1024;
+  const auto doc = std::make_shared<ce::CoreDocument>(std::string(bytes, 'x'));
+  editor.loadDocument(doc);
+  editor.setCursorPosition({0, bytes / 2});
+  BENCHMARK("Insert + Undo (middle of 10 MiB line)") {
+    UndoBenchmarkEdit(editor, editor.insertText("x"));
+  };
+  BENCHMARK("Backspace + Undo (middle of 10 MiB line)") {
+    UndoBenchmarkEdit(editor, editor.backspace());
+  };
+
+  editor.setWrapMode(ce::WrapMode::CHAR_BREAK);
+  editor.ensureCursorVisible();
+  ce::EditorRenderModel model;
+  editor.buildRenderModel(model);
+  BENCHMARK("Insert + frame + Undo + frame (wrapped 10 MiB line)") {
+    const auto edit = editor.insertText("x");
+    editor.buildRenderModel(model);
+    UndoBenchmarkEdit(editor, edit);
+    editor.buildRenderModel(model);
+    return model.lines.size();
+  };
+  REQUIRE(editor.getCursorPosition() == ce::TextPosition{0, bytes / 2});
+  REQUIRE(doc->getLineColumns(0) == bytes);
+  REQUIRE_FALSE(model.lines.empty());
 }
 
 TEST_CASE("Benchmark search and inline diff", "[benchmark][search][diff]") {
@@ -728,6 +826,7 @@ TEST_CASE("Quantify 1,000,000-line baseline performance and memory", "[.large-fi
       editor.loadDocument(doc);
       editor.buildRenderModel(model);
     });
+    const auto first_frame_lines = model.lines.size();
 
     const double pan_mid_ms = MeasureMs([&] {
       editor.setScroll(5'000'000.0 * 8.0, 0.0);
@@ -748,6 +847,7 @@ TEST_CASE("Quantify 1,000,000-line baseline performance and memory", "[.large-fi
     const double first_frame_wrap_ms = MeasureMs([&] {
       editor.buildRenderModel(model);
     });
+    const auto first_frame_rows = model.lines.size();
 
     constexpr int kWrapScrolls = 10;
     const double wrap_scroll_ms = MeasureMs([&] {
@@ -796,12 +896,12 @@ TEST_CASE("Quantify 1,000,000-line baseline performance and memory", "[.large-fi
     std::printf("  10 MB single-line load (%.2f MB)        : %8.2f ms | mem_delta = +%6.2f MB\n",
                 static_cast<double>(json.size()) / (1024.0 * 1024.0), load_ms, mem_after - mem_before);
     std::printf("  WrapMode::NONE first frame              : %8.3f ms (lines=%zu)\n",
-                first_frame_none_ms, model.lines.empty() ? 0UL : 1UL);
+                first_frame_none_ms, first_frame_lines);
     std::printf("  WrapMode::NONE pan to col 5,000,000     : %8.3f ms\n", pan_mid_ms);
     std::printf("  WrapMode::NONE insert 'x' @col 5M+frame : avg = %7.3f ms/op (x%d)\n",
                 edit_mid_ms / kJsonEdits, kJsonEdits);
     std::printf("  WrapMode::CHAR_BREAK first frame        : %8.3f ms (vis_rows=%zu)\n",
-                first_frame_wrap_ms, model.lines.size());
+                first_frame_wrap_ms, first_frame_rows);
     std::printf("  WrapMode::CHAR_BREAK scroll @y=200k     : avg = %7.3f ms/frame (x%d)\n",
                 wrap_scroll_ms / kWrapScrolls, kWrapScrolls);
     std::printf("  WrapMode::CHAR_BREAK w/ 2-layer spans   : first = %6.3f ms | @top = %6.3f ms | @y=200k = %6.3f ms\n",
