@@ -901,22 +901,55 @@ TEST_CASE("Point decorations stay at an insertion but follow the end of a replac
   }
 }
 
-TEST_CASE("Document highlights follow their target after prefix edits", "[core][decoration]") {
-  const bool remove = GENERATE(false, true);
-  CAPTURE(remove);
-  EditHarness h(remove ? "prefix: a target and more" : "a target and more");
-  const std::uint32_t start = remove ? 10 : 2;
-  const std::uint32_t expected = remove ? 2 : 10;
-  h.editor.setLineDocumentHighlights(0, {{start, 6, ce::DocumentHighlightKind::READ}});
-  REQUIRE(h.doc->getDecorations().getLineDocumentHighlights(0).size() == 1);
-  REQUIRE(h.editor.replaceText({{0, 0}, {0, remove ? 8U : 0U}}, remove ? "" : "prefix: ").handled);
-  REQUIRE(h.doc->getLineSliceU8(0, expected, 6) == "target");
-  const auto& highlights = h.doc->getDecorations().getLineDocumentHighlights(0);
-  REQUIRE(highlights.size() == 1);
-  const auto& span = highlights.front();
-  CHECK(span.column == expected);
-  CHECK(span.length == 6);
-  CHECK(span.kind == ce::DocumentHighlightKind::READ);
+TEST_CASE("Document highlights expire across all lines when the text changes", "[core][decoration]") {
+  const std::string original = "a target\nother\ntarget";
+  EditHarness h(original);
+  const auto& decorations = h.doc->getDecorations();
+  const ce::Vector<ce::DocumentHighlight> read{{2, 6, ce::DocumentHighlightKind::READ}};
+  const ce::Vector<ce::DocumentHighlight> write{{0, 6, ce::DocumentHighlightKind::WRITE}};
+  const auto checkCleared = [&] {
+    for (std::size_t line = 0; line < h.doc->getLineCount(); ++line) {
+      CAPTURE(line);
+      CHECK(decorations.getLineDocumentHighlights(line).empty());
+    }
+  };
+  h.editor.setBatchLineDocumentHighlights({{0, read}, {2, write}});
+  REQUIRE(decorations.getLineDocumentHighlights(0) == read);
+  REQUIRE(decorations.getLineDocumentHighlights(2) == write);
+
+  SECTION("Inserting or deleting a prefix invalidates even unchanged occurrences") {
+    const bool remove = GENERATE(false, true);
+    CAPTURE(remove);
+    REQUIRE(h.editor.replaceText({{0, 0}, {0, remove ? 2U : 0U}}, remove ? "" : "prefix: ").handled);
+    REQUIRE(h.doc->getLineSliceU8(0, remove ? 0 : 10, 6) == "target");
+    checkCleared();
+  }
+  SECTION("Empty insertions and identical replacements preserve highlights") {
+    CHECK(h.editor.replaceText({{0, 0}, {0, 0}}, "").text_changes.empty());
+    CHECK(decorations.getLineDocumentHighlights(0) == read);
+    CHECK(decorations.getLineDocumentHighlights(2) == write);
+    CHECK(h.editor.replaceText({{0, 2}, {0, 8}}, "target").text_changes.empty());
+    CHECK(h.doc->getU8Text() == original);
+    CHECK(decorations.getLineDocumentHighlights(0) == read);
+    CHECK(decorations.getLineDocumentHighlights(2) == write);
+  }
+  SECTION("Editing another line, Undo and Redo each invalidate fresh highlights") {
+    REQUIRE(h.editor.replaceText({{1, 0}, {1, 5}}, "two\nlines").handled);
+    REQUIRE(h.doc->getLineCount() == 4);
+    checkCleared();
+
+    h.editor.setLineDocumentHighlights(0, {{2, 6, ce::DocumentHighlightKind::READ}});
+    REQUIRE(decorations.getLineDocumentHighlights(0) == read);
+    REQUIRE(h.editor.undo().handled);
+    REQUIRE(h.doc->getU8Text() == original);
+    checkCleared();
+
+    h.editor.setLineDocumentHighlights(2, {{0, 6, ce::DocumentHighlightKind::WRITE}});
+    REQUIRE(decorations.getLineDocumentHighlights(2) == write);
+    REQUIRE(h.editor.redo().handled);
+    REQUIRE(h.doc->getU8Text() == "a target\ntwo\nlines\ntarget");
+    checkCleared();
+  }
 }
 
 TEST_CASE("Inlay hints and phantom text survive splitting and rejoining a line", "[core][decoration]") {

@@ -87,7 +87,7 @@ struct DecorationResult {
   DecorationUpdate<LineDecorations<InlayHint>> inlay_hints;
   /// Diagnostics keyed by logical line.
   DecorationUpdate<LineDecorations<Diagnostic>> diagnostics;
-  /// Occurrence highlights keyed by logical line.
+  /// Occurrence highlights keyed by logical line. Text changes clear these highlights on all lines.
   DecorationUpdate<LineDecorations<DocumentHighlight>> document_highlights;
   /// Indentation guides in document coordinates.
   DecorationUpdate<std::vector<IndentGuide>> indent_guides;

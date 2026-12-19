@@ -1249,7 +1249,6 @@ namespace huxerui::codeeditor {
     if (p.old_line_count > 0 || p.line_delta != 0) {
       m_gutter_icons_.adjustLinesForEdit(p.old_start_line, p.old_end_line, p.line_delta);
       m_codelens_items_.adjustLinesForEdit(p.old_start_line, p.old_end_line, p.line_delta);
-      m_document_highlights_.adjustLinesForEdit(p.old_start_line, p.old_end_line, p.line_delta);
     }
 
     // Guides

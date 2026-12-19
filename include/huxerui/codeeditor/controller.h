@@ -387,11 +387,13 @@ class EditorController {
   bool SetBatchLineDiagnostics(LineDecorations<Diagnostic> diagnostics) const;
 
   /// @brief Replaces occurrence highlights on a logical line.
+  /// Changing the text anywhere in the document clears all occurrence highlights, including during Undo() and Redo().
   /// @param line Zero-based line to update.
   /// @param highlights Replacement decorations. An empty list clears this family on the line.
   bool SetLineDocumentHighlights(std::size_t line, std::vector<DocumentHighlight> highlights) const;
 
   /// @brief Replaces occurrence highlights on the supplied lines.
+  /// Changing the text anywhere in the document clears all occurrence highlights, including during Undo() and Redo().
   /// @param highlights Replacements keyed by logical line. An empty list clears the family on that line.
   bool SetBatchLineDocumentHighlights(LineDecorations<DocumentHighlight> highlights) const;
 
