@@ -7,6 +7,8 @@
 
 #include <chrono>
 #include <filesystem>
+#include <limits>
+#include <stdexcept>
 #include <thread>
 
 namespace {
@@ -756,6 +758,262 @@ TEST_CASE("Snippet insertion at an empty range follows the caret past an added i
   REQUIRE_FALSE(editor.GetSelection());
 }
 
+TEST_CASE("Invalid runtime settings leave the mounted editor and its history unchanged", "[ui][settings]") {
+  const ce::EditorController editor;
+  const TestApplication app([&] { return ce::CodeEditor(editor, {.document = "abc"}); });
+  UiTest ui(app.app);
+  ui.Pump();
+  REQUIRE(editor.InsertText("prefix "));
+  const auto handle = *editor.GetSettings();
+  const auto original = *handle.Get();
+  auto invalid = original;
+  invalid.read_only = true;
+  SECTION("Zero tab width") { invalid.tab_size = 0; }
+  SECTION("Nonfinite scale") { invalid.scale = std::numeric_limits<float>::quiet_NaN(); }
+  SECTION("Negative refresh interval") { invalid.decoration_scroll_refresh_min_interval_ms = -1; }
+  REQUIRE_THROWS_AS(handle.Apply(invalid), std::invalid_argument);
+  ui.Pump();
+  REQUIRE(handle.Get() == original);
+  REQUIRE(editor.GetDocument()->GetText() == "prefix abc");
+  REQUIRE(editor.GetCursorPosition() == ce::TextPosition{0, 7});
+  REQUIRE(editor.Undo());
+  REQUIRE(editor.GetDocument()->GetText() == "abc");
+  REQUIRE_FALSE(editor.CanUndo());
+}
+
+TEST_CASE("Language indentation overrides take precedence and fall back to editor settings", "[ui][settings]") {
+  const ce::EditorController editor;
+  const TestApplication app([&] {
+    return ce::CodeEditor(editor, {.document = "x\nx\nx", .settings = {.tab_size = 4, .insert_spaces = true}});
+  });
+  UiTest ui(app.app);
+  ui.TapAt({80, 12});
+  ce::LanguageConfiguration language{.language_id = "custom", .tab_size = 2};
+  REQUIRE(editor.SetLanguageConfiguration(language));
+  REQUIRE(editor.SetCursorPosition({0, 1}));
+  ui.PressKey(Key::Tab);
+  REQUIRE(editor.GetDocument()->GetLineText(0) == "x ");
+
+  language.insert_spaces = false;
+  REQUIRE(editor.SetLanguageConfiguration(language));
+  REQUIRE(editor.SetCursorPosition({1, 1}));
+  ui.PressKey(Key::Tab);
+  REQUIRE(editor.GetDocument()->GetLineText(1) == "x\t");
+
+  REQUIRE(editor.SetLanguageConfiguration(std::nullopt));
+  REQUIRE_FALSE(editor.GetLanguageConfiguration());
+  REQUIRE(editor.SetCursorPosition({2, 1}));
+  ui.PressKey(Key::Tab);
+  REQUIRE(editor.GetDocument()->GetText() == "x \nx\t\nx   ");
+  REQUIRE(editor.GetCursorPosition() == ce::TextPosition{2, 4});
+}
+
+TEST_CASE("Custom bracket matching and automatic closing can be toggled independently", "[ui][settings]") {
+  const ce::EditorController editor;
+  const TestApplication app([&] { return ce::CodeEditor(editor, {.document = ""}); });
+  UiTest ui(app.app);
+  ui.Pump();
+  const std::vector<ce::BracketPair> angles{{U'<', U'>'}};
+  ce::LanguageConfiguration language{.language_id = "markup", .brackets = angles, .auto_closing_pairs = angles};
+  REQUIRE(editor.SetLanguageConfiguration(language));
+  REQUIRE(editor.InsertText("<"));
+  ui.Pump();
+  REQUIRE(editor.GetDocument()->GetText() == "<>");
+  REQUIRE(editor.GetCursorPosition() == ce::TextPosition{0, 1});
+  const auto highlighted = ui.CaptureSnapshot();
+
+  language.brackets = std::vector<ce::BracketPair>{};
+  REQUIRE(editor.SetLanguageConfiguration(language));
+  ui.Pump();
+  REQUIRE(ui.CaptureSnapshot() != highlighted);
+  language.brackets = angles;
+  language.auto_closing_pairs = std::vector<ce::BracketPair>{};
+  REQUIRE(editor.SetLanguageConfiguration(language));
+  ui.Pump();
+  REQUIRE(ui.CaptureSnapshot() == highlighted);
+  REQUIRE(editor.SetCursorPosition({0, 2}));
+  REQUIRE(editor.InsertText("<"));
+  REQUIRE(editor.GetDocument()->GetText() == "<><");
+  REQUIRE(editor.GetCursorPosition() == ce::TextPosition{0, 3});
+}
+
+TEST_CASE("ScrollToLine aligns a target row and clamps lines past the document end", "[ui][navigation]") {
+  const ce::EditorController editor;
+  std::string text = "row";
+  for (int i = 1; i < 100; ++i) text += "\nrow";
+  const TestApplication app([&] { return ce::CodeEditor(editor, {.document = text}); });
+  UiTest ui(app.app, {.viewport = {360, 180}});
+  ui.Pump();
+  const auto align = [&](ce::ScrollBehavior behavior, float fraction) {
+    REQUIRE(editor.ScrollToLine(50, behavior));
+    ui.Pump();
+    const auto rect = editor.GetPositionRect({50, 0});
+    REQUIRE(rect);
+    const float height = editor.GetScrollMetrics()->viewport_size.height;
+    REQUIRE(rect->y == Catch::Approx((height - rect->height) * fraction).margin(0.1));
+    REQUIRE(editor.GetVisibleLineRange().contains(50));
+    REQUIRE(editor.GetCursorPosition() == ce::TextPosition{0, 0});
+  };
+  align(ce::ScrollBehavior::GOTO_TOP, 0.0F);
+  align(ce::ScrollBehavior::GOTO_CENTER, 0.5F);
+  align(ce::ScrollBehavior::GOTO_BOTTOM, 1.0F);
+  REQUIRE(editor.ScrollToLine(999, ce::ScrollBehavior::GOTO_BOTTOM));
+  ui.Pump();
+  REQUIRE(editor.GetVisibleLineRange().contains(99));
+  const auto last = editor.GetPositionRect({99, 0});
+  REQUIRE(last);
+  REQUIRE(last->y + last->height == Catch::Approx(editor.GetScrollMetrics()->viewport_size.height).margin(0.1));
+}
+
+TEST_CASE("GotoPosition clears the selection and reveals offscreen and clamped targets", "[ui][navigation]") {
+  const ce::EditorController editor;
+  const std::string text = "first" + std::string(100, '\n') + std::string(240, 'x');
+  const TestApplication app([&] {
+    return ce::CodeEditor(editor, {.document = text, .settings = {.gutter_sticky = true}});
+  });
+  UiTest ui(app.app, {.viewport = {320, 120}});
+  ui.Pump();
+  const float padding = editor.GetSettings()->Get()->content_start_padding;
+  REQUIRE(editor.SetSelection({{0, 0}, {0, 3}}));
+  const auto go = [&](ce::TextPosition requested, ce::TextPosition expected) {
+    CAPTURE(requested.line, requested.column);
+    REQUIRE(editor.GotoPosition(requested));
+    ui.Pump();
+    REQUIRE_FALSE(editor.GetSelection());
+    REQUIRE(editor.GetCursorPosition() == expected);
+    const auto rect = editor.GetCursorRect();
+    const auto metrics = editor.GetScrollMetrics();
+    REQUIRE(rect);
+    REQUIRE(metrics);
+    const float gutter_edge = metrics->text_area_x - padding;
+    REQUIRE(rect->x >= gutter_edge - 0.1F);
+    REQUIRE(rect->x + rect->width <= metrics->viewport_size.width + 0.1F);
+    REQUIRE(rect->y >= -0.1F);
+    REQUIRE(rect->y + rect->height <= metrics->viewport_size.height + 0.1F);
+  };
+  go({100, 200}, {100, 200});
+  REQUIRE(editor.GetScrollMetrics()->scroll_x > 0);
+  REQUIRE(editor.GetScrollMetrics()->scroll_y > 0);
+  go({999, 999}, {100, 240});
+  go({0, 0}, {0, 0});
+}
+
+TEST_CASE("Loading a document resets editing state but retains session settings and providers", "[ui][session]") {
+  const ce::EditorController editor;
+  const auto provider = std::make_shared<LinkProvider>();
+  std::string original;
+  for (int i = 0; i < 100; ++i) original += "line\n";
+  const TestApplication app([&] {
+    return ce::CodeEditor(editor, {.document = original, .decoration_providers = {provider}});
+  });
+  UiTest ui(app.app, {.viewport = {320, 120}});
+  ui.PumpUntil([&] { return provider->latest.has_value(); });
+  const auto settings = *editor.GetSettings();
+  auto config = *settings.Get();
+  config.tab_size = 8;
+  REQUIRE(settings.Apply(config));
+  REQUIRE(editor.ApplyTheme(ce::EditorTheme::Light()));
+  REQUIRE(editor.GotoPosition({60, 0}));
+  REQUIRE(editor.InsertSnippet("${1:word} $0"));
+  REQUIRE(editor.Search({.pattern = "word"}));
+  ui.Pump();
+  REQUIRE(editor.GetSearchState()->match_count == 1);
+  REQUIRE(editor.IsInLinkedEditing());
+  REQUIRE(editor.GetSelectedText() == "word");
+  REQUIRE(editor.GetScrollMetrics()->scroll_y > 0);
+  REQUIRE(editor.CanUndo());
+
+  provider->latest.reset();
+  REQUIRE(editor.LoadDocument(ce::Document("fresh")));
+  ui.PumpUntil([&] { return provider->latest.has_value(); });
+  REQUIRE(provider->last_context.document.GetText() == "fresh");
+  REQUIRE(settings.Get()->tab_size == 8);
+  REQUIRE(editor.GetTheme() == ce::EditorTheme::Light());
+  REQUIRE(editor.GetSearchState()->status == ce::SearchStatus::INACTIVE);
+  REQUIRE_FALSE(editor.ReplaceAllSearchMatches("stale"));
+  REQUIRE_FALSE(editor.IsInLinkedEditing());
+  REQUIRE_FALSE(editor.GetSelection());
+  REQUIRE(editor.GetCursorPosition() == ce::TextPosition{0, 0});
+  REQUIRE(editor.GetScrollMetrics()->scroll_y == 0);
+  REQUIRE_FALSE(editor.CanUndo());
+  REQUIRE_FALSE(editor.CanRedo());
+  REQUIRE(editor.GetDocument()->GetText() == "fresh");
+}
+
+TEST_CASE("Pending key chords do not cross a document or key map change", "[ui][session][keymap]") {
+  const ce::EditorController editor;
+  const ce::KeyBinding binding{{ce::KeyModifier::CTRL, ce::KeyCode::K}, {ce::KeyModifier::CTRL, ce::KeyCode::D}};
+  const auto keys = std::make_shared<ce::EditorKeyMap>();
+  keys->RegisterCommand(binding, [](const auto&, const auto& target) { target.InsertText("!"); });
+  const TestApplication app([&] {
+    return ce::CodeEditor(editor, {
+        .document = "first", .core_options = {.key_chord_timeout_ms = 60000}, .key_map = keys,
+    });
+  });
+  UiTest ui(app.app);
+  ui.TapAt({80, 12});
+  REQUIRE(editor.SetCursorPosition({0, 0}));
+  ui.PressKey(Key::K, {.control = true});
+  REQUIRE(editor.GetDocument()->GetText() == "first");
+  std::string document = "first";
+  std::string prefix = "!";
+  SECTION("Load another document") {
+    document = "second";
+    REQUIRE(editor.LoadDocument(ce::Document(document)));
+  }
+  SECTION("Replace the key map") {
+    ce::EditorKeyMap replacement;
+    replacement.RegisterCommand(binding, [](const auto&, const auto& target) { target.InsertText("?"); });
+    REQUIRE(editor.SetKeyMap(std::move(replacement)));
+    prefix = "?";
+  }
+  ui.Pump();
+  ui.PressKey(Key::D, {.control = true});
+  const auto after_suffix = editor.GetDocument()->GetText();
+  CHECK(after_suffix == document);
+  CHECK_FALSE(editor.CanUndo());
+
+  REQUIRE(editor.SetCursorPosition({0, 0}));
+  ui.PressKey(Key::K, {.control = true});
+  ui.PressKey(Key::D, {.control = true});
+  REQUIRE(editor.GetDocument()->GetText() == prefix + after_suffix);
+}
+
+TEST_CASE("ClearSearch releases the active match but preserves an unrelated selection", "[ui][search]") {
+  const bool manual = GENERATE(false, true);
+  CAPTURE(manual);
+  const ce::EditorController editor;
+  std::vector<ce::SelectionChangedEvent> selections;
+  const TestApplication app([&] {
+    return ce::CodeEditor(editor, {.document = "foo x foo"})
+        .On<ce::EditorEvents::SelectionChanged>([&](const auto& event) { selections.push_back(event); });
+  });
+  UiTest ui(app.app);
+  ui.Pump();
+  REQUIRE(editor.Search({.pattern = "foo"}));
+  REQUIRE(editor.FindNextSearchMatch());
+  REQUIRE(editor.GetSelection() == ce::TextRange{{0, 6}, {0, 9}});
+  const ce::TextRange other{{0, 4}, {0, 5}};
+  if (manual) REQUIRE(editor.SetSelection(other));
+  const auto before = selections.size();
+  REQUIRE(editor.ClearSearch());
+  const auto state = *editor.GetSearchState();
+  REQUIRE(state.status == ce::SearchStatus::INACTIVE);
+  REQUIRE(state.match_count == 0);
+  REQUIRE_FALSE(state.has_current_match);
+  REQUIRE_FALSE(editor.FindNextSearchMatch());
+  if (manual) {
+    REQUIRE(editor.GetSelection() == other);
+    REQUIRE(editor.GetSelectedText() == "x");
+    REQUIRE(selections.size() == before);
+  } else {
+    REQUIRE_FALSE(editor.GetSelection());
+    REQUIRE(selections.size() == before + 1);
+    REQUIRE_FALSE(selections.back().has_selection);
+    REQUIRE_FALSE(selections.back().selection);
+  }
+}
+
 TEST_CASE("CodeEditor routes custom chords, newline providers, folds and search through the mounted session") {
   const ce::EditorController editor;
   const auto skip = std::make_shared<NewLineSource>(std::nullopt);
@@ -887,6 +1145,89 @@ TEST_CASE("CodeEditor draws hover underlines for links and CodeLens") {
   REQUIRE(ui.CaptureSnapshot() != idle);
   hover({200.0F, 100.0F});
   REQUIRE(ui.CaptureSnapshot() == idle);
+}
+
+TEST_CASE("Read-only mode rejects edits without consuming either history stack", "[ui][session][undo]") {
+  const ce::EditorController editor;
+  unsigned changes = 0;
+  const TestApplication app([&] {
+    return ce::CodeEditor(editor, {.document = "end"})
+        .On<ce::EditorEvents::TextChanged>([&](const auto&) { ++changes; });
+  });
+  UiTest ui(app.app);
+  ui.Pump();
+  REQUIRE(editor.InsertText("one "));
+  REQUIRE(editor.InsertText("two "));
+  REQUIRE(editor.Undo());
+  REQUIRE(editor.CanUndo());
+  REQUIRE(editor.CanRedo());
+  const auto handle = *editor.GetSettings();
+  auto settings = *handle.Get();
+  settings.read_only = true;
+  REQUIRE(handle.Apply(settings));
+  const ce::TextRange selection{{0, 0}, {0, 3}};
+  REQUIRE(editor.SetSelection(selection));
+  const auto before = changes;
+  CHECK_FALSE(editor.InsertText("x"));
+  CHECK_FALSE(editor.ReplaceText(selection, "x"));
+  CHECK_FALSE(editor.DeleteText(selection));
+  CHECK_FALSE(editor.ApplyTextEdits({{selection, "x"}}));
+  CHECK_FALSE(editor.InsertSnippet("${1:x}$0"));
+  CHECK_FALSE(editor.Undo());
+  CHECK_FALSE(editor.Redo());
+  CHECK_FALSE(editor.IsInLinkedEditing());
+  CHECK(editor.GetSelection() == selection);
+  CHECK(editor.GetDocument()->GetText() == "one end");
+  CHECK(changes == before);
+
+  settings.read_only = false;
+  REQUIRE(handle.Apply(settings));
+  REQUIRE(editor.Redo());
+  REQUIRE(editor.GetDocument()->GetText() == "one two end");
+  REQUIRE(editor.Undo());
+  REQUIRE(editor.Undo());
+  REQUIRE(editor.GetDocument()->GetText() == "end");
+}
+
+TEST_CASE("Switching to read-only dismisses suggestions and cancels pending completions", "[ui][session][completion]") {
+  const ce::EditorController editor;
+  const auto source = std::make_shared<PendingCompletionSource>();
+  unsigned dismissed = 0;
+  const TestApplication app([&] {
+    return ce::CodeEditor(editor, {.document = "ab", .completion_providers = {source}})
+        .On<ce::EditorEvents::InlineSuggestionDismissed>([&](const auto&) { ++dismissed; });
+  });
+  UiTest ui(app.app);
+  ui.TapAt({80, 12});
+  REQUIRE(editor.SetCursorPosition({0, 2}));
+  SECTION("Pending callback") {
+    REQUIRE(editor.TriggerCompletion());
+    ui.PumpUntil([&] { return source->requests.size() == 1; });
+  }
+  SECTION("Visible completion popup") {
+    REQUIRE(editor.ShowCompletionItems({{.label = "candidate"}}));
+    ui.PumpUntil([&] { return ui.Find(UiSelector::Text("candidate")).Exists(); });
+  }
+  SECTION("Inline suggestion") {
+    REQUIRE(editor.ShowInlineSuggestion({0, 2, " suffix"}));
+    REQUIRE(editor.IsInlineSuggestionShowing());
+  }
+  const auto was_inline = editor.IsInlineSuggestionShowing();
+  const auto handle = *editor.GetSettings();
+  auto settings = *handle.Get();
+  settings.read_only = true;
+  REQUIRE(handle.Apply(settings));
+  if (!source->requests.empty()) source->requests.front().reply.Complete({.items = {{.label = "candidate"}}});
+  ui.Pump();
+  ui.Pump();
+  CHECK_FALSE(ui.Find(UiSelector::Text("candidate")).Exists());
+  CHECK_FALSE(editor.IsInlineSuggestionShowing());
+  CHECK(dismissed == (was_inline ? 1U : 0U));
+  CHECK_FALSE(editor.TriggerCompletion());
+  CHECK_FALSE(editor.ShowInlineSuggestion({0, 2, "late"}));
+  ui.PressKey(Key::Tab);
+  REQUIRE(editor.GetDocument()->GetText() == "ab");
+  REQUIRE_FALSE(editor.CanUndo());
 }
 
 TEST_CASE("CodeEditor settles composition when settings switch to read-only") {

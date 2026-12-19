@@ -2,8 +2,10 @@
 
 #include "core/document.h"
 #include "core/editor_core.h"
+#include "core/undo.h"
 #include "core/utility.h"
 
+#include <chrono>
 #include <memory>
 #include <string>
 
@@ -305,6 +307,129 @@ TEST_CASE("Insertions at both primary range boundaries keep the caret inside the
   REQUIRE(h.editor.redo().handled);
   REQUIRE(h.doc->getU8Text() == "(value);");
   CHECK(h.editor.getCursorPosition() == ce::TextPosition{0, 6});
+}
+
+TEST_CASE("Backspace and Delete remove a CRLF as one line break", "[core][edit][undo]") {
+  const bool backspace = GENERATE(false, true);
+  CAPTURE(backspace);
+  const std::string left = std::string("A") + kSmile.cluster;
+  EditHarness h(left + "\r\nB");
+  const ce::TextRange eol{{0, 3}, {1, 0}};
+  const auto caret = backspace ? eol.end : eol.start;
+  REQUIRE(h.editor.setCursorPosition(caret).handled);
+  const auto result = h.pressKey(backspace ? ce::KeyCode::BACKSPACE : ce::KeyCode::DELETE_KEY);
+  REQUIRE(result.handled);
+  REQUIRE(result.text_changes == std::vector<ce::TextChange>{{eol, "\r\n", ""}});
+  REQUIRE(h.doc->getU8Text() == left + "B");
+  REQUIRE(h.editor.getCursorPosition() == eol.start);
+  REQUIRE(h.editor.undo().handled);
+  REQUIRE(h.doc->getU8Text() == left + "\r\nB");
+  REQUIRE(h.editor.getCursorPosition() == caret);
+  REQUIRE_FALSE(h.editor.canUndo());
+}
+
+TEST_CASE("Undo restores the direction of a replaced multiline Unicode selection", "[core][edit][undo][unicode]") {
+  const std::string selected = std::string("\xE4\xB8\xAD") + kSmile.cluster + "\r\n\xE6\x96\x87";
+  EditHarness h("P" + selected + "T");
+  const ce::TextRange reverse{{1, 1}, {0, 1}};
+  REQUIRE(h.editor.setSelection(reverse).handled);
+  REQUIRE(h.editor.getSelectedText() == selected);
+  REQUIRE(h.editor.insertText("X").handled);
+  REQUIRE(h.doc->getU8Text() == "PXT");
+  REQUIRE_FALSE(h.editor.hasSelection());
+  REQUIRE(h.editor.getCursorPosition() == ce::TextPosition{0, 2});
+  REQUIRE(h.editor.undo().handled);
+  REQUIRE(h.doc->getU8Text() == "P" + selected + "T");
+  REQUIRE(h.editor.getSelection() == reverse);
+  REQUIRE(h.editor.getCursorPosition() == reverse.end);
+  REQUIRE(h.editor.getSelectedText() == selected);
+  REQUIRE(h.editor.redo().handled);
+  REQUIRE(h.doc->getU8Text() == "PXT");
+  REQUIRE_FALSE(h.editor.hasSelection());
+}
+
+TEST_CASE("Undo groups consecutive typing and separates newlines and expired edits", "[core][edit][undo]") {
+  SECTION("Typing and Enter") {
+    EditHarness h("");
+    REQUIRE(h.editor.insertText("a").handled);
+    REQUIRE(h.editor.insertText("b").handled);
+    REQUIRE(h.editor.insertText("c").handled);
+    REQUIRE(h.pressKey(ce::KeyCode::ENTER).handled);
+    REQUIRE(h.doc->getU8Text() == "abc\n");
+    REQUIRE(h.editor.undo().handled);
+    REQUIRE(h.doc->getU8Text() == "abc");
+    REQUIRE(h.editor.undo().handled);
+    REQUIRE(h.doc->getU8Text().empty());
+    REQUIRE_FALSE(h.editor.canUndo());
+    REQUIRE(h.editor.redo().handled);
+    REQUIRE(h.doc->getU8Text() == "abc");
+    REQUIRE(h.editor.redo().handled);
+    REQUIRE(h.doc->getU8Text() == "abc\n");
+  }
+  SECTION("Merge timeout") {
+    const auto insertion = [](std::size_t column) {
+      const ce::TextPosition start{0, column};
+      const ce::TextPosition end{0, column + 1};
+      ce::HistoryEntry entry;
+      entry.redo_replacements = {{{start, start}, "x"}};
+      entry.undo_replacements = {{{start, end}, ""}};
+      entry.caret_before = {start, start};
+      entry.caret_after = {end, end};
+      entry.allows_merge = true;
+      return entry;
+    };
+    const auto first = insertion(0);
+    auto next = insertion(1);
+    next.timestamp = first.timestamp + std::chrono::milliseconds(500);
+    CHECK(first.canMergeWith(next));
+    next.timestamp += std::chrono::milliseconds(1);
+    CHECK_FALSE(first.canMergeWith(next));
+  }
+}
+
+TEST_CASE("Consecutive deletions undo and redo in document order in either direction", "[core][edit][undo]") {
+  const bool backspace = GENERATE(false, true);
+  CAPTURE(backspace);
+  EditHarness h("LabcdR");
+  const ce::TextPosition start{0, backspace ? 5U : 1U};
+  REQUIRE(h.editor.setCursorPosition(start).handled);
+  for (int i = 0; i < 4; ++i) {
+    REQUIRE(h.pressKey(backspace ? ce::KeyCode::BACKSPACE : ce::KeyCode::DELETE_KEY).handled);
+  }
+  REQUIRE(h.doc->getU8Text() == "LR");
+  REQUIRE(h.editor.getCursorPosition() == ce::TextPosition{0, 1});
+  REQUIRE(h.editor.undo().handled);
+  REQUIRE(h.doc->getU8Text() == "LabcdR");
+  REQUIRE(h.editor.getCursorPosition() == start);
+  REQUIRE_FALSE(h.editor.canUndo());
+  REQUIRE(h.editor.redo().handled);
+  REQUIRE(h.doc->getU8Text() == "LR");
+  REQUIRE(h.editor.getCursorPosition() == ce::TextPosition{0, 1});
+}
+
+TEST_CASE("Delete Line handles a trailing empty line and excludes a selection ending at column zero",
+          "[core][edit][undo]") {
+  const std::string original = "one\r\ntwo\r\nthree\r\n";
+  EditHarness h(original);
+  SECTION("Trailing empty line") {
+    REQUIRE(h.editor.setCursorPosition({3, 0}).handled);
+    REQUIRE(h.editor.deleteLine().handled);
+    REQUIRE(h.doc->getU8Text() == "one\r\ntwo\r\nthree");
+    REQUIRE(h.editor.getCursorPosition() == ce::TextPosition{2, 5});
+    REQUIRE(h.editor.undo().handled);
+    REQUIRE(h.editor.getCursorPosition() == ce::TextPosition{3, 0});
+  }
+  SECTION("Selection ending at the start of the third line") {
+    const ce::TextRange selection{{0, 1}, {2, 0}};
+    REQUIRE(h.editor.setSelection(selection).handled);
+    REQUIRE(h.editor.deleteLine().handled);
+    REQUIRE(h.doc->getU8Text() == "three\r\n");
+    REQUIRE_FALSE(h.editor.hasSelection());
+    REQUIRE(h.editor.undo().handled);
+    REQUIRE(h.editor.getSelection() == selection);
+  }
+  REQUIRE(h.doc->getU8Text() == original);
+  REQUIRE_FALSE(h.editor.canUndo());
 }
 
 TEST_CASE("Editing after Undo discards the abandoned redo branch", "[core][edit][undo]") {
@@ -676,6 +801,124 @@ TEST_CASE("EditorCore line operations cover moveLineUp/Down, copyLineUp/Down, in
     h.editor.insertLineAbove();
     h.editor.deleteLine();
     REQUIRE(h.doc->getU8Text() == "a\nb");
+  }
+}
+
+TEST_CASE("Vertical navigation preserves the preferred column across a short line", "[core][navigation]") {
+  EditHarness h("abcdefghij\nx\n0123456789");
+  REQUIRE(h.editor.setCursorPosition({0, 7}).handled);
+  REQUIRE(h.pressKey(ce::KeyCode::DOWN).handled);
+  REQUIRE(h.editor.getCursorPosition() == ce::TextPosition{1, 1});
+  REQUIRE(h.pressKey(ce::KeyCode::DOWN).handled);
+  REQUIRE(h.editor.getCursorPosition() == ce::TextPosition{2, 7});
+  REQUIRE(h.pressKey(ce::KeyCode::LEFT).handled);
+  REQUIRE(h.pressKey(ce::KeyCode::UP).handled);
+  REQUIRE(h.editor.getCursorPosition() == ce::TextPosition{1, 1});
+  REQUIRE(h.pressKey(ce::KeyCode::UP).handled);
+  REQUIRE(h.editor.getCursorPosition() == ce::TextPosition{0, 6});
+  REQUIRE_FALSE(h.editor.hasSelection());
+}
+
+TEST_CASE("Shift arrows extend and shrink by whole graphemes and line breaks", "[core][navigation][unicode]") {
+  const std::string emoji = kSmile.cluster;
+  const std::string both = emoji + kAccent.cluster;
+  EditHarness h("A" + both + "\r\nZ");
+  const ce::TextPosition anchor{0, 1};
+  REQUIRE(h.editor.setCursorPosition(anchor).handled);
+  const auto step = [&](ce::KeyCode key, ce::TextPosition position, const std::string& text) {
+    REQUIRE(h.pressKey(key, ce::KeyModifier::SHIFT).handled);
+    REQUIRE(h.editor.getCursorPosition() == position);
+    REQUIRE(h.editor.getSelection() == ce::TextRange{anchor, position});
+    REQUIRE(h.editor.getSelectedText() == text);
+  };
+  step(ce::KeyCode::RIGHT, {0, 3}, emoji);
+  step(ce::KeyCode::RIGHT, {0, 5}, both);
+  step(ce::KeyCode::RIGHT, {1, 0}, both + "\r\n");
+  step(ce::KeyCode::LEFT, {0, 5}, both);
+  step(ce::KeyCode::LEFT, {0, 3}, emoji);
+  step(ce::KeyCode::LEFT, anchor, "");
+  REQUIRE_FALSE(h.editor.hasSelection());
+}
+
+TEST_CASE("Plain arrows collapse either selection direction to the corresponding edge", "[core][navigation]") {
+  const bool reverse = GENERATE(false, true);
+  const auto key = GENERATE(ce::KeyCode::LEFT, ce::KeyCode::RIGHT);
+  CAPTURE(reverse, key);
+  EditHarness h("abc\ndef");
+  const ce::TextPosition left{0, 1};
+  const ce::TextPosition right{1, 2};
+  REQUIRE(h.editor.setSelection(reverse ? ce::TextRange{right, left} : ce::TextRange{left, right}).handled);
+  REQUIRE(h.editor.getSelectedText() == "bc\nde");
+  REQUIRE(h.pressKey(key).handled);
+  REQUIRE_FALSE(h.editor.hasSelection());
+  REQUIRE(h.editor.getCursorPosition() == (key == ce::KeyCode::LEFT ? left : right));
+  REQUIRE_FALSE(h.editor.canUndo());
+}
+
+TEST_CASE("Home, End and page keys move or extend selections within the document", "[core][navigation]") {
+  std::string text = "abcd";
+  for (int i = 0; i < 24; ++i) text += "\nabcd";
+  EditHarness h(text, {320.0F, 120.0F});
+  SECTION("Line boundaries") {
+    REQUIRE(h.editor.setCursorPosition({2, 2}).handled);
+    REQUIRE(h.pressKey(ce::KeyCode::HOME, ce::KeyModifier::SHIFT).handled);
+    REQUIRE(h.editor.getSelection() == ce::TextRange{{2, 2}, {2, 0}});
+    REQUIRE(h.editor.getSelectedText() == "ab");
+    REQUIRE(h.pressKey(ce::KeyCode::END).handled);
+    REQUIRE_FALSE(h.editor.hasSelection());
+    REQUIRE(h.editor.getCursorPosition() == ce::TextPosition{2, 4});
+    REQUIRE(h.pressKey(ce::KeyCode::HOME).handled);
+    REQUIRE(h.editor.getCursorPosition() == ce::TextPosition{2, 0});
+    REQUIRE(h.pressKey(ce::KeyCode::END, ce::KeyModifier::SHIFT).handled);
+    REQUIRE(h.editor.getSelectedText() == "abcd");
+  }
+  SECTION("Page boundaries") {
+    const ce::TextPosition start{0, 2};
+    REQUIRE(h.editor.setCursorPosition(start).handled);
+    const float row = h.editor.getPositionScreenRect({1, 0}).y - h.editor.getPositionScreenRect({0, 0}).y;
+    REQUIRE(row > 0);
+    const auto rows = static_cast<std::size_t>(120.0F / row);
+    REQUIRE(h.pressKey(ce::KeyCode::PAGE_DOWN, ce::KeyModifier::SHIFT).handled);
+    REQUIRE(h.editor.getSelection() == ce::TextRange{start, {rows, 2}});
+    REQUIRE(h.editor.getScrollMetrics().scroll_y > 0);
+    const auto rect = h.editor.getCursorScreenRect();
+    REQUIRE(rect.y >= 0);
+    REQUIRE(rect.y + rect.height <= 120.01F);
+    REQUIRE(h.pressKey(ce::KeyCode::PAGE_UP, ce::KeyModifier::SHIFT).handled);
+    REQUIRE_FALSE(h.editor.hasSelection());
+    REQUIRE(h.editor.getCursorPosition() == start);
+    REQUIRE(h.pressKey(ce::KeyCode::PAGE_UP).handled);
+    REQUIRE(h.editor.getCursorPosition().line == 0);
+    REQUIRE(h.editor.setCursorPosition({23, 2}).handled);
+    REQUIRE(h.pressKey(ce::KeyCode::PAGE_DOWN).handled);
+    REQUIRE(h.editor.getCursorPosition().line == 24);
+    REQUIRE_FALSE(h.editor.hasSelection());
+  }
+}
+
+TEST_CASE("Select All preserves the viewport or reveals the selection end as configured", "[core][navigation]") {
+  const bool reveal = GENERATE(false, true);
+  CAPTURE(reveal);
+  std::string text;
+  for (int i = 0; i < 10000; ++i) text += "line\n";
+  text += kSmile.cluster;
+  ce::EditorCore editor(std::make_shared<EditingTestMeasurer>(),
+                        ce::CoreOptions{.reveal_selection_end_on_select_all = reveal});
+  editor.setViewport({320.0F, 120.0F});
+  editor.loadDocument(std::make_shared<ce::CoreDocument>(text));
+  REQUIRE(editor.scrollToLine(5000, ce::ScrollBehavior::GOTO_TOP).handled);
+  const double before = editor.getScrollMetrics().scroll_y;
+  REQUIRE(before > 0);
+  REQUIRE(editor.selectAll().handled);
+  REQUIRE(editor.getSelection() == ce::TextRange{{0, 0}, {10000, 2}});
+  REQUIRE(editor.getSelectedText() == text);
+  if (reveal) {
+    REQUIRE(editor.getScrollMetrics().scroll_y > before);
+    const auto end = editor.getCursorScreenRect();
+    REQUIRE(end.y >= 0);
+    REQUIRE(end.y + end.height <= 120.01F);
+  } else {
+    REQUIRE(editor.getScrollMetrics().scroll_y == before);
   }
 }
 
