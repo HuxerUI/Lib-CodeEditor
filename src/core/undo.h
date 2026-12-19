@@ -36,6 +36,9 @@ namespace huxerui::codeeditor {
     /// Push one atomic history entry and try to merge it with the stack top.
     void pushEntry(HistoryEntry entry);
 
+    const HistoryEntry* peekUndo() const { return canUndo() ? &m_undo_stack_.back() : nullptr; }
+    const HistoryEntry* peekRedo() const { return canRedo() ? &m_redo_stack_.back() : nullptr; }
+
     /// Move the latest undo entry to the redo stack.
     const HistoryEntry* undo();
 

@@ -807,7 +807,7 @@ namespace huxerui::codeeditor {
 #pragma region[Editing & Cursor Internals]
 
     TextEditResult insertTextInternal(const U8String& text);
-    TextEditResult replaceTextInternal(const TextRange& range, const U8String& new_text);
+    TextEditResult replaceTextInternal(const TextRange& range, const U8String& new_text, bool allows_merge = false);
     TextEditResult deleteTextInternal(const TextRange& range);
     TextEditResult backspaceInternal();
     TextEditResult deleteForwardInternal();
@@ -818,8 +818,7 @@ namespace huxerui::codeeditor {
     TextEditResult deleteLineInternal();
     TextEditResult insertLineAboveInternal();
     TextEditResult insertLineBelowInternal();
-    TextEditResult undoInternal();
-    TextEditResult redoInternal();
+    TextEditResult replayHistory(TextChangeKind kind);
     TextEditResult finishCompositionForAction();
     static void appendTextEditResult(TextEditResult& target, TextEditResult&& source);
     TextEditResult insertSnippetInternal(const U8String& snippet_template);
@@ -863,20 +862,15 @@ namespace huxerui::codeeditor {
     void chooseCurrentSearchMatch(SearchResult& result, const TextPosition& position) const;
     size_t firstSearchMatchAtOrAfter(const TextPosition& position) const;
     void selectSearchMatch(size_t index);
-    /// Calculate new cursor position after inserting UTF8 text
-    TextPosition calcPositionAfterInsert(const TextPosition& start, const U8String& text) const;
     bool joinsCrlfAcrossEdits(const Vector<TextEdit>& descending_edits) const;
     /// Apply normalized ranges in pre-edit coordinates. Never expand history or IME ranges to grapheme boundaries.
     TextEditResult applyEditBatch(const Vector<TextEdit>& edits, bool update_fold_state = true);
     /// Build and store one atomic history entry after the final caret is known.
     void recordHistory(const Vector<TextChange>& changes, const CaretState& caret_before, const CaretState& caret_after,
                        bool allows_merge = false);
-    /// Unified edit entry: apply document edit and record undo operation
-    /// @param range Range to replace (for pure insert, start == end)
-    /// @param new_text New text (for pure delete, use empty string)
-    /// @param record_undo Whether to record in undo stack (pass false during undo/redo)
-    /// @return Exact change info
-    TextEditResult applyEdit(const TextRange& range, const U8String& new_text, bool record_undo = true);
+    TextEditResult applyReplacement(const TextRange& range, const U8String& new_text);
+    TextEditResult applyEdit(const TextRange& range, const U8String& new_text, bool allows_merge = false);
+    void finishEdit(TextEditResult& result, const CaretState& before, bool allows_merge = false);
 
 #pragma endregion
 

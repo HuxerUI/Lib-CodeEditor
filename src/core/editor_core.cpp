@@ -8,6 +8,7 @@
 #include "logging.h"
 #include "render_composer.hpp"
 #include "text_boundary.hpp"
+#include "text_edit_utils.hpp"
 
 namespace huxerui::codeeditor {
   namespace {
@@ -747,11 +748,11 @@ namespace huxerui::codeeditor {
         edit_result = insertLineBelowInternal();
         break;
       case EditorBuiltinCommand::UNDO:
-        edit_result = undoInternal();
+        edit_result = replayHistory(TextChangeKind::UNDO);
         handled = edit_result.handled;
         break;
       case EditorBuiltinCommand::REDO:
-        edit_result = redoInternal();
+        edit_result = replayHistory(TextChangeKind::REDO);
         handled = edit_result.handled;
         break;
       case EditorBuiltinCommand::MOVE_LINE_UP:
@@ -851,7 +852,7 @@ namespace huxerui::codeeditor {
       TextRange safe_range = clampDocumentRange(edits[i].range.normalized(), true, false);
       safe_range = safe_range.normalized();
       TextPosition new_end = primary_is_snippet && i == 0 ? safe_range.start
-                                                           : calcPositionAfterInsert(safe_range.start, edits[i].new_text);
+                                                           : TextEditUtils::positionAfterText(safe_range.start, edits[i].new_text);
       const bool is_no_op = safe_range.isCollapsed() && edits[i].new_text.empty();
       pending.push_back({safe_range, std::move(edits[i].new_text), i, new_end, is_no_op});
     }
@@ -884,7 +885,7 @@ namespace huxerui::codeeditor {
       }
       snippet_groups = std::move(snippet.groups);
       primary.new_text = prefix.empty() ? std::move(snippet.text) : prefix + snippet.text;
-      primary.new_end = calcPositionAfterInsert(primary.range.start, primary.new_text);
+      primary.new_end = TextEditUtils::positionAfterText(primary.range.start, primary.new_text);
       primary.is_no_op = primary.range.isCollapsed() && primary.new_text.empty();
       primary_cursor = primary.new_end;
     }
@@ -929,7 +930,7 @@ namespace huxerui::codeeditor {
     if (!primary_is_snippet && pending.size() == 1) {
       auto& edit = document_edits.front();
       if (completeCrlfEdit(*m_document_, edit)) {
-        primary_cursor = calcPositionAfterInsert(edit.range.start, edit.new_text);
+        primary_cursor = TextEditUtils::positionAfterText(edit.range.start, edit.new_text);
       }
     } else if (joinsCrlfAcrossEdits(document_edits)) {
       return finishAction(before, EditorActionSource::PROGRAMMATIC, false, std::move(edit_result));
@@ -937,17 +938,14 @@ namespace huxerui::codeeditor {
     cancelLinkedEditingInternal();
     const CaretState caret_before = m_caret_;
     TextEditResult operation = applyEditBatch(document_edits);
-    operation.cursor_before = caret_before.active;
     if (operation.contentChanged()) {
       setCursorPositionInternal(primary_cursor);
       m_caret_.clearSelection();
-      ensureCursorVisible();
-      recordHistory(operation.changes, caret_before, m_caret_);
     }
     if (!snippet_groups.empty() && startLinkedEditingInternal(std::move(snippet_groups))) {
       operation.markHandled();
     }
-    operation.cursor_after = m_caret_.active;
+    finishEdit(operation, caret_before);
     appendTextEditResult(edit_result, std::move(operation));
 
     return finishAction(before, EditorActionSource::PROGRAMMATIC, edit_result.handled, std::move(edit_result));
@@ -1027,13 +1025,13 @@ namespace huxerui::codeeditor {
 
   EditorActionResult EditorCore::undo() {
     const ActionSnapshot before = captureActionSnapshot();
-    TextEditResult edit_result = undoInternal();
+    TextEditResult edit_result = replayHistory(TextChangeKind::UNDO);
     return finishAction(before, EditorActionSource::PROGRAMMATIC, edit_result.handled, std::move(edit_result));
   }
 
   EditorActionResult EditorCore::redo() {
     const ActionSnapshot before = captureActionSnapshot();
-    TextEditResult edit_result = redoInternal();
+    TextEditResult edit_result = replayHistory(TextChangeKind::REDO);
     return finishAction(before, EditorActionSource::PROGRAMMATIC, edit_result.handled, std::move(edit_result));
   }
 
@@ -1177,8 +1175,6 @@ namespace huxerui::codeeditor {
     }
 
     TextEditResult edit_result;
-    edit_result.cursor_before = m_caret_.active;
-
     Vector<TextEdit> edits;
     edits.reserve(matches.size());
     for (size_t index = matches.size(); index-- > 0;) {
@@ -1193,16 +1189,12 @@ namespace huxerui::codeeditor {
     const CaretState caret_before = m_caret_;
     cancelLinkedEditingInternal();
     edit_result = applyEditBatch(edits);
-    edit_result.cursor_before = caret_before.active;
     if (edit_result.contentChanged()) {
-      const TextPosition cursor_after = calcPositionAfterInsert(edits.back().range.start, edits.back().new_text);
+      const TextPosition cursor_after = TextEditUtils::positionAfterText(edits.back().range.start, edits.back().new_text);
       setCursorPositionInternal(cursor_after);
       m_caret_.clearSelection();
-      edit_result.cursor_after = m_caret_.active;
-      recordHistory(edit_result.changes, caret_before, m_caret_);
-    } else {
-      edit_result.cursor_after = m_caret_.active;
     }
+    finishEdit(edit_result, caret_before);
 
     appendTextEditResult(resolution, std::move(edit_result));
     return finishAction(before, EditorActionSource::SEARCH, resolution.handled, std::move(resolution));
@@ -2496,10 +2488,12 @@ namespace huxerui::codeeditor {
                 StrUtil::utf8Append(pair.open, pair_text);
                 StrUtil::utf8Append(pair.close, pair_text);
                 TextRange range = {m_caret_.active, m_caret_.active};
-                auto result = applyEdit(range, pair_text);
-                m_caret_.active.column = static_cast<uint32_t>(col + 1);
+                const CaretState before = m_caret_;
+                auto result = applyReplacement(range, pair_text);
+                if (!result.contentChanged()) return result;
+                setCursorPositionInternal({range.start.line, col + (pair.open > 0xFFFF ? 2u : 1u)});
                 m_caret_.clearSelection();
-                ensureCursorVisible();
+                finishEdit(result, before);
                 return result;
               }
               break;
@@ -2524,12 +2518,13 @@ namespace huxerui::codeeditor {
 
     const TextRange range =
         hasSelection() ? m_caret_.normalizedSelection() : TextRange{m_caret_.active, m_caret_.active};
-    TextEditResult result = replaceTextInternal(range, actual_text);
+    TextEditResult result = replaceTextInternal(
+        range, actual_text, text.size() == 1 && text.front() != '\n' && text.front() != '\r');
     LOGD("EditorCore::insertText, cursor = %s", m_caret_.active.dump().c_str());
     return result;
   }
 
-  TextEditResult EditorCore::replaceTextInternal(const TextRange& range, const U8String& new_text) {
+  TextEditResult EditorCore::replaceTextInternal(const TextRange& range, const U8String& new_text, bool allows_merge) {
     if (m_document_ == nullptr || m_settings_.read_only) return {};
 
     const TextRange safe_range = clampDocumentRange(range.normalized(), true, false);
@@ -2542,7 +2537,7 @@ namespace huxerui::codeeditor {
       cancelLinkedEditingInternal();
     }
 
-    TextEditResult result = applyEdit(safe_range, new_text);
+    TextEditResult result = applyEdit(safe_range, new_text, allows_merge);
     LOGD("EditorCore::replaceText, cursor = %s", m_caret_.active.dump().c_str());
     return result;
   }
@@ -2574,7 +2569,7 @@ namespace huxerui::codeeditor {
               if (left_char == static_cast<char32_t>(pair.open) && right_char == static_cast<char32_t>(pair.close)) {
                 TextRange del_range = {{m_caret_.active.line, static_cast<uint32_t>(col - 1)},
                                        {m_caret_.active.line, static_cast<uint32_t>(col + 1)}};
-                return replaceTextInternal(del_range, "");
+                return replaceTextInternal(del_range, "", true);
               }
             }
           }
@@ -2589,7 +2584,7 @@ namespace huxerui::codeeditor {
                                                                        : UnicodeUtil::prevGraphemeBoundaryColumn(win, local));
         const size_t delete_end = win_start + (cursor_inside_cluster ? cluster_end : local);
         TextRange del_range = {{m_caret_.active.line, delete_start}, {m_caret_.active.line, delete_end}};
-        return replaceTextInternal(del_range, "");
+        return replaceTextInternal(del_range, "", true);
       }
       const U16String& line_text = m_document_->getLineU16TextRef(m_caret_.active.line);
 
@@ -2600,7 +2595,7 @@ namespace huxerui::codeeditor {
           if (left_char == static_cast<char32_t>(pair.open) && right_char == static_cast<char32_t>(pair.close)) {
             TextRange del_range = {{m_caret_.active.line, static_cast<uint32_t>(col - 1)},
                                    {m_caret_.active.line, static_cast<uint32_t>(col + 1)}};
-            auto result = replaceTextInternal(del_range, "");
+            auto result = replaceTextInternal(del_range, "", true);
             LOGD("EditorCore::backspace(auto-close-pair), cursor = %s", m_caret_.active.dump().c_str());
             return result;
           }
@@ -2627,7 +2622,7 @@ namespace huxerui::codeeditor {
             size_t prev_line = m_caret_.active.line - 1;
             uint32_t prev_cols = m_document_->getLineColumns(prev_line);
             TextRange del_range = {{prev_line, prev_cols}, {m_caret_.active.line, (uint32_t)line_text.size()}};
-            auto result = replaceTextInternal(del_range, "");
+            auto result = replaceTextInternal(del_range, "", true);
             LOGD("EditorCore::backspace, cursor = %s", m_caret_.active.dump().c_str());
             return result;
           }
@@ -2646,7 +2641,7 @@ namespace huxerui::codeeditor {
           }
           if (target_col < col) {
             TextRange del_range = {{m_caret_.active.line, (uint32_t)target_col}, {m_caret_.active.line, (uint32_t)col}};
-            auto result = replaceTextInternal(del_range, "");
+            auto result = replaceTextInternal(del_range, "", true);
             LOGD("EditorCore::backspace, cursor = %s", m_caret_.active.dump().c_str());
             return result;
           }
@@ -2660,14 +2655,14 @@ namespace huxerui::codeeditor {
           cursor_inside_cluster ? cluster_start : UnicodeUtil::prevGraphemeBoundaryColumn(line_text, col);
       const size_t delete_end = cursor_inside_cluster ? cluster_end : col;
       TextRange del_range = {{m_caret_.active.line, delete_start}, {m_caret_.active.line, delete_end}};
-      auto result = replaceTextInternal(del_range, "");
+      auto result = replaceTextInternal(del_range, "", true);
       LOGD("EditorCore::backspace, cursor = %s", m_caret_.active.dump().c_str());
       return result;
     } else if (m_caret_.active.line > 0) {
       size_t prev_line = m_caret_.active.line - 1;
       uint32_t prev_cols = m_document_->getLineColumns(prev_line);
       TextRange del_range = {{prev_line, prev_cols}, {m_caret_.active.line, 0}};
-      auto result = replaceTextInternal(del_range, "");
+      auto result = replaceTextInternal(del_range, "", true);
       LOGD("EditorCore::backspace, cursor = %s", m_caret_.active.dump().c_str());
       return result;
     }
@@ -2698,7 +2693,7 @@ namespace huxerui::codeeditor {
         const size_t delete_end = win_start + (cursor_inside_cluster ? cluster_end
                                                                      : UnicodeUtil::nextGraphemeBoundaryColumn(win, local));
         TextRange del_range = {{m_caret_.active.line, delete_start}, {m_caret_.active.line, delete_end}};
-        return replaceTextInternal(del_range, "");
+        return replaceTextInternal(del_range, "", true);
       }
       const U16String& line_text = m_document_->getLineU16TextRef(m_caret_.active.line);
       const size_t cluster_start = UnicodeUtil::clampColumnToGraphemeBoundaryLeft(line_text, col);
@@ -2708,12 +2703,12 @@ namespace huxerui::codeeditor {
       const size_t delete_end =
           cursor_inside_cluster ? cluster_end : UnicodeUtil::nextGraphemeBoundaryColumn(line_text, col);
       TextRange del_range = {{m_caret_.active.line, delete_start}, {m_caret_.active.line, delete_end}};
-      auto result = replaceTextInternal(del_range, "");
+      auto result = replaceTextInternal(del_range, "", true);
       LOGD("EditorCore::deleteForward, cursor = %s", m_caret_.active.dump().c_str());
       return result;
     } else if (m_caret_.active.line + 1 < m_document_->getLineCount()) {
       TextRange del_range = {{m_caret_.active.line, line_cols}, {m_caret_.active.line + 1, 0}};
-      auto result = replaceTextInternal(del_range, "");
+      auto result = replaceTextInternal(del_range, "", true);
       LOGD("EditorCore::deleteForward, cursor = %s", m_caret_.active.dump().c_str());
       return result;
     }
@@ -2747,16 +2742,14 @@ namespace huxerui::codeeditor {
 
     const CaretState caret_before = m_caret_;
     cancelLinkedEditingInternal();
-    auto result = applyEdit(full_range, new_text, false);
+    auto result = applyReplacement(full_range, new_text);
     if (result.contentChanged()) {
       CaretState caret_after = caret_before;
       caret_after.anchor.line = caret_after.anchor.line > 0 ? caret_after.anchor.line - 1 : 0;
       caret_after.active.line = caret_after.active.line > 0 ? caret_after.active.line - 1 : 0;
       restoreCaretState(caret_after);
-      result.cursor_after = m_caret_.active;
-      recordHistory(result.changes, caret_before, m_caret_);
     }
-    ensureCursorVisible();
+    finishEdit(result, caret_before);
     if (result.contentChanged()) {
       result.change_kind = TextChangeKind::MOVE;
     }
@@ -2791,16 +2784,14 @@ namespace huxerui::codeeditor {
 
     const CaretState caret_before = m_caret_;
     cancelLinkedEditingInternal();
-    auto result = applyEdit(full_range, new_text, false);
+    auto result = applyReplacement(full_range, new_text);
     if (result.contentChanged()) {
       CaretState caret_after = caret_before;
       ++caret_after.anchor.line;
       ++caret_after.active.line;
       restoreCaretState(caret_after);
-      result.cursor_after = m_caret_.active;
-      recordHistory(result.changes, caret_before, m_caret_);
     }
-    ensureCursorVisible();
+    finishEdit(result, caret_before);
     if (result.contentChanged()) {
       result.change_kind = TextChangeKind::MOVE;
     }
@@ -2832,8 +2823,6 @@ namespace huxerui::codeeditor {
     cancelLinkedEditingInternal();
     auto result = applyEdit({insert_pos, insert_pos}, insert_text);
 
-    // Keep cursor at original logical position (inserted text already shifted it down correctly)
-    ensureCursorVisible();
     return result;
   }
 
@@ -2863,8 +2852,6 @@ namespace huxerui::codeeditor {
     cancelLinkedEditingInternal();
     auto result = applyEdit({insert_pos, insert_pos}, insert_text);
 
-    // applyEdit moves cursor to the end of inserted text (end of copied block), which is what we want
-    ensureCursorVisible();
     return result;
   }
 
@@ -2909,16 +2896,14 @@ namespace huxerui::codeeditor {
 
     const CaretState caret_before = m_caret_;
     cancelLinkedEditingInternal();
-    auto result = applyEdit({insert_pos, insert_pos}, "\n", false);
+    auto result = applyReplacement({insert_pos, insert_pos}, "\n");
 
     // Keep cursor on the newly inserted empty line
     if (result.contentChanged()) {
       setCursorPositionInternal({line, 0});
       m_caret_.clearSelection();
-      result.cursor_after = m_caret_.active;
-      recordHistory(result.changes, caret_before, m_caret_);
     }
-    ensureCursorVisible();
+    finishEdit(result, caret_before);
     return result;
   }
 
@@ -2935,7 +2920,7 @@ namespace huxerui::codeeditor {
     return result;
   }
 
-  TextEditResult EditorCore::undoInternal() {
+  TextEditResult EditorCore::replayHistory(TextChangeKind kind) {
     if (m_document_ == nullptr || m_settings_.read_only) return {};
 
     TextEditResult resolution;
@@ -2943,61 +2928,27 @@ namespace huxerui::codeeditor {
       const bool owns_text = getCompositionState()->text_change.has_value();
       resolution = cancelActiveComposition();
       resolution.markHandled();
-      if (owns_text) {
-        return resolution;
-      }
+      if (owns_text) return resolution;
     }
 
-    // Exit linked editing mode when undoing
-    if (m_linked_editing_session_) {
-      m_linked_editing_session_->cancel();
-      m_linked_editing_session_.reset();
-    }
-
-    const HistoryEntry* entry = m_undo_manager_->undo();
+    const bool undo = kind == TextChangeKind::UNDO;
+    const HistoryEntry* entry = undo ? m_undo_manager_->peekUndo() : m_undo_manager_->peekRedo();
     if (entry == nullptr) return resolution;
 
-    TextEditResult edit_result = applyEditBatch(entry->undo_replacements, false);
-    edit_result.change_kind = TextChangeKind::UNDO;
-    edit_result.cursor_before = entry->caret_after.active;
-    restoreCaretState(entry->caret_before);
-    edit_result.cursor_after = m_caret_.active;
-    ensureCursorVisible();
-    LOGD("EditorCore::undo, cursor = %s", m_caret_.active.dump().c_str());
-    appendTextEditResult(resolution, std::move(edit_result));
-    return resolution;
-  }
-
-  TextEditResult EditorCore::redoInternal() {
-    if (m_document_ == nullptr || m_settings_.read_only) return {};
-
-    TextEditResult resolution;
-    if (hasComposition()) {
-      const bool owns_text = getCompositionState()->text_change.has_value();
-      resolution = cancelActiveComposition();
-      resolution.markHandled();
-      if (owns_text) {
-        return resolution;
-      }
+    TextEditResult result = applyEditBatch(undo ? entry->undo_replacements : entry->redo_replacements, false);
+    if (!result.contentChanged()) return resolution;
+    cancelLinkedEditingInternal();
+    result.change_kind = kind;
+    result.cursor_before = m_caret_.active;
+    restoreCaretState(undo ? entry->caret_before : entry->caret_after);
+    result.cursor_after = m_caret_.active;
+    if (undo) {
+      m_undo_manager_->undo();
+    } else {
+      m_undo_manager_->redo();
     }
-
-    // Exit linked editing mode when redoing
-    if (m_linked_editing_session_) {
-      m_linked_editing_session_->cancel();
-      m_linked_editing_session_.reset();
-    }
-
-    const HistoryEntry* entry = m_undo_manager_->redo();
-    if (entry == nullptr) return resolution;
-
-    TextEditResult edit_result = applyEditBatch(entry->redo_replacements, false);
-    edit_result.change_kind = TextChangeKind::REDO;
-    edit_result.cursor_before = entry->caret_before.active;
-    restoreCaretState(entry->caret_after);
-    edit_result.cursor_after = m_caret_.active;
     ensureCursorVisible();
-    LOGD("EditorCore::redo, cursor = %s", m_caret_.active.dump().c_str());
-    appendTextEditResult(resolution, std::move(edit_result));
+    appendTextEditResult(resolution, std::move(result));
     return resolution;
   }
 
@@ -3023,33 +2974,23 @@ namespace huxerui::codeeditor {
   TextEditResult EditorCore::insertSnippetInternal(const U8String& snippet_template) {
     if (m_document_ == nullptr || snippet_template.empty() || m_settings_.read_only) return {};
 
-    // Exit existing linked editing session
-    if (m_linked_editing_session_) {
-      m_linked_editing_session_->cancel();
-      m_linked_editing_session_.reset();
+    const CaretState before = m_caret_;
+    const TextRange range = m_caret_.normalizedSelection();
+    auto snippet = SnippetParser::parse(snippet_template, range.start);
+    Vector<TextEdit> edits;
+    edits.push_back({range, std::move(snippet.text)});
+    if (joinsCrlfAcrossEdits(edits)) return {};
+
+    cancelLinkedEditingInternal();
+    TextEditResult result = applyEditBatch(edits);
+    if (!snippet.groups.empty() && startLinkedEditingInternal(std::move(snippet.groups))) {
+      result.markHandled();
+    } else if (result.contentChanged()) {
+      setCursorPositionInternal(TextEditUtils::positionAfterText(range.start, edits.front().new_text));
+      m_caret_.clearSelection();
     }
-
-    // Determine insertion position
-    TextPosition insert_pos = m_caret_.active;
-    TextRange replace_range = {insert_pos, insert_pos};
-    if (hasSelection()) {
-      replace_range = m_caret_.normalizedSelection();
-      insert_pos = replace_range.start;
-    }
-
-    // Parse snippet
-    SnippetParseResult parse_result = SnippetParser::parse(snippet_template, insert_pos);
-
-    // Insert expanded plain text
-    TextEditResult edit_result = applyEdit(replace_range, parse_result.text);
-
-    // If tab stops exist, start linked editing
-    if (!parse_result.groups.empty()) {
-      startLinkedEditingInternal(std::move(parse_result.groups));
-    }
-
-    LOGD("EditorCore::insertSnippet, cursor = %s", m_caret_.active.dump().c_str());
-    return edit_result;
+    finishEdit(result, before);
+    return result;
   }
 
   bool EditorCore::startLinkedEditingInternal(Vector<TabStopGroup>&& groups) {
@@ -3213,12 +3154,7 @@ namespace huxerui::codeeditor {
 
     result.markHandled(range.isCollapsed() ? TextChangeKind::INSERTION
                                            : (text.empty() ? TextChangeKind::DELETION : TextChangeKind::REPLACEMENT));
-    result.cursor_before = caret_before.active;
-    result.cursor_after = m_caret_.active;
-    if (!result.changes.empty()) {
-      recordHistory(result.changes, caret_before, m_caret_);
-    }
-    ensureCursorVisible();
+    finishEdit(result, caret_before);
     return result;
   }
 
@@ -3599,29 +3535,6 @@ namespace huxerui::codeeditor {
     publishSearchState(m_search_state_);
   }
 
-  TextPosition EditorCore::calcPositionAfterInsert(const TextPosition& start, const U8String& text) const {
-    size_t new_line = start.line;
-    size_t new_col = start.column;
-    auto it = text.begin();
-    while (it != text.end()) {
-      char ch = *it;
-      if (ch == '\n') {
-        ++new_line;
-        new_col = 0;
-        ++it;
-      } else if (ch == '\r') {
-        ++new_line;
-        new_col = 0;
-        ++it;
-        if (it != text.end() && *it == '\n') ++it;
-      } else {
-        uint32_t cp = StrUtil::utf8Next(it, text.end());
-        new_col += (cp > 0xFFFF) ? 2 : 1; // Supplementary-plane characters occupy 2 UTF-16 code units
-      }
-    }
-    return {new_line, new_col};
-  }
-
   bool EditorCore::joinsCrlfAcrossEdits(const Vector<TextEdit>& edits) const {
     // Edits run right to left. Adjacent deletions expose the already edited suffix.
     const TextPosition* next_start = nullptr;
@@ -3738,7 +3651,7 @@ namespace huxerui::codeeditor {
     noteDocumentContentChanged();
 
     for (auto it = pending.rbegin(); it != pending.rend(); ++it) {
-      const TextPosition new_end = calcPositionAfterInsert(it->edit.range.start, it->edit.new_text);
+      const TextPosition new_end = TextEditUtils::positionAfterText(it->edit.range.start, it->edit.new_text);
       m_document_->getDecorations().adjustForEdit(it->edit.range, new_end);
       if (m_text_layout_ != nullptr) {
         m_text_layout_->adjustForEdit(it->edit.range, new_end);
@@ -3788,7 +3701,7 @@ namespace huxerui::codeeditor {
         current_range.end = transform_after_previous(current_range.end);
       }
 
-      const TextPosition current_new_end = calcPositionAfterInsert(current_range.start, change.new_text);
+      const TextPosition current_new_end = TextEditUtils::positionAfterText(current_range.start, change.new_text);
       entry.redo_replacements.push_back({change.range, change.new_text});
       const TextRange undo_range{current_range.start, current_new_end};
       // Consecutive deletions collapse to one insertion point. Restore their text in source order.
@@ -3808,29 +3721,35 @@ namespace huxerui::codeeditor {
     m_undo_manager_->pushEntry(std::move(entry));
   }
 
-  TextEditResult EditorCore::applyEdit(const TextRange& range, const U8String& new_text, bool record_undo) {
-    const CaretState caret_before = m_caret_;
+  TextEditResult EditorCore::applyReplacement(const TextRange& range, const U8String& new_text) {
     Vector<TextEdit> edits;
     edits.push_back({range, new_text});
     completeCrlfEdit(*m_document_, edits.front());
-    TextEditResult edit_result = applyEditBatch(edits);
-    if (!edit_result.contentChanged()) return edit_result;
+    return applyEditBatch(edits);
+  }
 
-    edit_result.cursor_before = caret_before.active;
-    const TextChange& change = edit_result.changes.front();
-    const TextPosition new_cursor =
-        change.new_text.empty() ? change.range.start : calcPositionAfterInsert(change.range.start, change.new_text);
+  TextEditResult EditorCore::applyEdit(const TextRange& range, const U8String& new_text, bool allows_merge) {
+    const CaretState before = m_caret_;
+    TextEditResult result = applyReplacement(range, new_text);
+    if (!result.contentChanged()) return result;
 
-    setCursorPositionInternal(new_cursor);
+    const TextChange& change = result.changes.front();
+    setCursorPositionInternal(TextEditUtils::positionAfterText(change.range.start, change.new_text));
     m_caret_.clearSelection();
-    edit_result.cursor_after = m_caret_.active;
-
-    if (record_undo) {
-      recordHistory(edit_result.changes, caret_before, m_caret_, true);
+    if (change.new_text.empty()) {
+      allows_merge = allows_merge && change.old_text.size() == 1 && change.old_text != "\n" && change.old_text != "\r";
     }
+    finishEdit(result, before, allows_merge);
+    return result;
+  }
 
-    ensureCursorVisible();
-    return edit_result;
+  void EditorCore::finishEdit(TextEditResult& result, const CaretState& before, bool allows_merge) {
+    result.cursor_before = before.active;
+    result.cursor_after = m_caret_.active;
+    if (result.contentChanged()) {
+      recordHistory(result.changes, before, m_caret_, allows_merge);
+    }
+    if (result.handled) ensureCursorVisible();
   }
 
 #pragma endregion

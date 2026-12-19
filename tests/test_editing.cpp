@@ -776,6 +776,47 @@ TEST_CASE("Undo groups consecutive typing and separates newlines and expired edi
   }
 }
 
+TEST_CASE("Redo restores the final caret or selection of a command", "[core][edit][undo]") {
+  EditHarness h("");
+  SECTION("Auto closing pair") {
+    h.editor.setAutoClosingPairs({{'(', ')'}});
+    REQUIRE(h.editor.insertText("(").handled);
+    REQUIRE(h.editor.insertText("x").handled);
+    REQUIRE(h.editor.undo().handled);
+    REQUIRE(h.doc->getU8Text() == "()");
+    REQUIRE(h.editor.undo().handled);
+    REQUIRE(h.doc->getU8Text().empty());
+    REQUIRE(h.editor.redo().handled);
+    CHECK(h.editor.getCursorPosition() == ce::TextPosition{0, 1});
+    REQUIRE(h.editor.redo().handled);
+    CHECK(h.doc->getU8Text() == "(x)");
+  }
+  SECTION("Snippet placeholder") {
+    REQUIRE(h.editor.insertSnippet("call(${1:arg})$0").handled);
+    REQUIRE(h.editor.undo().handled);
+    REQUIRE(h.editor.redo().handled);
+    CHECK(h.editor.getSelection() == ce::TextRange{{0, 5}, {0, 8}});
+    CHECK_FALSE(h.editor.isInLinkedEditing());
+  }
+}
+
+TEST_CASE("Explicit replacements and line breaks separate typing history", "[core][edit][undo]") {
+  EditHarness h("");
+  REQUIRE(h.editor.insertText("a").handled);
+  SECTION("Single character replacement") {
+    REQUIRE(h.editor.replaceText({{0, 1}, {0, 1}}, "b").handled);
+  }
+  SECTION("Enter") {
+    REQUIRE(h.pressKey(ce::KeyCode::ENTER).handled);
+  }
+  const auto intermediate = h.doc->getU8Text();
+  REQUIRE(h.editor.insertText("x").handled);
+  REQUIRE(h.editor.undo().handled);
+  CHECK(h.doc->getU8Text() == intermediate);
+  REQUIRE(h.editor.undo().handled);
+  CHECK(h.doc->getU8Text() == "a");
+}
+
 TEST_CASE("Consecutive deletions undo and redo in document order in either direction", "[core][edit][undo]") {
   const bool backspace = GENERATE(false, true);
   CAPTURE(backspace);

@@ -529,7 +529,7 @@ namespace huxerui::codeeditor {
            replacement.text});
     }
     auto staged_buffer_position = [&](size_t offset) {
-      return calcPositionAfterInsert(buffer.document_range.start, utf16Slice(staged_text, 0, offset));
+      return TextEditUtils::positionAfterText(buffer.document_range.start, utf16Slice(staged_text, 0, offset));
     };
     const size_t selection_anchor_after = static_cast<size_t>(final_step.selection_after.anchor_utf16);
     const size_t selection_active_after = static_cast<size_t>(final_step.selection_after.active_utf16);
@@ -953,7 +953,7 @@ namespace huxerui::codeeditor {
   CaretState EditorCore::transformCaretForChanges(const CaretState& caret, const Vector<TextChange>& changes) const {
     CaretState transformed = caret;
     for (auto it = changes.rbegin(); it != changes.rend(); ++it) {
-      const TextPosition new_end = calcPositionAfterInsert(it->range.start, it->new_text);
+      const TextPosition new_end = TextEditUtils::positionAfterText(it->range.start, it->new_text);
       const bool active_collapsed = it->range.start <= transformed.active && transformed.active <= it->range.end;
       transformed.anchor = TextEditUtils::transformPosition(
           it->range, new_end, transformed.anchor, TextEditUtils::PositionBias::BEFORE);
@@ -1065,8 +1065,8 @@ namespace huxerui::codeeditor {
           transaction.document_edits = std::move(edits);
           transaction.linked_editing_after = std::move(staged_session);
           const TabStopGroup* staged_group = transaction.linked_editing_after->currentGroup();
-          const TextPosition composition_start = calcPositionAfterInsert(staged_group->ranges[0].start, prefix);
-          const TextPosition composition_end = calcPositionAfterInsert(composition_start, text);
+          const TextPosition composition_start = TextEditUtils::positionAfterText(staged_group->ranges[0].start, prefix);
+          const TextPosition composition_end = TextEditUtils::positionAfterText(composition_start, text);
           state->current_range = {composition_start, composition_end};
           for (TextChange& secondary : state->linked_secondary_changes) {
             secondary.new_text = linked_text;
@@ -1093,7 +1093,7 @@ namespace huxerui::codeeditor {
       transaction.composition_edit_index = transaction.document_edits.size();
       transaction.document_edits.push_back({current_range, text});
     }
-    const TextPosition new_end = calcPositionAfterInsert(current_range.start, text);
+    const TextPosition new_end = TextEditUtils::positionAfterText(current_range.start, text);
     state->current_range = {current_range.start, new_end};
     transaction.update_composition = true;
     transaction.composition_after = std::move(state);
@@ -1460,7 +1460,7 @@ namespace huxerui::codeeditor {
           transaction.composition_text = final_text_raw;
           transaction.history_changes.push_back({state.current_range, old_text, final_text_raw});
         }
-        const TextPosition caret = calcPositionAfterInsert(state.current_range.start, final_text_raw);
+        const TextPosition caret = TextEditUtils::positionAfterText(state.current_range.start, final_text_raw);
         transaction.caret_after.setSelection({caret, caret});
         transaction.break_history_merge = true;
       }
@@ -1502,7 +1502,7 @@ namespace huxerui::codeeditor {
 
     if (replace_current_text) {
       const U8String& caret_text = has_net_change ? final_text_raw : state.text_change->old_text;
-      const TextPosition caret = calcPositionAfterInsert(state.current_range.start, caret_text);
+      const TextPosition caret = TextEditUtils::positionAfterText(state.current_range.start, caret_text);
       transaction.caret_after.setSelection({caret, caret});
     }
     transaction.update_composition = true;
@@ -1791,7 +1791,7 @@ namespace huxerui::codeeditor {
         if (inside && edit.range.isCollapsed()
             && (edit.range.start == current_range.start || edit.range.start == current_range.end)
             && composition_after.has_value()) {
-          const TextPosition inserted_end = calcPositionAfterInsert(edit.range.start, edit.new_text);
+          const TextPosition inserted_end = TextEditUtils::positionAfterText(edit.range.start, edit.new_text);
           inside = composition_after->start <= edit.range.start && inserted_end <= composition_after->end;
         }
         if (inside) {
@@ -1999,9 +1999,9 @@ namespace huxerui::codeeditor {
           }
           U8String prefix;
           StrUtil::convertUTF16ToUTF8(replacement_text.substr(0, prefix_length), prefix);
-          return calcPositionAfterInsert(staged_position, prefix);
+          return TextEditUtils::positionAfterText(staged_position, prefix);
         }
-        staged_position = calcPositionAfterInsert(staged_position, replacement->new_text);
+        staged_position = TextEditUtils::positionAfterText(staged_position, replacement->new_text);
         staged_offset += replacement_text.size();
         source_offset = old_end;
       }
@@ -2189,8 +2189,8 @@ namespace huxerui::codeeditor {
               transaction.history_changes.push_back({committed_range, old_text, command.text});
             }
           }
-          transaction.caret_after.setSelection({calcPositionAfterInsert(physical_range.start, command.text),
-                                                calcPositionAfterInsert(physical_range.start, command.text)});
+          transaction.caret_after.setSelection({TextEditUtils::positionAfterText(physical_range.start, command.text),
+                                                TextEditUtils::positionAfterText(physical_range.start, command.text)});
           transaction.break_history_merge = true;
         }
         break;
@@ -2269,9 +2269,9 @@ namespace huxerui::codeeditor {
           }
           const TextPosition start = transaction.composition_after->current_range.start;
           transaction.caret_after.anchor =
-              calcPositionAfterInsert(start, utf16Slice(updated_text, 0, std::min(anchor_offset, text.size())));
+              TextEditUtils::positionAfterText(start, utf16Slice(updated_text, 0, std::min(anchor_offset, text.size())));
           transaction.caret_after.active =
-              calcPositionAfterInsert(start, utf16Slice(updated_text, 0, std::min(active_offset, text.size())));
+              TextEditUtils::positionAfterText(start, utf16Slice(updated_text, 0, std::min(active_offset, text.size())));
           transaction.caret_after.active_affinity = CaretAffinity::DOWNSTREAM;
           transaction.break_history_merge = true;
           break;
