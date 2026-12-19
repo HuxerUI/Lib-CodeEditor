@@ -41,9 +41,9 @@ class KeyResolver {
   void setKeyMap(KeyMap key_map);
   ResolveResult resolve(const KeyChord& chord);
   bool isPending() const { return m_pending_; }
+  void cancelPending();
 
  private:
-  void cancelPending();
   int64_t m_pending_timeout_ms_;
   KeyMap m_key_map_;
   bool m_pending_{false};

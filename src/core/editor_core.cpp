@@ -104,6 +104,7 @@ namespace huxerui::codeeditor {
     cancelActiveComposition();
     cancelLinkedEditingInternal();
     closeImeSession();
+    m_key_resolver_.cancelPending();
     m_undo_manager_->clear();
     m_interaction_->resetForDocumentLoad();
     clearMatchedBrackets();
