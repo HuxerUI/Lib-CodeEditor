@@ -17,54 +17,31 @@ namespace huxerui::codeeditor {
              && left.range.end == right.range.start;
     }
 
-    bool hasAdjacentDeletions(const Vector<TextEdit>& descending_edits) {
-      return std::adjacent_find(descending_edits.rbegin(), descending_edits.rend(), areAdjacentDeletions<TextEdit>)
-             != descending_edits.rend();
+    bool followsCr(const CoreDocument& document, TextPosition pos) {
+      return pos.column == 0 && pos.line > 0 && document.getLineEnding(pos.line - 1) == LineEnding::CR;
     }
 
-    bool joinsCrlfAcrossEdits(const CoreDocument& document, const Vector<TextEdit>& edits) {
-      const auto follows_cr = [&](TextPosition pos) {
-        return pos.column == 0 && pos.line > 0 && document.getLineEnding(pos.line - 1) == LineEnding::CR;
-      };
-      const auto precedes_lf = [&](TextPosition pos) {
-        return document.getLineEnding(pos.line) == LineEnding::LF && pos.column == document.getLineColumns(pos.line);
-      };
-
-      // Edits run right to left. Adjacent deletions expose the already edited suffix.
-      const TextPosition* next_start = nullptr;
-      bool suffix_lf = false;
-      for (const auto& [range, text] : edits) {
-        if (text.empty() || text.ends_with('\r')) {
-          if (!next_start || range.end != *next_start) suffix_lf = precedes_lf(range.end);
-          if (suffix_lf && !text.empty()) return true;
-        }
-        if (!text.empty()) suffix_lf = text.starts_with('\n');
-        if (suffix_lf && follows_cr(range.start)) return true;
-        next_start = &range.start;
-      }
-
-      // Undo restores the original suffix while the prefix still contains the edits.
-      const TextPosition* previous_end = nullptr;
-      bool prefix_cr = false;
-      for (auto it = edits.rbegin(); it != edits.rend(); ++it) {
-        if (!it->new_text.empty()) {
-          prefix_cr = it->new_text.ends_with('\r');
-        } else {
-          if (!previous_end || it->range.start != *previous_end) prefix_cr = follows_cr(it->range.start);
-          // Undo restores the entire deletion run at once, so only its outer boundaries can join.
-          while (it + 1 != edits.rend() && areAdjacentDeletions(*it, *(it + 1))) ++it;
-        }
-        if (prefix_cr && precedes_lf(it->range.end)) return true;
-        previous_end = &it->range.end;
-      }
-      return false;
+    bool precedesLf(const CoreDocument& document, TextPosition pos) {
+      return document.getLineEnding(pos.line) == LineEnding::LF && pos.column == document.getLineColumns(pos.line);
     }
 
-    bool shouldRejectCrlfJoin(const CoreDocument& document, const Vector<TextEdit>& descending_edits,
-                              bool primary_is_snippet = false) {
-      // A new CRLF can invalidate snippet positions or the insertion point for a merged undo.
-      return (primary_is_snippet || hasAdjacentDeletions(descending_edits))
-             && joinsCrlfAcrossEdits(document, descending_edits);
+    // A logical position cannot address the middle of CRLF. Include the original terminator
+    // in a replacement so both directions have representable endpoints.
+    bool completeCrlfEdit(const CoreDocument& document, TextEdit& edit) {
+      auto& [range, text] = edit;
+      const bool joins_left = (text.empty() || text.front() == '\n') && followsCr(document, range.start);
+      const bool joins_right = (text.empty() ? joins_left : text.back() == '\r') && precedesLf(document, range.end);
+      if (text.empty() && !joins_right) return false;
+      if (joins_left) {
+        const size_t line = range.start.line - 1;
+        range.start = {line, document.getLineColumns(line)};
+        text.insert(text.begin(), '\r');
+      }
+      if (joins_right) {
+        range.end = {range.end.line + 1, 0};
+        text.push_back('\n');
+      }
+      return joins_left || joins_right;
     }
 
     uint32_t advanceVisualColumn(U16Char ch, uint32_t visual_col, uint32_t tab_size) {
@@ -949,7 +926,12 @@ namespace huxerui::codeeditor {
       }
     }
 
-    if (shouldRejectCrlfJoin(*m_document_, document_edits, primary_is_snippet)) {
+    if (!primary_is_snippet && pending.size() == 1) {
+      auto& edit = document_edits.front();
+      if (completeCrlfEdit(*m_document_, edit)) {
+        primary_cursor = calcPositionAfterInsert(edit.range.start, edit.new_text);
+      }
+    } else if (joinsCrlfAcrossEdits(document_edits)) {
       return finishAction(before, EditorActionSource::PROGRAMMATIC, false, std::move(edit_result));
     }
     cancelLinkedEditingInternal();
@@ -1202,7 +1184,9 @@ namespace huxerui::codeeditor {
     for (size_t index = matches.size(); index-- > 0;) {
       edits.push_back({matches[index].range, replacement_texts[index]});
     }
-    if (shouldRejectCrlfJoin(*m_document_, edits)) {
+    if (edits.size() == 1) {
+      completeCrlfEdit(*m_document_, edits.front());
+    } else if (joinsCrlfAcrossEdits(edits)) {
       return finishAction(before, EditorActionSource::SEARCH, resolution.handled, std::move(resolution));
     }
 
@@ -1211,7 +1195,7 @@ namespace huxerui::codeeditor {
     edit_result = applyEditBatch(edits);
     edit_result.cursor_before = caret_before.active;
     if (edit_result.contentChanged()) {
-      const TextPosition cursor_after = calcPositionAfterInsert(matches.front().range.start, replacement_texts.front());
+      const TextPosition cursor_after = calcPositionAfterInsert(edits.back().range.start, edits.back().new_text);
       setCursorPositionInternal(cursor_after);
       m_caret_.clearSelection();
       edit_result.cursor_after = m_caret_.active;
@@ -3203,11 +3187,12 @@ namespace huxerui::codeeditor {
       LinkedEditingSession staged_session = *m_linked_editing_session_;
       if (!staged_session.adjustRangesForEditBatch(plan, owners)) return result;
 
-      if (plan.size() > 1 && plan.front().new_text.empty()) {
+      if (plan.front().new_text.empty() || plan.front().new_text.starts_with('\n')
+          || plan.front().new_text.ends_with('\r')) {
         std::sort(plan.begin(), plan.end(), [](const TextEdit& lhs, const TextEdit& rhs) {
           return rhs.range.start < lhs.range.start;
         });
-        if (shouldRejectCrlfJoin(*m_document_, plan)) {
+        if (joinsCrlfAcrossEdits(plan)) {
           // Consume the command so it cannot fall back to deleting only the primary range.
           result.markHandled();
           return result;
@@ -3637,6 +3622,37 @@ namespace huxerui::codeeditor {
     return {new_line, new_col};
   }
 
+  bool EditorCore::joinsCrlfAcrossEdits(const Vector<TextEdit>& edits) const {
+    // Edits run right to left. Adjacent deletions expose the already edited suffix.
+    const TextPosition* next_start = nullptr;
+    bool suffix_lf = false;
+    for (const auto& [range, text] : edits) {
+      if (text.empty() || text.ends_with('\r')) {
+        if (!next_start || range.end != *next_start) suffix_lf = precedesLf(*m_document_, range.end);
+        if (suffix_lf && !text.empty()) return true;
+      }
+      if (!text.empty()) suffix_lf = text.starts_with('\n');
+      if (suffix_lf && followsCr(*m_document_, range.start)) return true;
+      next_start = &range.start;
+    }
+
+    // Undo restores the original suffix while the prefix still contains the edits.
+    const TextPosition* previous_end = nullptr;
+    bool prefix_cr = false;
+    for (auto it = edits.rbegin(); it != edits.rend(); ++it) {
+      if (!it->new_text.empty()) {
+        prefix_cr = it->new_text.ends_with('\r');
+      } else {
+        if (!previous_end || it->range.start != *previous_end) prefix_cr = followsCr(*m_document_, it->range.start);
+        // Undo restores the entire deletion run at once, so only its outer boundaries can join.
+        while (it + 1 != edits.rend() && areAdjacentDeletions(*it, *(it + 1))) ++it;
+      }
+      if (prefix_cr && precedesLf(*m_document_, it->range.end)) return true;
+      previous_end = &it->range.end;
+    }
+    return false;
+  }
+
   TextEditResult EditorCore::applyEditBatch(const Vector<TextEdit>& edits, bool update_fold_state) {
     TextEditResult result;
     if (m_document_ == nullptr || edits.empty()) return result;
@@ -3794,7 +3810,10 @@ namespace huxerui::codeeditor {
 
   TextEditResult EditorCore::applyEdit(const TextRange& range, const U8String& new_text, bool record_undo) {
     const CaretState caret_before = m_caret_;
-    TextEditResult edit_result = applyEditBatch({{{range.start, range.end}, new_text}});
+    Vector<TextEdit> edits;
+    edits.push_back({range, new_text});
+    completeCrlfEdit(*m_document_, edits.front());
+    TextEditResult edit_result = applyEditBatch(edits);
     if (!edit_result.contentChanged()) return edit_result;
 
     edit_result.cursor_before = caret_before.active;

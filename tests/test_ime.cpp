@@ -149,6 +149,21 @@ TEST_CASE("EditorCore IME session errors cover SESSION_MISMATCH, READ_ONLY, dupl
   REQUIRE(h.editor.getImeState(tu_session.session_id).result_code == ce::ImeResultCode::SESSION_MISMATCH);
 }
 
+TEST_CASE("IME rejects a composition boundary inside a new CRLF before changing text", "[core][ime][eol]") {
+  ImeHarness h("a\rb");
+  h.editor.setCursorPosition({1, 0});
+  const auto session = h.editor.beginImeSession(ce::ImeMutationModel::COMMAND);
+  ce::ImeCommand command;
+  command.kind = ce::ImeCommandKind::UPDATE_COMPOSITION;
+  command.text = "\n";
+  const auto result = h.editor.applyImeCommands({session.session_id, {command}});
+  CHECK(result.ime_state.result_code == ce::ImeResultCode::REJECTED);
+  CHECK(result.text_changes.empty());
+  CHECK_FALSE(h.editor.hasComposition());
+  CHECK_FALSE(h.editor.canUndo());
+  CHECK(h.doc->getU8Text() == "a\rb");
+}
+
 TEST_CASE("EditorCore IME COMMAND model covers composition sources, undo/edit settlement, and DELETE_SURROUNDING",
           "[core][ime][command]") {
   SECTION("COMMITTED vs EDITING sources during composition, cancel, external edit, and undo interruption") {

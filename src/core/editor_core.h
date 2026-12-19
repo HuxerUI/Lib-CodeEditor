@@ -865,6 +865,7 @@ namespace huxerui::codeeditor {
     void selectSearchMatch(size_t index);
     /// Calculate new cursor position after inserting UTF8 text
     TextPosition calcPositionAfterInsert(const TextPosition& start, const U8String& text) const;
+    bool joinsCrlfAcrossEdits(const Vector<TextEdit>& descending_edits) const;
     /// Apply normalized ranges in pre-edit coordinates. Never expand history or IME ranges to grapheme boundaries.
     TextEditResult applyEditBatch(const Vector<TextEdit>& edits, bool update_fold_state = true);
     /// Build and store one atomic history entry after the final caret is known.
@@ -903,7 +904,7 @@ namespace huxerui::codeeditor {
     const std::optional<CompositionState>& compositionState() const;
     CaretState transformCaretForChanges(const CaretState& caret, const Vector<TextChange>& changes) const;
     bool isDocumentRangeValid(const TextRange& range) const;
-    bool validateTransaction(const EditTransaction& transaction) const;
+    bool prepareTransaction(EditTransaction& transaction) const;
     void beginComposition(const TextRange& range, EditTransaction& transaction);
     void replaceCompositionText(const U8String& text, EditTransaction& transaction);
     bool stageLinkedEdit(const TextRange& range, const U8String& text, EditTransaction& transaction);

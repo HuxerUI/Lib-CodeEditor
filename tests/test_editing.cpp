@@ -705,6 +705,38 @@ TEST_CASE("Undo of an inserted line ending preserves the neighboring original te
   CHECK(h.doc->getU8Text() == "head\r\ntail\nend");
 }
 
+TEST_CASE("CRLF joins expose reversible logical ranges to text change consumers", "[core][edit][undo][eol]") {
+  EditHarness h("a\rX\nb");
+  ce::EditorActionResult result;
+  SECTION("Replace one range") {
+    result = h.editor.replaceText({{1, 0}, {1, 1}}, "\ncode\r");
+  }
+  SECTION("Apply one workspace edit") {
+    result = h.editor.applyTextEdits({{{{1, 0}, {1, 1}}, "\ncode\r"}});
+  }
+  SECTION("Replace the only search hit") {
+    REQUIRE(h.editor.search({.pattern = "X"}).handled);
+    result = h.editor.replaceAllSearchMatches("\ncode\r");
+  }
+  REQUIRE(result.text_changes.size() == 1);
+  CHECK(result.text_changes[0].range == ce::TextRange{{0, 1}, {2, 0}});
+  CHECK(result.text_changes[0].old_text == "\rX\n");
+  CHECK(result.text_changes[0].new_text == "\r\ncode\r\n");
+  CHECK(h.editor.getCursorPosition() == ce::TextPosition{2, 0});
+  REQUIRE(h.doc->getU8Text() == "a\r\ncode\r\nb");
+  REQUIRE(h.editor.undo().handled);
+  REQUIRE(h.doc->getU8Text() == "a\rX\nb");
+  CHECK(h.editor.redo().text_changes == result.text_changes);
+  CHECK(h.doc->getU8Text() == "a\r\ncode\r\nb");
+}
+
+TEST_CASE("A batch cannot silently invalidate another edit by joining CRLF", "[core][edit][undo][eol]") {
+  EditHarness h("a\rX\nb");
+  CHECK_FALSE(h.editor.applyTextEdits({{{{1, 0}, {1, 1}}, ""}, {{{2, 0}, {2, 1}}, "tail"}}).handled);
+  CHECK(h.doc->getU8Text() == "a\rX\nb");
+  CHECK_FALSE(h.editor.canUndo());
+}
+
 TEST_CASE("Undo groups consecutive typing and separates newlines and expired edits", "[core][edit][undo]") {
   SECTION("Typing and Enter") {
     EditHarness h("");

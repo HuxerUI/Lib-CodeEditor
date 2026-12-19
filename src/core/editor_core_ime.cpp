@@ -977,33 +977,23 @@ namespace huxerui::codeeditor {
            && isCodePointBoundaryInDocument(*m_document_, range.end);
   }
 
-  bool EditorCore::validateTransaction(const EditTransaction& transaction) const {
-    if (transaction.update_composition && !m_ime_session_.has_value()) {
-      return false;
+  bool EditorCore::prepareTransaction(EditTransaction& transaction) const {
+    if (transaction.update_composition && !m_ime_session_.has_value()) return false;
+
+    auto& edits = transaction.document_edits;
+    std::erase_if(edits, [](const TextEdit& edit) { return edit.range.isCollapsed() && edit.new_text.empty(); });
+    for (const TextEdit& edit : edits) {
+      if (!isDocumentRangeValid(edit.range)) return false;
     }
-    Vector<const TextEdit*> replacements;
-    replacements.reserve(transaction.document_edits.size());
-    for (const TextEdit& replacement : transaction.document_edits) {
-      if (replacement.range.isCollapsed() && replacement.new_text.empty()) {
-        continue;
-      }
-      if (!isDocumentRangeValid(replacement.range)) {
-        return false;
-      }
-      replacements.push_back(&replacement);
-    }
-    std::sort(replacements.begin(), replacements.end(), [](const TextEdit* lhs, const TextEdit* rhs) {
-      if (lhs->range.start != rhs->range.start) {
-        return lhs->range.start < rhs->range.start;
-      }
-      return lhs->range.end < rhs->range.end;
+    std::sort(edits.begin(), edits.end(), [](const TextEdit& lhs, const TextEdit& rhs) {
+      if (lhs.range.start != rhs.range.start) return rhs.range.start < lhs.range.start;
+      return rhs.range.end < lhs.range.end;
     });
-    for (size_t index = 1; index < replacements.size(); ++index) {
-      if (replacements[index - 1]->range.conflictsForBatchEdit(replacements[index]->range)) {
-        return false;
-      }
+    for (size_t i = 1; i < edits.size(); ++i) {
+      if (edits[i - 1].range.conflictsForBatchEdit(edits[i].range)) return false;
     }
-    return true;
+    // Composition and mirror ranges are already staged and cannot address a newly joined CRLF.
+    return !joinsCrlfAcrossEdits(edits);
   }
 
   void EditorCore::beginComposition(const TextRange& range, EditTransaction& transaction) {
@@ -1606,10 +1596,6 @@ namespace huxerui::codeeditor {
     }
     transaction.history_changes = std::move(normalized_changes);
 
-    if (!validateTransaction(transaction)) {
-      return result;
-    }
-
     result = applyEditBatch(transaction.document_edits);
 
     if (transaction.update_composition) {
@@ -1720,7 +1706,7 @@ namespace huxerui::codeeditor {
         settleComposition(composition_text, transaction, false);
         transaction.caret_after = caret_after;
       }
-      if (!validateTransaction(transaction)) {
+      if (!prepareTransaction(transaction)) {
         result.handled = false;
         return result;
       }
@@ -1916,7 +1902,7 @@ namespace huxerui::codeeditor {
       transaction.caret_after = caret_after;
     }
 
-    if (!validateTransaction(transaction)) {
+    if (!prepareTransaction(transaction)) {
       result.handled = false;
       return result;
     }
@@ -2424,7 +2410,7 @@ namespace huxerui::codeeditor {
       }
     }
 
-    if (!validateTransaction(transaction)) {
+    if (!prepareTransaction(transaction)) {
       result.handled = false;
       return result;
     }
@@ -2441,7 +2427,7 @@ namespace huxerui::codeeditor {
       transaction.caret_after = m_caret_;
       const U8String final_text = m_document_->getU8Text(composition->current_range);
       settleComposition(final_text, transaction, false);
-      result = commitTransaction(transaction);
+      if (prepareTransaction(transaction)) result = commitTransaction(transaction);
     }
     return result;
   }
@@ -2453,7 +2439,7 @@ namespace huxerui::codeeditor {
       transaction.caret_before = m_caret_;
       transaction.caret_after = m_caret_;
       cancelComposition(transaction);
-      result = commitTransaction(transaction);
+      if (prepareTransaction(transaction)) result = commitTransaction(transaction);
     }
     return result;
   }
