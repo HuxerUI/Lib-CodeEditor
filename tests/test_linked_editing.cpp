@@ -321,6 +321,34 @@ TEST_CASE("LinkedEditingSession navigation, highlights, and edit batch adjustmen
   }
 }
 
+TEST_CASE("Adjacent linked ranges are deleted and restored together", "[core][linked][undo][adjacent_delete]") {
+  CoreHarness h("aXXb");
+  REQUIRE(h.editor.startLinkedEditing({
+      ce::TabStopGroup{1, {{{0, 2}, {0, 3}}, {{0, 1}, {0, 2}}}, "X"},
+  }).handled);
+  REQUIRE(h.editor.backspace().handled);
+  REQUIRE(h.doc->getU8Text() == "ab");
+  REQUIRE(h.editor.undo().handled);
+  REQUIRE(h.doc->getU8Text() == "aXXb");
+  CHECK(h.editor.getSelection() == ce::TextRange{{0, 2}, {0, 3}});
+  REQUIRE(h.editor.redo().handled);
+  CHECK(h.doc->getU8Text() == "ab");
+}
+
+TEST_CASE("A CRLF join in linked deletion cannot fall back to deleting the primary range",
+          "[core][linked][undo][adjacent_delete]") {
+  CoreHarness h("a\rXX\nb");
+  REQUIRE(h.editor.startLinkedEditing({
+      ce::TabStopGroup{1, {{{1, 0}, {1, 1}}, {{1, 1}, {1, 2}}}, "X"},
+  }).handled);
+  const auto result = h.editor.backspace();
+  CHECK(result.text_changes.empty());
+  REQUIRE(h.doc->getU8Text() == "a\rXX\nb");
+  CHECK(h.editor.isInLinkedEditing());
+  CHECK(h.editor.getSelection() == ce::TextRange{{1, 0}, {1, 1}});
+  CHECK_FALSE(h.editor.canUndo());
+}
+
 TEST_CASE("EditorCore linked editing validation, navigation, multi-step edits, undo, pointer, and render effects",
           "[core][linked_editing][core]") {
   SECTION("startLinkedEditing validates groups, sorts indices, replaces active session, and respects read-only") {

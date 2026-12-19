@@ -1179,6 +1179,28 @@ TEST_CASE("Snippet completion accepts intact line endings and separated CR and L
   CHECK(editor.GetDocument()->GetText() == expanded);
 }
 
+TEST_CASE("Snippet completion undoes adjacent deletions together with the expansion",
+          "[ui][completion][snippet][undo][adjacent_delete]") {
+  const ce::EditorController editor;
+  const TestApplication app([&] { return ce::CodeEditor(editor, {.document = "obj.pr"}); });
+  UiTest ui(app.app);
+  ui.TapAt({80, 12});
+  REQUIRE(editor.SetCursorPosition({0, 6}));
+  REQUIRE(editor.ShowCompletionItems({{
+      .label = "print",
+      .insert_text_format = ce::InsertTextFormat::Snippet,
+      .text_edit = ce::TextEdit{{{0, 4}, {0, 6}}, "print(${1:obj})$0"},
+      .additional_text_edits = {{{{0, 3}, {0, 4}}, ""}, {{{0, 0}, {0, 3}}, ""}},
+  }}));
+  ui.PressKey(Key::Enter);
+  REQUIRE(editor.GetDocument()->GetText() == "print(obj)");
+  CHECK(editor.GetSelectedText() == "obj");
+  REQUIRE(editor.Undo());
+  REQUIRE(editor.GetDocument()->GetText() == "obj.pr");
+  REQUIRE(editor.Redo());
+  CHECK(editor.GetDocument()->GetText() == "print(obj)");
+}
+
 TEST_CASE("Adjacent snippet edits can keep CR and LF separated during both apply and undo",
           "[ui][completion][snippet][undo]") {
   const ce::EditorController editor;

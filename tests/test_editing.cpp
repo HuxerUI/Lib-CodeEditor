@@ -340,6 +340,112 @@ TEST_CASE("Unordered multiline edits keep the caret at the end of the primary re
   CHECK_FALSE(h.editor.canRedo());
 }
 
+TEST_CASE("Undo restores adjacent deletions in source order without combining redo edits", "[core][undo][adjacent_delete]") {
+  EditHarness h("abcd");
+  const ce::TextRange selection{{0, 1}, {0, 3}};
+  REQUIRE(h.editor.setSelection(selection).handled);
+  const auto edit = h.editor.applyTextEdits({
+      {{{0, 2}, {0, 3}}, ""},
+      {{{0, 1}, {0, 2}}, ""},
+  });
+  REQUIRE(edit.handled);
+  REQUIRE(edit.text_changes.size() == 2);
+  REQUIRE(h.doc->getU8Text() == "ad");
+  CHECK(h.editor.getCursorPosition() == ce::TextPosition{0, 1});
+  for (int cycle = 0; cycle < 2; ++cycle) {
+    const auto undo = h.editor.undo();
+    REQUIRE(undo.handled);
+    CHECK(undo.text_changes == std::vector<ce::TextChange>{{{{0, 1}, {0, 1}}, "", "bc"}});
+    REQUIRE(h.doc->getU8Text() == "abcd");
+    CHECK(h.editor.getSelection() == selection);
+    CHECK_FALSE(h.editor.canUndo());
+    const auto redo = h.editor.redo();
+    REQUIRE(redo.handled);
+    CHECK(redo.text_changes == edit.text_changes);
+    REQUIRE(h.doc->getU8Text() == "ad");
+    CHECK_FALSE(h.editor.hasSelection());
+    CHECK(h.editor.getCursorPosition() == ce::TextPosition{0, 1});
+    CHECK_FALSE(h.editor.canRedo());
+  }
+}
+
+TEST_CASE("An unordered chain of deletions spans Unicode text and a complete CRLF", "[core][undo][adjacent_delete]") {
+  const std::string removed = std::string(kSmile.cluster) + "\r\n\xE4\xB8\xAD";
+  EditHarness h("pre" + removed + "post");
+  REQUIRE(h.editor.applyTextEdits({
+      {{{0, 5}, {1, 0}}, ""},
+      {{{1, 0}, {1, 1}}, ""},
+      {{{0, 3}, {0, 5}}, ""},
+  }).handled);
+  REQUIRE(h.doc->getU8Text() == "prepost");
+  const auto undo = h.editor.undo();
+  REQUIRE(undo.handled);
+  CHECK(undo.text_changes == std::vector<ce::TextChange>{{{{0, 3}, {0, 3}}, "", removed}});
+  REQUIRE(h.doc->getU8Text() == "pre" + removed + "post");
+  CHECK(h.doc->verifyInvariants());
+  REQUIRE(h.editor.redo().handled);
+  CHECK(h.doc->getU8Text() == "prepost");
+}
+
+TEST_CASE("Insertions and replacements separate deletion runs in history", "[core][undo][adjacent_delete]") {
+  EditHarness h("abcdefg");
+  REQUIRE(h.editor.applyTextEdits({
+      {{{0, 3}, {0, 4}}, "MID"},
+      {{{0, 0}, {0, 1}}, ""},
+      {{{0, 1}, {0, 2}}, ""},
+      {{{0, 2}, {0, 2}}, "X"},
+      {{{0, 2}, {0, 3}}, ""},
+      {{{0, 5}, {0, 6}}, ""},
+      {{{0, 6}, {0, 7}}, ""},
+  }).handled);
+  REQUIRE(h.doc->getU8Text() == "XMIDe");
+  REQUIRE(h.editor.undo().handled);
+  REQUIRE(h.doc->getU8Text() == "abcdefg");
+  REQUIRE(h.editor.redo().handled);
+  CHECK(h.doc->getU8Text() == "XMIDe");
+}
+
+TEST_CASE("Undo restores the text separating CR and LF together with the deleted LF", "[core][undo][adjacent_delete]") {
+  EditHarness h("a-\nb");
+  REQUIRE(h.editor.applyTextEdits({
+      {{{0, 0}, {0, 1}}, "\r"},
+      {{{0, 1}, {0, 2}}, ""},
+      {{{0, 2}, {1, 0}}, ""},
+  }).handled);
+  REQUIRE(h.doc->getU8Text() == "\rb");
+  REQUIRE(h.editor.undo().handled);
+  REQUIRE(h.doc->getU8Text() == "a-\nb");
+  REQUIRE(h.editor.redo().handled);
+  CHECK(h.doc->getU8Text() == "\rb");
+}
+
+TEST_CASE("Unsafe CRLF joins reject the entire batch before it changes history", "[core][undo][adjacent_delete]") {
+  const bool joins_on_undo = GENERATE(false, true);
+  const std::string original = joins_on_undo ? "a--\nb" : "a\r--\nb";
+  EditHarness h(original);
+  REQUIRE(h.editor.insertText("prefix").handled);
+  REQUIRE(h.editor.undo().handled);
+  const ce::TextRange selection{{0, 0}, {0, 1}};
+  REQUIRE(h.editor.setSelection(selection).handled);
+  const auto result = joins_on_undo ? h.editor.applyTextEdits({
+      {{{0, 0}, {0, 1}}, "\r"},
+      {{{0, 1}, {0, 2}}, ""},
+      {{{0, 2}, {0, 3}}, ""},
+      {{{0, 3}, {1, 0}}, "X"},
+  }) : h.editor.applyTextEdits({
+      {{{0, 0}, {0, 1}}, "A"},
+      {{{1, 0}, {1, 1}}, ""},
+      {{{1, 1}, {1, 2}}, ""},
+  });
+  CHECK_FALSE(result.handled);
+  CHECK(result.text_changes.empty());
+  REQUIRE(h.doc->getU8Text() == original);
+  CHECK(h.editor.getSelection() == selection);
+  CHECK_FALSE(h.editor.canUndo());
+  REQUIRE(h.editor.redo().handled);
+  CHECK(h.doc->getU8Text() == "prefix" + original);
+}
+
 TEST_CASE("A longer primary replacement keeps its caret before a later same-line edit", "[core][edit]") {
   EditHarness h("let x = old;");
   REQUIRE(h.editor.applyTextEdits({
@@ -641,6 +747,34 @@ TEST_CASE("Replace All uses UTF-16 ranges across CRLF lines and undoes in one ac
   REQUIRE(h.editor.undo().handled);
   REQUIRE(h.doc->getU8Text() == original);
   REQUIRE_FALSE(h.editor.canUndo());
+}
+
+TEST_CASE("Replace All can remove adjacent matches in separate runs", "[core][search][undo][adjacent_delete]") {
+  const std::string original = "--a\r\n---\nb--";
+  EditHarness h(original);
+  REQUIRE(h.editor.search({.pattern = "-"}).handled);
+  REQUIRE(h.editor.getSearchState().match_count == 7);
+  REQUIRE(h.editor.replaceAllSearchMatches("").handled);
+  REQUIRE(h.doc->getU8Text() == "a\r\n\nb");
+  const auto undo = h.editor.undo();
+  REQUIRE(undo.handled);
+  CHECK(undo.text_changes.size() == 3);
+  REQUIRE(h.doc->getU8Text() == original);
+  CHECK_FALSE(h.editor.canUndo());
+  REQUIRE(h.editor.redo().handled);
+  CHECK(h.doc->getU8Text() == "a\r\n\nb");
+}
+
+TEST_CASE("Replace All preserves the search when adjacent deletions would join CR and LF",
+          "[core][search][undo][adjacent_delete]") {
+  EditHarness h("a\r--\nb-");
+  REQUIRE(h.editor.search({.pattern = "-"}).handled);
+  REQUIRE(h.editor.getSearchState().match_count == 3);
+  CHECK_FALSE(h.editor.replaceAllSearchMatches("").handled);
+  CHECK(h.doc->getU8Text() == "a\r--\nb-");
+  CHECK(h.editor.getSearchState().match_count == 3);
+  CHECK_FALSE(h.editor.canUndo());
+  CHECK_FALSE(h.editor.canRedo());
 }
 
 TEST_CASE("Read-only search allows navigation but rejects replacements without changing history", "[core][search]") {

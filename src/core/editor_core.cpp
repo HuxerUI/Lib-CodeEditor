@@ -11,6 +11,17 @@
 
 namespace huxerui::codeeditor {
   namespace {
+    template <typename Edit>
+    bool areAdjacentDeletions(const Edit& left, const Edit& right) {
+      return left.new_text.empty() && right.new_text.empty() && !left.range.isCollapsed() && !right.range.isCollapsed()
+             && left.range.end == right.range.start;
+    }
+
+    bool hasAdjacentDeletions(const Vector<TextEdit>& descending_edits) {
+      return std::adjacent_find(descending_edits.rbegin(), descending_edits.rend(), areAdjacentDeletions<TextEdit>)
+             != descending_edits.rend();
+    }
+
     bool joinsCrlfAcrossEdits(const CoreDocument& document, const Vector<TextEdit>& edits) {
       const auto follows_cr = [&](TextPosition pos) {
         return pos.column == 0 && pos.line > 0 && document.getLineEnding(pos.line - 1) == LineEnding::CR;
@@ -38,13 +49,22 @@ namespace huxerui::codeeditor {
       for (auto it = edits.rbegin(); it != edits.rend(); ++it) {
         if (!it->new_text.empty()) {
           prefix_cr = it->new_text.ends_with('\r');
-        } else if (!previous_end || it->range.start != *previous_end) {
-          prefix_cr = follows_cr(it->range.start);
+        } else {
+          if (!previous_end || it->range.start != *previous_end) prefix_cr = follows_cr(it->range.start);
+          // Undo restores the entire deletion run at once, so only its outer boundaries can join.
+          while (it + 1 != edits.rend() && areAdjacentDeletions(*it, *(it + 1))) ++it;
         }
         if (prefix_cr && precedes_lf(it->range.end)) return true;
         previous_end = &it->range.end;
       }
       return false;
+    }
+
+    bool shouldRejectCrlfJoin(const CoreDocument& document, const Vector<TextEdit>& descending_edits,
+                              bool primary_is_snippet = false) {
+      // A new CRLF can invalidate snippet positions or the insertion point for a merged undo.
+      return (primary_is_snippet || hasAdjacentDeletions(descending_edits))
+             && joinsCrlfAcrossEdits(document, descending_edits);
     }
 
     uint32_t advanceVisualColumn(U16Char ch, uint32_t visual_col, uint32_t tab_size) {
@@ -929,7 +949,7 @@ namespace huxerui::codeeditor {
       }
     }
 
-    if (primary_is_snippet && joinsCrlfAcrossEdits(*m_document_, document_edits)) {
+    if (shouldRejectCrlfJoin(*m_document_, document_edits, primary_is_snippet)) {
       return finishAction(before, EditorActionSource::PROGRAMMATIC, false, std::move(edit_result));
     }
     cancelLinkedEditingInternal();
@@ -1179,8 +1199,11 @@ namespace huxerui::codeeditor {
 
     Vector<TextEdit> edits;
     edits.reserve(matches.size());
-    for (size_t index = 0; index < matches.size(); ++index) {
+    for (size_t index = matches.size(); index-- > 0;) {
       edits.push_back({matches[index].range, replacement_texts[index]});
+    }
+    if (shouldRejectCrlfJoin(*m_document_, edits)) {
+      return finishAction(before, EditorActionSource::SEARCH, resolution.handled, std::move(resolution));
     }
 
     const CaretState caret_before = m_caret_;
@@ -3189,6 +3212,17 @@ namespace huxerui::codeeditor {
       LinkedEditingSession staged_session = *m_linked_editing_session_;
       if (!staged_session.adjustRangesForEditBatch(plan, owners)) return result;
 
+      if (plan.size() > 1 && plan.front().new_text.empty()) {
+        std::sort(plan.begin(), plan.end(), [](const TextEdit& lhs, const TextEdit& rhs) {
+          return rhs.range.start < lhs.range.start;
+        });
+        if (shouldRejectCrlfJoin(*m_document_, plan)) {
+          // Consume the command so it cannot fall back to deleting only the primary range.
+          result.markHandled();
+          return result;
+        }
+      }
+
       result = applyEditBatch(plan);
       if (!result.contentChanged()) return {};
       *m_linked_editing_session_ = std::move(staged_session);
@@ -3728,14 +3762,14 @@ namespace huxerui::codeeditor {
     HistoryEntry entry;
     entry.redo_replacements.reserve(changes.size());
     entry.undo_replacements.reserve(changes.size());
-    bool has_previous_change = false;
-    TextPosition previous_source_end;
+    const TextChange* previous = nullptr;
     TextPosition previous_target_end;
 
     for (const TextChange* change_ptr : ordered_changes) {
       const TextChange& change = *change_ptr;
       TextRange current_range = change.range;
-      if (has_previous_change) {
+      if (previous) {
+        const TextPosition& previous_source_end = previous->range.end;
         const auto transform_after_previous = [&](const TextPosition& position) {
           if (position.line == previous_source_end.line) {
             return TextPosition{previous_target_end.line,
@@ -3749,9 +3783,14 @@ namespace huxerui::codeeditor {
 
       const TextPosition current_new_end = calcPositionAfterInsert(current_range.start, change.new_text);
       entry.redo_replacements.push_back({change.range, change.new_text});
-      entry.undo_replacements.push_back({{current_range.start, current_new_end}, change.old_text});
-      has_previous_change = true;
-      previous_source_end = change.range.end;
+      const TextRange undo_range{current_range.start, current_new_end};
+      // Consecutive deletions collapse to one insertion point. Restore their text in source order.
+      if (previous && areAdjacentDeletions(*previous, change) && entry.undo_replacements.back().range == undo_range) {
+        entry.undo_replacements.back().new_text += change.old_text;
+      } else {
+        entry.undo_replacements.push_back({undo_range, change.old_text});
+      }
+      previous = change_ptr;
       previous_target_end = current_new_end;
     }
 
