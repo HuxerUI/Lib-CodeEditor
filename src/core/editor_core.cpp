@@ -1755,12 +1755,15 @@ namespace huxerui::codeeditor {
     const ActionSnapshot before = captureActionSnapshot();
     if (m_document_ == nullptr) return finishAction(before, EditorActionSource::PROGRAMMATIC, false);
 
+    line = std::min(line, m_document_->getLineCount() - 1);
+    const TextPosition target{line, column};
+    const bool unfolded = unfoldRange({target, target}, false);
     scrollToLine(line, ScrollBehavior::GOTO_CENTER);
     m_caret_.clearSelection();
-    setCursorPositionInternal({line, static_cast<uint32_t>(column)});
+    setCursorPositionInternal(target);
     ensureCursorVisible();
     LOGD("EditorCore::gotoLine, line = %zu, column = %zu, cursor = %s", line, column, m_caret_.active.dump().c_str());
-    return finishAction(before, EditorActionSource::PROGRAMMATIC, true);
+    return finishAction(before, EditorActionSource::PROGRAMMATIC, true, {}, unfolded, unfolded);
   }
 
   EditorActionResult EditorCore::ensureCursorVisible() {
@@ -3200,7 +3203,6 @@ namespace huxerui::codeeditor {
           }
         }
       }
-      m_caret_.active.column = clampColumnSafe(m_caret_.active.line, m_caret_.active.column);
     }
     // A collapsed caret has no independent anchor; moving it must move both endpoints.
     if (!had_selection) {
@@ -3232,7 +3234,7 @@ namespace huxerui::codeeditor {
   void EditorCore::restoreCaretState(const CaretState& caret) {
     CaretState restored = caret;
     restored.anchor = clampDocumentPosition(restored.anchor, false, false);
-    restored.active = clampDocumentPosition(restored.active, false, false);
+    restored.active = caret.hasSelection() ? clampDocumentPosition(caret.active, false, false) : restored.anchor;
     m_caret_ = restored;
     m_has_preferred_cursor_x_ = false;
   }
@@ -3452,7 +3454,8 @@ namespace huxerui::codeeditor {
     m_search_state_.current_index = static_cast<int32_t>(index);
     m_search_state_.has_current_match = true;
     m_search_state_.current_range = m_search_matches_[index].range;
-    setSelectionInternal(m_search_matches_[index].range);
+    unfoldRange(m_search_state_.current_range, false);
+    setSelectionInternal(m_search_state_.current_range);
     ensureCursorVisible();
     publishSearchState(m_search_state_);
   }
@@ -3529,7 +3532,7 @@ namespace huxerui::codeeditor {
       }
 
       if (update_fold_state && !item.keep_fold_collapsed) {
-        autoUnfoldForEdit(safe_range);
+        unfoldRange(safe_range, true);
       }
       pending.push_back(std::move(item));
     }
@@ -3712,11 +3715,11 @@ namespace huxerui::codeeditor {
     normalizeScrollState();
   }
 
-  void EditorCore::autoUnfoldForEdit(const TextRange& range) {
-    if (m_document_ == nullptr) return;
-    if (m_document_->getDecorations().unfoldRegionsOverlapping(range.start.line, range.end.line)) {
-      syncFoldState();
-    }
+  bool EditorCore::unfoldRange(const TextRange& range, bool include_headers) {
+    auto& decorations = m_document_->getDecorations();
+    if (!decorations.unfoldRegionsOverlapping(range.start.line, range.end.line, include_headers)) return false;
+    syncFoldState();
+    return true;
   }
 
   void EditorCore::placeCursorAt(const PointF& screen_point) {

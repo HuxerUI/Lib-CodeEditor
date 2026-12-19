@@ -41,6 +41,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -1607,10 +1608,14 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     if (!result.text_changes.empty()) {
       events_.Emit<EditorEvents::TextChanged>(TextChangedEvent{result.text_changes, result.text_change_kind, result.source});
     }
-    if (result.cursor_changed) events_.Emit<EditorEvents::CursorChanged>(CursorChangedEvent{result.cursor_after});
+    // A text or cursor listener can synchronously issue another editor command.
+    if (result.cursor_changed && result.cursor_after == core_->getCursorPosition()) {
+      events_.Emit<EditorEvents::CursorChanged>(CursorChangedEvent{result.cursor_after});
+    }
     const auto selection = result.has_selection_after ? std::optional<TextRange>(result.selection_after) : std::nullopt;
-    if (result.selection_changed) {
-      events_.Emit<EditorEvents::SelectionChanged>(SelectionChangedEvent{result.has_selection_after, selection, result.cursor_after});
+    if (result.selection_changed && selection == Selection()) {
+      events_.Emit<EditorEvents::SelectionChanged>(SelectionChangedEvent{result.has_selection_after, selection,
+                                                                        core_->getCursorPosition()});
     }
     if (result.scroll_changed && !suppress_scroll_event_) {
       events_.Emit<EditorEvents::ScrollChanged>(ScrollChangedEvent{result.scroll_x_after, result.scroll_y_after});
@@ -1893,8 +1898,18 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
       const auto& right = rhs.sort_key.empty() ? rhs.label : rhs.sort_key;
       return left < right;
     });
+    std::size_t selected = 0;
+    if (completion_.user_selected && completion_.items) {
+      const auto key = [](const CompletionItem& item) {
+        return std::tie(item.label, item.detail, item.kind, item.sort_key, item.filter_text, item.insert_text,
+                        item.insert_text_format, item.text_edit, item.additional_text_edits);
+      };
+      const auto previous = key((*completion_.items)[completion_.selected]);
+      const auto match = std::find_if(items.begin(), items.end(), [&](const auto& item) { return key(item) == previous; });
+      if (match != items.end()) selected = static_cast<std::size_t>(match - items.begin());
+    }
     completion_.items = items.empty() ? nullptr : std::make_shared<const std::vector<CompletionItem>>(std::move(items));
-    completion_.selected = 0;
+    completion_.selected = selected;
     InvalidateCompletionPopup();
   }
 
@@ -2673,6 +2688,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     const auto current = completion_.selected;
     if ((delta < 0 && current == 0) || (delta > 0 && current == last)) return;
     completion_.selected = delta < 0 ? current - 1 : current + 1;
+    completion_.user_selected = true;
     InvalidateCompletionPopup();
   }
 
@@ -2833,6 +2849,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     std::size_t pending = 0;
     std::shared_ptr<const std::vector<CompletionItem>> items;
     std::size_t selected = 0;
+    bool user_selected = false;
   };
   struct CompletionPresentation {
     LayerId layer;

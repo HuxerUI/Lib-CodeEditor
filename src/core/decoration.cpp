@@ -1114,7 +1114,7 @@ namespace huxerui::codeeditor {
     return false;
   }
 
-  bool Decorations::unfoldRegionsOverlapping(size_t start_line, size_t end_line) {
+  bool Decorations::unfoldRegionsOverlapping(size_t start_line, size_t end_line, bool include_headers) {
     if (m_fold_regions_.empty() || m_collapsed_intervals_.empty()) {
       return false;
     }
@@ -1128,6 +1128,8 @@ namespace huxerui::codeeditor {
         break;
       }
       FoldRegion& fr = m_fold_regions_[idx];
+      // Navigation to a header only needs its ancestors to be visible.
+      if (!include_headers && fr.start_line == end_line) continue;
       if (fr.collapsed && start_line <= fr.end_line && end_line >= fr.start_line) {
         fr.collapsed = false;
         unfolded = true;

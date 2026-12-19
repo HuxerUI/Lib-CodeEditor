@@ -887,8 +887,8 @@ namespace huxerui::codeeditor {
     /// Sync fold visibility state in Decorations to TextLayout's LineHeightTree.
     void syncFoldState();
 
-    /// Auto unfold when edit range overlaps folded region
-    void autoUnfoldForEdit(const TextRange& range);
+    /// Edits can open a fold at its header. Navigation only reveals hidden lines.
+    bool unfoldRange(const TextRange& range, bool include_headers);
     /// Place cursor by screen coordinates
     void placeCursorAt(const PointF& screen_point);
     /// Select word at screen coordinates

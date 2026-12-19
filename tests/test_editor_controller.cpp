@@ -457,6 +457,25 @@ TEST_CASE("A text change handler can apply a follow-up edit without publishing a
   CHECK(cursors.back() == editor.GetCursorPosition());
 }
 
+TEST_CASE("A selection made inside TextChanged supersedes the previous selection event", "[ui][events]") {
+  const ce::EditorController editor;
+  std::vector<ce::SelectionChangedEvent> events;
+  const ce::TextRange next{{0, 1}, {0, 3}};
+  const TestApplication app([&] {
+    return ce::CodeEditor(editor, {.document = "abc"})
+        .On<ce::EditorEvents::TextChanged>([&](const auto&) { editor.SetSelection(next); })
+        .On<ce::EditorEvents::SelectionChanged>([&](const auto& event) { events.push_back(event); });
+  });
+  UiTest ui(app.app);
+  ui.Pump();
+  REQUIRE(editor.SelectAll());
+  events.clear();
+  REQUIRE(editor.InsertText("xyz"));
+  REQUIRE(events.size() == 1);
+  CHECK(events.back().selection == next);
+  CHECK(editor.GetSelection() == next);
+}
+
 TEST_CASE("CodeEditor dispatches one atomic IME batch with UTF-16 offsets") {
   const ce::EditorController editor;
   std::vector<ce::TextChangedEvent> changes;
@@ -1245,6 +1264,30 @@ TEST_CASE("A late provider in the same request keeps the user's highlighted cand
   CHECK(editor.GetDocument()->GetText() == "obj.size");
   REQUIRE(editor.Undo());
   CHECK(editor.GetDocument()->GetText() == "obj.");
+}
+
+TEST_CASE("A manually selected completion survives a different overload with the same label", "[ui][completion]") {
+  const ce::EditorController editor;
+  const auto first = std::make_shared<PendingCompletionSource>();
+  const auto second = std::make_shared<PendingCompletionSource>();
+  const TestApplication app([&] {
+    return ce::CodeEditor(editor, {.document = "", .completion_providers = {first, second}});
+  });
+  UiTest ui(app.app);
+  ui.TapAt({80, 12});
+  REQUIRE(editor.SetCompletionItemRenderer([](const ce::CompletionItem& item, bool selected) {
+    return Text((selected ? "> " : "") + item.insert_text.value_or(item.label));
+  }));
+  REQUIRE(editor.TriggerCompletion());
+  ui.PumpUntil([&] { return first->requests.size() == 1 && second->requests.size() == 1; });
+  second->requests[0].reply.Complete({.items = {{.label = "add", .insert_text = "add(x)"}, {.label = "get"}}});
+  ui.PumpUntil([&] { return ui.Find(UiSelector::Text("> add(x)")).Exists(); });
+  ui.PressKey(Key::ArrowDown);
+  ui.PressKey(Key::ArrowUp);
+  first->requests[0].reply.Complete({.items = {{.label = "add", .insert_text = "add(x, y)"}}});
+  ui.PumpUntil([&] { return ui.Find(UiSelector::Text("add(x, y)")).Exists(); });
+  ui.PressKey(Key::Tab);
+  CHECK(editor.GetDocument()->GetText() == "add(x)");
 }
 
 TEST_CASE("Tied completion sort keys follow provider order regardless of response order", "[ui][ide][completion]") {

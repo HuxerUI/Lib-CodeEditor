@@ -175,7 +175,7 @@ class Decorations {
 
   bool toggleFoldAt(size_t line);
 
-  bool unfoldRegionsOverlapping(size_t start_line, size_t end_line);
+  bool unfoldRegionsOverlapping(size_t start_line, size_t end_line, bool include_headers = true);
 
   void foldAll();
 

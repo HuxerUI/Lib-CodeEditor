@@ -2024,6 +2024,30 @@ TEST_CASE("Go to definition reveals a nested target without opening unrelated fo
   CHECK_FALSE(h.editor.canUndo());
 }
 
+TEST_CASE("A clamped jump reveals the final line and respects its UTF-16 length", "[core][fold][navigation]") {
+  EditHarness h("start\n  inner\nend");
+  REQUIRE(h.editor.setFoldRegions({{0, 2}}).handled);
+  REQUIRE(h.editor.foldAt(0).handled);
+  REQUIRE(h.editor.gotoPosition(999, 999).handled);
+  CHECK(h.editor.getCursorPosition() == ce::TextPosition{2, 3});
+  CHECK(h.editor.isLineVisible(2));
+  CHECK_FALSE(h.editor.canUndo());
+}
+
+TEST_CASE("Navigating to a folded header preserves its own collapse state", "[core][fold][navigation]") {
+  FoldedCode h;
+  SECTION("Go to inner header") {
+    REQUIRE(h.editor.gotoPosition(1, 2).handled);
+  }
+  SECTION("Search for inner header") {
+    REQUIRE(h.editor.search({.pattern = "if"}).handled);
+    REQUIRE(h.editor.findNextSearchMatch().handled);
+  }
+  CHECK(h.editor.isLineVisible(1));
+  CHECK_FALSE(h.editor.isLineVisible(2));
+  CHECK_FALSE(h.editor.isLineVisible(6));
+}
+
 TEST_CASE("Searching inside nested folds reveals the selected occurrence", "[core][ide][fold][search]") {
   FoldedCode h;
   REQUIRE(h.editor.search({.pattern = "target"}).handled);
