@@ -1929,18 +1929,13 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     const auto caret = core_->getCursorPosition();
     TextEdit primary = item.text_edit ? std::move(*item.text_edit) :
         TextEdit{{caret, caret}, item.insert_text.value_or(item.label)};
-    if (item.insert_text_format == InsertTextFormat::Snippet) {
-      auto snippet = std::exchange(primary.new_text, {});
-      if (!primary.range.isCollapsed() || !item.additional_text_edits.empty()) {
-        item.additional_text_edits.insert(item.additional_text_edits.begin(), std::move(primary));
-        if (!Dispatch(core_->applyTextEdits(std::move(item.additional_text_edits)))) return false;
-      } else if (primary.range.start != caret) {
-        Dispatch(core_->setCursorPosition(primary.range.start));
-      }
-      return Dispatch(core_->insertSnippet(snippet));
+    const bool snippet = item.insert_text_format == InsertTextFormat::Snippet;
+    if (snippet && primary.range.isCollapsed() && primary.range.start == caret && item.additional_text_edits.empty()) {
+      if (primary.new_text.empty()) return false;
+      if (core_->hasSelection()) primary.range = core_->getSelection();
     }
     item.additional_text_edits.insert(item.additional_text_edits.begin(), std::move(primary));
-    return Dispatch(core_->applyTextEdits(std::move(item.additional_text_edits)));
+    return Dispatch(core_->applyTextEdits(std::move(item.additional_text_edits), snippet));
   }
 
   bool ApplyNewLine() {

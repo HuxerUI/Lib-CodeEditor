@@ -242,8 +242,9 @@ namespace huxerui::codeeditor {
 
     /// Apply multiple text edits as one undoable operation
     /// @param edits Text edits using the original document coordinates. The first edit is the primary edit.
+    /// @param primary_is_snippet Expand only the primary edit and activate its tab stops after the batch.
     /// @return Exact change info
-    EditorActionResult applyTextEdits(Vector<TextEdit>&& edits);
+    EditorActionResult applyTextEdits(Vector<TextEdit>&& edits, bool primary_is_snippet = false);
 
     /// Delete selection; if no selection, delete one char before cursor (Backspace behavior)
     /// @return Exact change info

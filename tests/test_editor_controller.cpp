@@ -935,6 +935,8 @@ TEST_CASE("Only incomplete empty results retrigger completion with the updated w
 }
 
 TEST_CASE("A completion with conflicting additional edits rejects the entire batch", "[ui][completion]") {
+  const bool snippet = GENERATE(false, true);
+  CAPTURE(snippet);
   const ce::EditorController editor;
   unsigned events = 0;
   const TestApplication app([&] {
@@ -946,7 +948,8 @@ TEST_CASE("A completion with conflicting additional edits rejects the entire bat
   REQUIRE(editor.SetCursorPosition({1, 4}));
   REQUIRE(editor.ShowCompletionItems({{
       .label = "conflict",
-      .text_edit = ce::TextEdit{{{1, 0}, {1, 4}}, "value"},
+      .insert_text_format = snippet ? ce::InsertTextFormat::Snippet : ce::InsertTextFormat::PlainText,
+      .text_edit = ce::TextEdit{{{1, 0}, {1, 4}}, snippet ? "fn(${1:value})$0" : "value"},
       .additional_text_edits = {{{{0, 0}, {0, 0}}, "import\n"}, {{{1, 2}, {1, 6}}, "overlap"}},
   }}));
   ui.PumpUntil([&] { return ui.Find(UiSelector::Text("conflict")).Exists(); });
@@ -954,6 +957,7 @@ TEST_CASE("A completion with conflicting additional edits rejects the entire bat
   CHECK_FALSE(ui.Find(UiSelector::Text("conflict")).Exists());
   CHECK(editor.GetDocument()->GetText() == "head\nword tail");
   CHECK(editor.GetCursorPosition() == ce::TextPosition{1, 4});
+  CHECK_FALSE(editor.IsInLinkedEditing());
   CHECK(events == 0);
   CHECK_FALSE(editor.CanUndo());
   CHECK_FALSE(editor.CanRedo());
@@ -989,37 +993,62 @@ TEST_CASE("Snippet completion shifts UTF-16 tab stops after an import and preser
   REQUIRE(editor.GetDocument()->GetText() == expanded);
 }
 
-TEST_CASE("Undoing a snippet completion restores both the typed prefix and the imports", "[ui][completion][undo]") {
+TEST_CASE("A snippet completion replaces the typed prefix in one undo step with or without an import",
+          "[ui][completion][snippet][undo]") {
+  const bool add_import = GENERATE(false, true);
+  CAPTURE(add_import);
   const ce::EditorController editor;
   const std::string original = "head\npr;";
-  const TestApplication app([&] { return ce::CodeEditor(editor, {.document = original}); });
+  const std::string expanded = add_import ? "import print\nhead\nprint(value);" : "head\nprint(value);";
+  std::vector<ce::TextChangedEvent> events;
+  const TestApplication app([&] {
+    return ce::CodeEditor(editor, {.document = original})
+        .On<ce::EditorEvents::TextChanged>([&](const auto& event) { events.push_back(event); });
+  });
   UiTest ui(app.app);
   ui.TapAt({80, 12});
   REQUIRE(editor.SetCursorPosition({1, 2}));
-  REQUIRE(editor.ShowCompletionItems({{
+  ce::CompletionItem item{
       .label = "print",
       .insert_text_format = ce::InsertTextFormat::Snippet,
       .text_edit = ce::TextEdit{{{1, 0}, {1, 2}}, "print(${1:value})$0"},
-      .additional_text_edits = {{{{0, 0}, {0, 0}}, "import print\n"}},
-  }}));
+  };
+  if (add_import) item.additional_text_edits.push_back({{{0, 0}, {0, 0}}, "import print\n"});
+  REQUIRE(editor.ShowCompletionItems({item}));
   ui.PressKey(Key::Enter);
-  REQUIRE(editor.GetDocument()->GetText() == "import print\nhead\nprint(value);");
+  REQUIRE(editor.GetDocument()->GetText() == expanded);
   REQUIRE(editor.GetSelectedText() == "value");
+  CHECK(events.size() == 1);
+  std::vector<ce::TextChange> expected = {{{{1, 0}, {1, 2}}, "pr", "print(value)"}};
+  if (add_import) expected.push_back({{{0, 0}, {0, 0}}, "", "import print\n"});
+  REQUIRE_FALSE(events.empty());
+  CHECK(events.front().changes == expected);
   REQUIRE(editor.Undo());
   CHECK_FALSE(editor.IsInLinkedEditing());
   CHECK(editor.GetDocument()->GetText() == original);
   CHECK(editor.GetCursorPosition() == ce::TextPosition{1, 2});
   CHECK_FALSE(editor.CanUndo());
   REQUIRE(editor.Redo());
-  CHECK(editor.GetDocument()->GetText() == "import print\nhead\nprint(value);");
+  CHECK(editor.GetDocument()->GetText() == expanded);
+  CHECK_FALSE(editor.IsInLinkedEditing());
 }
 
-TEST_CASE("Snippet insertion at an empty range follows the caret past an added import", "[ui][completion][snippet]") {
+TEST_CASE("A snippet insertion and an import are undone together even at the same position",
+          "[ui][completion][snippet][undo]") {
+  const bool empty_document = GENERATE(false, true);
+  CAPTURE(empty_document);
   const ce::EditorController editor;
-  const TestApplication app([&] { return ce::CodeEditor(editor, {.document = "x = ;"}); });
+  const std::string original = empty_document ? "" : "x = ;";
+  const std::string expanded = empty_document ? "import fn\nfn(arg)" : "import fn\nx = fn(arg);";
+  const std::size_t column = empty_document ? 0 : 4;
+  unsigned events = 0;
+  const TestApplication app([&] {
+    return ce::CodeEditor(editor, {.document = original})
+        .On<ce::EditorEvents::TextChanged>([&](const auto&) { ++events; });
+  });
   UiTest ui(app.app);
   ui.TapAt({80, 12});
-  REQUIRE(editor.SetCursorPosition({0, 4}));
+  REQUIRE(editor.SetCursorPosition({0, column}));
   REQUIRE(editor.ShowCompletionItems({{
       .label = "fn",
       .insert_text = "fn(${1:arg})$0",
@@ -1027,12 +1056,179 @@ TEST_CASE("Snippet insertion at an empty range follows the caret past an added i
       .additional_text_edits = {{{{0, 0}, {0, 0}}, "import fn\n"}},
   }}));
   ui.PressKey(Key::Enter);
-  REQUIRE(editor.GetDocument()->GetText() == "import fn\nx = fn(arg);");
-  REQUIRE(editor.GetSelection() == ce::TextRange{{1, 7}, {1, 10}});
+  REQUIRE(editor.GetDocument()->GetText() == expanded);
+  CHECK(events == 1);
+  REQUIRE(editor.GetSelection() == ce::TextRange{{1, column + 3}, {1, column + 6}});
   REQUIRE(editor.GetSelectedText() == "arg");
   ui.PressKey(Key::Tab);
-  REQUIRE(editor.GetCursorPosition() == ce::TextPosition{1, 11});
+  REQUIRE(editor.GetCursorPosition() == ce::TextPosition{1, column + 7});
   REQUIRE_FALSE(editor.GetSelection());
+  REQUIRE(editor.Undo());
+  CHECK_FALSE(editor.IsInLinkedEditing());
+  CHECK(editor.GetDocument()->GetText() == original);
+  CHECK(editor.GetCursorPosition() == ce::TextPosition{0, column});
+  CHECK_FALSE(editor.CanUndo());
+  REQUIRE(editor.Redo());
+  CHECK(editor.GetDocument()->GetText() == expanded);
+}
+
+TEST_CASE("Snippet completion cannot join CR and LF and select text on the following line",
+          "[ui][completion][snippet][undo]") {
+  const ce::EditorController editor;
+  unsigned events = 0;
+  const TestApplication app([&] {
+    return ce::CodeEditor(editor, {.document = "a\rb\np\n123456789"})
+        .On<ce::EditorEvents::TextChanged>([&](const auto&) { ++events; });
+  });
+  UiTest ui(app.app);
+  ui.TapAt({80, 12});
+  REQUIRE(editor.InsertTextAt({2, 1}, "r"));
+  REQUIRE(editor.InsertTextAt({0, 0}, "!"));
+  REQUIRE(editor.Undo());
+  const ce::TextRange prefix{{2, 0}, {2, 2}};
+  REQUIRE(editor.SetSelection(prefix));
+  ui.Pump();
+  REQUIRE(editor.CanUndo());
+  REQUIRE(editor.CanRedo());
+  REQUIRE(editor.GetDocument()->GetText() == "a\rb\npr\n123456789");
+  const auto before = events;
+  REQUIRE(editor.ShowCompletionItems({{
+      .label = "fn",
+      .insert_text_format = ce::InsertTextFormat::Snippet,
+      .text_edit = ce::TextEdit{prefix, "fn(${1:VAL})$0"},
+      .additional_text_edits = {{{{1, 0}, {1, 1}}, ""}},
+  }}));
+  ui.PressKey(Key::Enter);
+  CHECK(events == before);
+  CHECK_FALSE(editor.IsInLinkedEditing());
+  CHECK(editor.GetSelection() == prefix);
+  CHECK(editor.GetCursorPosition() == prefix.end);
+  REQUIRE(editor.GetDocument()->GetText() == "a\rb\npr\n123456789");
+  REQUIRE(editor.Redo());
+  CHECK(editor.GetDocument()->GetText() == "!a\rb\npr\n123456789");
+  REQUIRE(editor.Undo());
+  REQUIRE(editor.Undo());
+  CHECK(editor.GetDocument()->GetText() == "a\rb\np\n123456789");
+}
+
+TEST_CASE("Snippet completion rejects CRLF formed across edit boundaries", "[ui][completion][snippet]") {
+  const auto check = [](const std::string& original, ce::TextEdit primary, std::vector<ce::TextEdit> extra = {}) {
+    const ce::EditorController editor;
+    const TestApplication app([&] { return ce::CodeEditor(editor, {.document = original}); });
+    UiTest ui(app.app);
+    ui.TapAt({80, 12});
+    REQUIRE(editor.SetCursorPosition(primary.range.end));
+    REQUIRE(editor.ShowCompletionItems({{
+        .label = "fn",
+        .insert_text_format = ce::InsertTextFormat::Snippet,
+        .text_edit = primary,
+        .additional_text_edits = extra,
+    }}));
+    ui.PressKey(Key::Tab);
+    CHECK(editor.GetDocument()->GetText() == original);
+    CHECK(editor.GetCursorPosition() == primary.range.end);
+    CHECK_FALSE(editor.IsInLinkedEditing());
+    CHECK_FALSE(editor.CanUndo());
+  };
+  SECTION("expanded snippet starts with LF after a standalone CR") {
+    check("a\rpr", {{{1, 0}, {1, 2}}, "${1:\nvalue}$0"});
+  }
+  SECTION("insertion at the caret ends with CR before LF") {
+    check("x\nnext", {{{0, 1}, {0, 1}}, "fn(${1:x})\r$0"});
+  }
+  SECTION("an import and a snippet share an insertion point") {
+    check("", {{{0, 0}, {0, 0}}, "\nfn(${1:x})$0"}, {{{{0, 0}, {0, 0}}, "import fn\r"}});
+  }
+  SECTION("adjacent replacements supply the two halves of CRLF") {
+    check("ab", {{{0, 1}, {0, 2}}, "\nfn(${1:x})$0"}, {{{{0, 0}, {0, 1}}, "import fn\r"}});
+  }
+  SECTION("adjacent deletions expose a standalone CR and LF") {
+    check("a\rbc\npr", {{{2, 0}, {2, 2}}, "fn(${1:x})$0"},
+          {{{{1, 0}, {1, 1}}, ""}, {{{1, 1}, {1, 2}}, ""}});
+  }
+  SECTION("undo would restore LF next to the snippet's trailing CR") {
+    check("pr\nnext", {{{0, 0}, {0, 2}}, "fn(${1:x})\r"}, {{{{0, 2}, {1, 0}}, ";"}});
+  }
+}
+
+TEST_CASE("Snippet completion accepts intact line endings and separated CR and LF",
+          "[ui][completion][snippet][undo]") {
+  const auto first_break = GENERATE("\n", "\r\n", "\r");
+  CAPTURE(first_break);
+  const std::string head = std::string("a") + first_break;
+  const std::string original = head + "b\npr\n123456789";
+  const ce::EditorController editor;
+  const TestApplication app([&] { return ce::CodeEditor(editor, {.document = original}); });
+  UiTest ui(app.app);
+  ui.TapAt({80, 12});
+  REQUIRE(editor.SetCursorPosition({2, 2}));
+  const std::string middle = head == "a\r" ? "B" : "";
+  REQUIRE(editor.ShowCompletionItems({{
+      .label = "fn",
+      .insert_text_format = ce::InsertTextFormat::Snippet,
+      .text_edit = ce::TextEdit{{{2, 0}, {2, 2}}, "fn(\r\n${1:VAL})$0"},
+      .additional_text_edits = {{{{1, 0}, {1, 1}}, middle}},
+  }}));
+  ui.PressKey(Key::Enter);
+  REQUIRE(editor.GetSelectedText() == "VAL");
+  const auto expanded = head + middle + "\nfn(\r\nVAL)\n123456789";
+  REQUIRE(editor.GetDocument()->GetText() == expanded);
+  REQUIRE(editor.Undo());
+  CHECK(editor.GetDocument()->GetText() == original);
+  REQUIRE(editor.Redo());
+  CHECK(editor.GetDocument()->GetText() == expanded);
+}
+
+TEST_CASE("Adjacent snippet edits can keep CR and LF separated during both apply and undo",
+          "[ui][completion][snippet][undo]") {
+  const ce::EditorController editor;
+  const TestApplication app([&] { return ce::CodeEditor(editor, {.document = "a\rb\npr"}); });
+  UiTest ui(app.app);
+  ui.TapAt({80, 12});
+  REQUIRE(editor.SetCursorPosition({2, 2}));
+  REQUIRE(editor.ShowCompletionItems({{
+      .label = "fn",
+      .insert_text_format = ce::InsertTextFormat::Snippet,
+      .text_edit = ce::TextEdit{{{1, 1}, {2, 2}}, "fn(${1:x})$0"},
+      .additional_text_edits = {{{{1, 0}, {1, 1}}, ""}, {{{1, 0}, {1, 0}}, "A"}},
+  }}));
+  ui.PressKey(Key::Enter);
+  REQUIRE(editor.GetDocument()->GetText() == "a\rAfn(x)");
+  CHECK(editor.GetSelectedText() == "x");
+  REQUIRE(editor.Undo());
+  CHECK(editor.GetDocument()->GetText() == "a\rb\npr");
+}
+
+TEST_CASE("Snippet completion at the caret preserves selection replacement and empty tab stops",
+          "[ui][completion][snippet]") {
+  const ce::EditorController editor;
+  const TestApplication app([&] { return ce::CodeEditor(editor, {.document = "a\rpr\nnext"}); });
+  UiTest ui(app.app);
+  ui.TapAt({80, 12});
+  const ce::TextRange prefix{{1, 0}, {1, 2}};
+  SECTION("a nonempty snippet replaces the selection between CR and LF") {
+    REQUIRE(editor.SetSelection(prefix));
+    REQUIRE(editor.ShowCompletionItems({{
+        .label = "fn", .insert_text = "fn(${1:x})$0", .insert_text_format = ce::InsertTextFormat::Snippet,
+    }}));
+    ui.PressKey(Key::Enter);
+    REQUIRE(editor.GetDocument()->GetText() == "a\rfn(x)\nnext");
+    CHECK(editor.GetSelectedText() == "x");
+    REQUIRE(editor.Undo());
+    CHECK(editor.GetDocument()->GetText() == "a\rpr\nnext");
+    CHECK(editor.GetSelection() == prefix);
+  }
+  SECTION("a tab stop without text does not create history") {
+    REQUIRE(editor.SetCursorPosition(prefix.end));
+    REQUIRE(editor.ShowCompletionItems({{
+        .label = "field", .insert_text = "$1$0", .insert_text_format = ce::InsertTextFormat::Snippet,
+    }}));
+    ui.PressKey(Key::Enter);
+    CHECK(editor.IsInLinkedEditing());
+    CHECK(editor.GetCursorPosition() == prefix.end);
+    CHECK(editor.GetDocument()->GetText() == "a\rpr\nnext");
+    CHECK_FALSE(editor.CanUndo());
+  }
 }
 
 TEST_CASE("Invalid runtime settings leave the mounted editor and its history unchanged", "[ui][settings]") {

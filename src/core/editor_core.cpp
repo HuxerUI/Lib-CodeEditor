@@ -11,6 +11,42 @@
 
 namespace huxerui::codeeditor {
   namespace {
+    bool joinsCrlfAcrossEdits(const CoreDocument& document, const Vector<TextEdit>& edits) {
+      const auto follows_cr = [&](TextPosition pos) {
+        return pos.column == 0 && pos.line > 0 && document.getLineEnding(pos.line - 1) == LineEnding::CR;
+      };
+      const auto precedes_lf = [&](TextPosition pos) {
+        return document.getLineEnding(pos.line) == LineEnding::LF && pos.column == document.getLineColumns(pos.line);
+      };
+
+      // Edits run right to left. Adjacent deletions expose the already edited suffix.
+      const TextPosition* next_start = nullptr;
+      bool suffix_lf = false;
+      for (const auto& [range, text] : edits) {
+        if (text.empty() || text.ends_with('\r')) {
+          if (!next_start || range.end != *next_start) suffix_lf = precedes_lf(range.end);
+          if (suffix_lf && !text.empty()) return true;
+        }
+        if (!text.empty()) suffix_lf = text.starts_with('\n');
+        if (suffix_lf && follows_cr(range.start)) return true;
+        next_start = &range.start;
+      }
+
+      // Undo restores the original suffix while the prefix still contains the edits.
+      const TextPosition* previous_end = nullptr;
+      bool prefix_cr = false;
+      for (auto it = edits.rbegin(); it != edits.rend(); ++it) {
+        if (!it->new_text.empty()) {
+          prefix_cr = it->new_text.ends_with('\r');
+        } else if (!previous_end || it->range.start != *previous_end) {
+          prefix_cr = follows_cr(it->range.start);
+        }
+        if (prefix_cr && precedes_lf(it->range.end)) return true;
+        previous_end = &it->range.end;
+      }
+      return false;
+    }
+
     uint32_t advanceVisualColumn(U16Char ch, uint32_t visual_col, uint32_t tab_size) {
       if (ch == u'\t') {
         return (visual_col / tab_size + 1) * tab_size;
@@ -795,7 +831,7 @@ namespace huxerui::codeeditor {
     return finishAction(before, EditorActionSource::PROGRAMMATIC, resolution.handled, std::move(resolution));
   }
 
-  EditorActionResult EditorCore::applyTextEdits(Vector<TextEdit>&& edits) {
+  EditorActionResult EditorCore::applyTextEdits(Vector<TextEdit>&& edits, bool primary_is_snippet) {
     const ActionSnapshot before = captureActionSnapshot();
     TextEditResult edit_result = finishCompositionForAction();
     edit_result.cursor_before = m_caret_.active;
@@ -814,34 +850,61 @@ namespace huxerui::codeeditor {
 
     Vector<PendingTextEdit> pending;
     pending.reserve(edits.size());
-    bool has_real_edits = false;
     for (size_t i = 0; i < edits.size(); ++i) {
       TextRange safe_range = clampDocumentRange(edits[i].range.normalized(), true, false);
       safe_range = safe_range.normalized();
-      TextPosition new_end = calcPositionAfterInsert(safe_range.start, edits[i].new_text);
+      TextPosition new_end = primary_is_snippet && i == 0 ? safe_range.start
+                                                           : calcPositionAfterInsert(safe_range.start, edits[i].new_text);
       const bool is_no_op = safe_range.isCollapsed() && edits[i].new_text.empty();
-      has_real_edits = has_real_edits || !is_no_op;
       pending.push_back({safe_range, std::move(edits[i].new_text), i, new_end, is_no_op});
     }
 
-    Vector<TextRange> sorted_ranges;
-    sorted_ranges.reserve(has_real_edits ? pending.size() : 0);
-    for (const auto& edit : pending) {
-      if (edit.is_no_op) continue;
-      sorted_ranges.push_back(edit.range);
-    }
-    std::sort(sorted_ranges.begin(), sorted_ranges.end(), [](const TextRange& lhs, const TextRange& rhs) {
-      if (lhs.start != rhs.start) return lhs.start < rhs.start;
-      return lhs.end < rhs.end;
+    TextPosition primary_cursor = pending.front().new_end;
+    std::sort(pending.begin(), pending.end(), [](const PendingTextEdit& lhs, const PendingTextEdit& rhs) {
+      if (lhs.range.start != rhs.range.start) return rhs.range.start < lhs.range.start;
+      return rhs.range.end < lhs.range.end;
     });
-    for (size_t i = 1; i < sorted_ranges.size(); ++i) {
-      if (sorted_ranges[i - 1].conflictsForBatchEdit(sorted_ranges[i])) {
+
+    Vector<TabStopGroup> snippet_groups;
+    if (primary_is_snippet) {
+      auto& primary = *std::find_if(pending.begin(), pending.end(), [](const auto& edit) {
+        return edit.original_index == 0;
+      });
+      TextPosition insert_pos = primary.range.start;
+      U8String prefix;
+      for (auto& edit : pending) {
+        if (edit.original_index == 0 || edit.is_no_op || primary.range.start < edit.range.end) continue;
+        insert_pos = edit.range.transformPositionAfterEdit(insert_pos, edit.new_end);
+        // An import at the snippet insertion point precedes the expansion in a single insertion.
+        if (edit.range == primary.range && prefix.empty()) {
+          prefix = std::move(edit.new_text);
+          edit.is_no_op = true;
+        }
+      }
+      auto snippet = SnippetParser::parse(primary.new_text, insert_pos);
+      if (prefix.ends_with('\r') && snippet.text.starts_with('\n')) {
         return finishAction(before, EditorActionSource::PROGRAMMATIC, false, std::move(edit_result));
       }
+      snippet_groups = std::move(snippet.groups);
+      primary.new_text = prefix.empty() ? std::move(snippet.text) : prefix + snippet.text;
+      primary.new_end = calcPositionAfterInsert(primary.range.start, primary.new_text);
+      primary.is_no_op = primary.range.isCollapsed() && primary.new_text.empty();
+      primary_cursor = primary.new_end;
     }
 
-    TextPosition primary_cursor = pending[0].new_end;
-    if (!has_real_edits) {
+    const TextRange* previous = nullptr;
+    for (const auto& edit : pending) {
+      if (edit.is_no_op) continue;
+      if (previous && previous->conflictsForBatchEdit(edit.range)) {
+        return finishAction(before, EditorActionSource::PROGRAMMATIC, false, std::move(edit_result));
+      }
+      previous = &edit.range;
+    }
+
+    if (!previous) {
+      if (!snippet_groups.empty() && startLinkedEditingInternal(std::move(snippet_groups))) {
+        return finishAction(before, EditorActionSource::PROGRAMMATIC, true, std::move(edit_result));
+      }
       if (primary_cursor != m_caret_.active || hasSelection()) {
         setCursorPositionInternal(primary_cursor);
         m_caret_.clearSelection();
@@ -853,16 +916,6 @@ namespace huxerui::codeeditor {
       edit_result.cursor_after = m_caret_.active;
       return finishAction(before, EditorActionSource::PROGRAMMATIC, false, std::move(edit_result));
     }
-
-    if (m_linked_editing_session_) {
-      m_linked_editing_session_->cancel();
-      m_linked_editing_session_.reset();
-    }
-
-    std::sort(pending.begin(), pending.end(), [](const PendingTextEdit& lhs, const PendingTextEdit& rhs) {
-      if (lhs.range.start != rhs.range.start) return rhs.range.start < lhs.range.start;
-      return rhs.range.end < lhs.range.end;
-    });
 
     Vector<TextEdit> document_edits;
     document_edits.reserve(pending.size());
@@ -876,6 +929,10 @@ namespace huxerui::codeeditor {
       }
     }
 
+    if (primary_is_snippet && joinsCrlfAcrossEdits(*m_document_, document_edits)) {
+      return finishAction(before, EditorActionSource::PROGRAMMATIC, false, std::move(edit_result));
+    }
+    cancelLinkedEditingInternal();
     const CaretState caret_before = m_caret_;
     TextEditResult operation = applyEditBatch(document_edits);
     operation.cursor_before = caret_before.active;
@@ -884,6 +941,9 @@ namespace huxerui::codeeditor {
       m_caret_.clearSelection();
       ensureCursorVisible();
       recordHistory(operation.changes, caret_before, m_caret_);
+    }
+    if (!snippet_groups.empty() && startLinkedEditingInternal(std::move(snippet_groups))) {
+      operation.markHandled();
     }
     operation.cursor_after = m_caret_.active;
     appendTextEditResult(edit_result, std::move(operation));
