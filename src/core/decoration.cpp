@@ -46,12 +46,8 @@ namespace huxerui::codeeditor {
       int64_t line_delta{0};
     };
 
-    uint32_t adjustColumn(uint32_t col, size_t edit_col, int64_t col_delta) {
-      if (col <= edit_col) {
-        return col;
-      }
-      const int64_t new_col = static_cast<int64_t>(col) + col_delta;
-      return static_cast<uint32_t>(std::max<int64_t>(new_col, static_cast<int64_t>(edit_col)));
+    uint32_t adjustColumn(uint32_t col, const EditParams& p) {
+      return static_cast<uint32_t>(p.new_end_col + (col - p.old_end_col));
     }
 
     template <typename T>
@@ -71,7 +67,6 @@ namespace huxerui::codeeditor {
 
     template <typename T>
     void adjustRangeVectorSingleLine(Vector<T>& spans, const EditParams& p) {
-      const int64_t col_delta = static_cast<int64_t>(p.new_end_col) - static_cast<int64_t>(p.old_end_col);
       size_t write = 0;
       for (size_t i = 0; i < spans.size(); ++i) {
         T& item = spans[i];
@@ -82,7 +77,7 @@ namespace huxerui::codeeditor {
           }
           ++write;
         } else if (item.column >= p.old_end_col) {
-          item.column = adjustColumn(item.column, p.old_end_col, col_delta);
+          item.column = adjustColumn(item.column, p);
           if (write != i) {
             spans[write] = std::move(item);
           }
@@ -537,14 +532,14 @@ namespace huxerui::codeeditor {
         if (items == nullptr) {
           return;
         }
-        const int64_t col_delta = static_cast<int64_t>(p.new_end_col) - static_cast<int64_t>(p.old_end_col);
         for (auto it = items->begin(); it != items->end();) {
-          if (it->column > p.old_start_col && it->column < p.old_end_col) {
+          if (it->column <= p.old_start_col) {
+            // A point at the insertion column stays before the inserted text.
+            ++it;
+          } else if (it->column < p.old_end_col) {
             it = items->erase(it);
           } else {
-            if (it->column >= p.old_end_col) {
-              it->column = adjustColumn(it->column, p.old_end_col, col_delta);
-            }
+            it->column = adjustColumn(it->column, p);
             ++it;
           }
         }

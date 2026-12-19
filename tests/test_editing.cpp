@@ -833,6 +833,74 @@ TEST_CASE("Links and diagnostics follow their text after prefix edits", "[core][
   CHECK(h.editor.getLinkTargetAt(0, expected + 6).empty());
 }
 
+TEST_CASE("Range decorations track adjacent edits through Undo and Redo", "[core][decoration][undo]") {
+  EditHarness h("a prefix: target!");
+  h.editor.setLineLinks(0, {{10, 6, "url"}});
+  h.editor.setLineDiagnostics(0, {{10, 6, ce::DiagnosticSeverity::DIAG_WARNING}});
+  h.editor.setLineSpans(0, ce::SpanLayer::SYNTAX, {{10, 6, 7}});
+  const auto& decorations = h.doc->getDecorations();
+  const auto check = [&](std::uint32_t column) {
+    CAPTURE(column);
+    REQUIRE(h.doc->getLineSliceU8(0, column, 6) == "target");
+    CHECK(decorations.getLineLinks(0) == ce::Vector<ce::LinkSpan>{{column, 6, "url"}});
+    CHECK(decorations.getLineDiagnostics(0) ==
+          ce::Vector<ce::Diagnostic>{{column, 6, ce::DiagnosticSeverity::DIAG_WARNING}});
+    CHECK(decorations.getLineSpans(0, ce::SpanLayer::SYNTAX) == ce::Vector<ce::StyleSpan>{{column, 6, 7}});
+    CHECK(h.editor.getLinkTargetAt(0, column - 1).empty());
+    CHECK(h.editor.getLinkTargetAt(0, column) == "url");
+    CHECK(h.editor.getLinkTargetAt(0, column + 6).empty());
+  };
+  const auto roundTrip = [&](ce::TextRange range, const std::string& replacement, std::uint32_t expected) {
+    REQUIRE(h.editor.replaceText(range, replacement).handled);
+    check(expected);
+    REQUIRE(h.editor.undo().handled);
+    check(10);
+    REQUIRE(h.editor.redo().handled);
+    check(expected);
+  };
+  SECTION("Delete up to the start of the range") { roundTrip({{0, 2}, {0, 10}}, "", 2); }
+  SECTION("Shorten the preceding text") { roundTrip({{0, 2}, {0, 10}}, kSmile.cluster, 4); }
+  SECTION("Insert at the start of the range") { roundTrip({{0, 10}, {0, 10}}, kSmile.cluster, 12); }
+}
+
+TEST_CASE("Point decorations stay at an insertion but follow the end of a replacement", "[core][decoration]") {
+  EditHarness h("a prefix: target!");
+  h.editor.setLineInlayHints(0, {ce::InlayHint::Text(10, "hint"), ce::InlayHint::Text(13, "later")});
+  h.editor.setLinePhantomTexts(0, {{10, "ghost"}, {13, "tail"}});
+  const auto& decorations = h.doc->getDecorations();
+  const auto check = [&](std::uint32_t first, std::uint32_t second) {
+    CAPTURE(first, second);
+    CHECK(decorations.getLineInlayHints(0) ==
+          ce::Vector<ce::InlayHint>{ce::InlayHint::Text(first, "hint"), ce::InlayHint::Text(second, "later")});
+    CHECK(decorations.getLinePhantomTexts(0) == ce::Vector<ce::PhantomText>{{first, "ghost"}, {second, "tail"}});
+  };
+  SECTION("Delete up to the first point") {
+    REQUIRE(h.editor.replaceText({{0, 2}, {0, 10}}, "").handled);
+    check(2, 5);
+    REQUIRE(h.editor.undo().handled);
+    // Undo inserts at column 2, so the point there stays before the restored text.
+    check(2, 13);
+    REQUIRE(h.editor.redo().handled);
+    check(2, 5);
+  }
+  SECTION("Shorten the preceding text") {
+    REQUIRE(h.editor.replaceText({{0, 2}, {0, 10}}, kSmile.cluster).handled);
+    check(4, 7);
+    REQUIRE(h.editor.undo().handled);
+    check(10, 13);
+    REQUIRE(h.editor.redo().handled);
+    check(4, 7);
+  }
+  SECTION("Insert at the first point") {
+    REQUIRE(h.editor.replaceText({{0, 10}, {0, 10}}, kSmile.cluster).handled);
+    check(10, 15);
+    REQUIRE(h.editor.undo().handled);
+    check(10, 13);
+    REQUIRE(h.editor.redo().handled);
+    check(10, 15);
+  }
+}
+
 TEST_CASE("Document highlights follow their target after prefix edits", "[core][decoration]") {
   const bool remove = GENERATE(false, true);
   CAPTURE(remove);
