@@ -735,6 +735,27 @@ TEST_CASE("Snippet completion shifts UTF-16 tab stops after an import and preser
   REQUIRE(editor.GetDocument()->GetText() == expanded);
 }
 
+TEST_CASE("Snippet insertion at an empty range follows the caret past an added import", "[ui][completion][snippet]") {
+  const ce::EditorController editor;
+  const TestApplication app([&] { return ce::CodeEditor(editor, {.document = "x = ;"}); });
+  UiTest ui(app.app);
+  ui.TapAt({80, 12});
+  REQUIRE(editor.SetCursorPosition({0, 4}));
+  REQUIRE(editor.ShowCompletionItems({{
+      .label = "fn",
+      .insert_text = "fn(${1:arg})$0",
+      .insert_text_format = ce::InsertTextFormat::Snippet,
+      .additional_text_edits = {{{{0, 0}, {0, 0}}, "import fn\n"}},
+  }}));
+  ui.PressKey(Key::Enter);
+  REQUIRE(editor.GetDocument()->GetText() == "import fn\nx = fn(arg);");
+  REQUIRE(editor.GetSelection() == ce::TextRange{{1, 7}, {1, 10}});
+  REQUIRE(editor.GetSelectedText() == "arg");
+  ui.PressKey(Key::Tab);
+  REQUIRE(editor.GetCursorPosition() == ce::TextPosition{1, 11});
+  REQUIRE_FALSE(editor.GetSelection());
+}
+
 TEST_CASE("CodeEditor routes custom chords, newline providers, folds and search through the mounted session") {
   const ce::EditorController editor;
   const auto skip = std::make_shared<NewLineSource>(std::nullopt);

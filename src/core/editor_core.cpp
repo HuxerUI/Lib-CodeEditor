@@ -868,7 +868,9 @@ namespace huxerui::codeeditor {
     for (const auto& edit : pending) {
       if (edit.is_no_op) continue;
       document_edits.push_back({edit.range, edit.new_text});
-      if (edit.original_index != 0) {
+      if (edit.original_index == 0) {
+        primary_cursor = edit.new_end;
+      } else {
         primary_cursor = edit.range.transformPositionAfterEdit(primary_cursor, edit.new_end);
       }
     }

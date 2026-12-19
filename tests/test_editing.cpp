@@ -281,6 +281,32 @@ TEST_CASE("Unordered multiline edits keep the caret at the end of the primary re
   CHECK_FALSE(h.editor.canRedo());
 }
 
+TEST_CASE("A longer primary replacement keeps its caret before a later same-line edit", "[core][edit]") {
+  EditHarness h("let x = old;");
+  REQUIRE(h.editor.applyTextEdits({
+      {{{0, 4}, {0, 5}}, "result"},
+      {{{0, 8}, {0, 11}}, "v"},
+  }).handled);
+  REQUIRE(h.doc->getU8Text() == "let result = v;");
+  REQUIRE(h.editor.getCursorPosition() == ce::TextPosition{0, 10});
+}
+
+TEST_CASE("Insertions at both primary range boundaries keep the caret inside the delimiters", "[core][edit][undo]") {
+  EditHarness h("old;");
+  REQUIRE(h.editor.applyTextEdits({
+      {{{0, 0}, {0, 3}}, "value"},
+      {{{0, 0}, {0, 0}}, "("},
+      {{{0, 3}, {0, 3}}, ")"},
+  }).handled);
+  REQUIRE(h.doc->getU8Text() == "(value);");
+  CHECK(h.editor.getCursorPosition() == ce::TextPosition{0, 6});
+  REQUIRE(h.editor.undo().handled);
+  REQUIRE(h.doc->getU8Text() == "old;");
+  REQUIRE(h.editor.redo().handled);
+  REQUIRE(h.doc->getU8Text() == "(value);");
+  CHECK(h.editor.getCursorPosition() == ce::TextPosition{0, 6});
+}
+
 TEST_CASE("Editing after Undo discards the abandoned redo branch", "[core][edit][undo]") {
   EditHarness h("");
   REQUIRE(h.editor.insertText("first").handled);
