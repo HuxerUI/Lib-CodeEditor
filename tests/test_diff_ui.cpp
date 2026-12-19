@@ -250,10 +250,13 @@ TEST_CASE("Reverting a strict EOL diff restores the original line terminators", 
   SECTION("restore LF") { check_revert("first\nlast", "first\rlast"); }
 }
 
-TEST_CASE("Reverse hunk transfer requires a mounted destination and preserves the shared original", "[ui][diff][roundtrip]") {
+TEST_CASE("Hunk transfers require a mounted destination and preserve shared documents", "[ui][diff][roundtrip]") {
   const ce::DiffController diff;
-  const ce::Document original("head\r\nold\r\ntail");
-  const ce::Document modified("head\r\nnew\r\ntail");
+  const std::string original_text = "head\r\nold\r\nmiddle\r\nbefore";
+  const std::string modified_text = "head\r\nnew\r\nmiddle\r\nafter";
+  const ce::Document original(original_text);
+  const ce::Document modified(modified_text);
+  const auto reverse = ce::DiffActionDirection::ModifiedToOriginal;
   const DiffUiTestApp app([&] {
     ce::DiffOptions options;
     options.original.document = original;
@@ -265,27 +268,42 @@ TEST_CASE("Reverse hunk transfer requires a mounted destination and preserves th
   UiTest ui(app.app);
   ui.Pump();
   REQUIRE_FALSE(diff.GetOriginalEditor().GetDocument());
-  REQUIRE(diff.GetOriginalDocument() == original);
-  REQUIRE(diff.GetDiffResult());
-  REQUIRE(diff.GetDiffResult()->hunks.size() == 1);
-  SECTION("unmounted original rejects the edit") {
-    CHECK_FALSE(diff.ApplyHunk(0, ce::DiffActionDirection::ModifiedToOriginal));
-    const auto current = diff.GetOriginalDocument();
-    REQUIRE(current);
-    CHECK(current == original);
-    CHECK(current->GetText() == "head\r\nold\r\ntail");
-    CHECK(original.GetText() == "head\r\nold\r\ntail");
+  const auto initial = diff.GetDiffResult();
+  REQUIRE(initial);
+  REQUIRE(initial->hunks.size() == 2);
+  SECTION("Unified rejects transfers to the unmounted original") {
+    SECTION("one hunk") { CHECK_FALSE(diff.ApplyHunk(0, reverse)); }
+    SECTION("all hunks") { CHECK_FALSE(diff.ApplyAllHunks(reverse)); }
+    CHECK(diff.GetDiffResult() == initial);
   }
-  SECTION("remounted original accepts one undoable edit") {
+  SECTION("Unified still allows reverting changes in the modified pane") {
+    SECTION("one hunk") {
+      REQUIRE(diff.RevertHunk(0));
+      REQUIRE(modified.GetText() == "head\r\nold\r\nmiddle\r\nafter");
+    }
+    SECTION("all hunks") {
+      REQUIRE(diff.RevertAllHunks());
+      REQUIRE(modified.GetText() == original_text);
+    }
+    REQUIRE(diff.GetModifiedEditor().Undo());
+  }
+  SECTION("SideBySide accepts reverse transfers after the original remounts") {
     REQUIRE(diff.SetViewMode(ce::DiffViewMode::SideBySide));
     ui.PumpUntil([&] { return diff.GetOriginalEditor().GetDocument().has_value(); });
-    REQUIRE(diff.ApplyHunk(0, ce::DiffActionDirection::ModifiedToOriginal));
-    REQUIRE(diff.GetOriginalDocument() == original);
-    REQUIRE(original.GetText() == "head\r\nnew\r\ntail");
+    SECTION("one hunk") {
+      REQUIRE(diff.ApplyHunk(0, reverse));
+      REQUIRE(original.GetText() == "head\r\nnew\r\nmiddle\r\nbefore");
+    }
+    SECTION("all hunks") {
+      REQUIRE(diff.ApplyAllHunks(reverse));
+      REQUIRE(original.GetText() == modified_text);
+    }
     REQUIRE(diff.GetOriginalEditor().Undo());
-    REQUIRE(original.GetText() == "head\r\nold\r\ntail");
   }
-  REQUIRE(modified.GetText() == "head\r\nnew\r\ntail");
+  CHECK(diff.GetOriginalDocument() == original);
+  CHECK(diff.GetModifiedDocument() == modified);
+  CHECK(original.GetText() == original_text);
+  CHECK(modified.GetText() == modified_text);
 }
 
 TEST_CASE("CodeEditor upgraded single-pane inline diff supports navigation, revert, and collapse",

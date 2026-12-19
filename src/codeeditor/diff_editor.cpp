@@ -535,35 +535,17 @@ class DiffSession : public std::enable_shared_from_this<DiffSession> {
       if (!modified_controller_.ReplaceText(edit->range, edit->new_text)) return false;
       modified_lines_ = EditorDiffBridge::ExtractLines(modified_controller_);
     } else {
-      if (original_read_only_) return false;
+      if (!CanApplyToOriginal()) return false;
       Vector<U8String> replacement;
       replacement.reserve(hunk.modified_range.line_count);
       for (std::size_t off = 0; off < hunk.modified_range.line_count; ++off) {
         const std::size_t idx = hunk.modified_range.start_line + off;
         if (idx < modified_lines_.size()) replacement.push_back(modified_lines_[idx]);
       }
-      if (diff_settings_.view_mode == DiffViewMode::SideBySide && original_loaded_) {
-        const auto edit = EditorDiffBridge::BuildHunkEdit(original_controller_, hunk.original_range, replacement);
-        if (!edit) return false;
-        if (!original_controller_.ReplaceText(edit->range, edit->new_text)) return false;
-        original_lines_ = EditorDiffBridge::ExtractLines(original_controller_);
-      } else {
-        // Unified mode with editable original: splice directly into original_lines_ and update original_document_.
-        Vector<U8String> updated;
-        const std::size_t start = std::min(hunk.original_range.start_line, original_lines_.size());
-        const std::size_t end = std::min(hunk.original_range.EndLine(), original_lines_.size());
-        updated.reserve(original_lines_.size() - (end - start) + replacement.size());
-        updated.insert(updated.end(), original_lines_.begin(), original_lines_.begin() + static_cast<std::ptrdiff_t>(start));
-        updated.insert(updated.end(), replacement.begin(), replacement.end());
-        updated.insert(updated.end(), original_lines_.begin() + static_cast<std::ptrdiff_t>(end), original_lines_.end());
-        std::string joined;
-        for (std::size_t i = 0; i < updated.size(); ++i) {
-          if (i > 0) joined.push_back('\n');
-          joined.append(updated[i]);
-        }
-        original_document_ = Document(std::move(joined));
-        original_lines_ = std::move(updated);
-      }
+      const auto edit = EditorDiffBridge::BuildHunkEdit(original_controller_, hunk.original_range, replacement);
+      if (!edit) return false;
+      if (!original_controller_.ReplaceText(edit->range, edit->new_text)) return false;
+      original_lines_ = EditorDiffBridge::ExtractLines(original_controller_);
     }
 
     RecomputeNow();
@@ -590,21 +572,16 @@ class DiffSession : public std::enable_shared_from_this<DiffSession> {
       return true;
     }
 
-    if (original_read_only_) return false;
-    if (diff_settings_.view_mode == DiffViewMode::SideBySide && original_loaded_) {
-      const std::size_t total = original_document_.GetLineCount();
-      if (total == 0) return false;
-      const std::size_t last = total - 1;
-      const std::string last_text = original_document_.GetLineText(last);
-      U16String last_u16;
-      StrUtil::convertUTF8ToUTF16(last_text, last_u16);
-      const TextRange full_range{{0, 0}, {last, last_u16.size()}};
-      if (!original_controller_.ReplaceText(full_range, modified_document_.GetText())) return false;
-      original_lines_ = EditorDiffBridge::ExtractLines(original_controller_);
-    } else {
-      original_document_ = Document(modified_document_.GetText());
-      original_lines_ = splitDiffLinesUtf8(original_document_.GetText());
-    }
+    if (!CanApplyToOriginal()) return false;
+    const std::size_t total = original_document_.GetLineCount();
+    if (total == 0) return false;
+    const std::size_t last = total - 1;
+    const std::string last_text = original_document_.GetLineText(last);
+    U16String last_u16;
+    StrUtil::convertUTF8ToUTF16(last_text, last_u16);
+    const TextRange full_range{{0, 0}, {last, last_u16.size()}};
+    if (!original_controller_.ReplaceText(full_range, modified_document_.GetText())) return false;
+    original_lines_ = EditorDiffBridge::ExtractLines(original_controller_);
     RecomputeNow();
     return true;
   }
@@ -802,6 +779,10 @@ class DiffSession : public std::enable_shared_from_this<DiffSession> {
   }
 
  private:
+  bool CanApplyToOriginal() const {
+    return diff_settings_.view_mode == DiffViewMode::SideBySide && original_loaded_ && !original_read_only_;
+  }
+
   void DrawActionArrow(PaintContext& paint, const Rect& rect, bool point_right, bool hot, Color accent) {
     Color bg = hot ? BoostAlpha(accent, 0.42F, 0.55F) : theme_.diff_divider_background;
     if (!hot) bg.alpha = std::min(bg.alpha, 0.85F);

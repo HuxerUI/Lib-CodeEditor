@@ -57,7 +57,7 @@ enum class DiffSide : std::uint8_t {
 enum class DiffActionDirection : std::uint8_t {
   /// Copies original (left) lines into the modified (right) document, reverting the change.
   OriginalToModified = 0,
-  /// Copies modified (right) lines into the original (left) document when the original pane is editable.
+  /// Copies modified lines into the original document in SideBySide mode with an editable, mounted original pane.
   ModifiedToOriginal = 1,
 };
 
@@ -305,7 +305,7 @@ class DiffController {
 
   /// @brief Transfers every hunk in one direction as a single undoable edit on the destination document.
   /// @param direction Transfer direction (OriginalToModified or ModifiedToOriginal).
-  /// @return True if applied; false if there are no hunks or the destination pane is read-only.
+  /// @return True if applied. Returns false if there are no hunks or the destination pane is read-only or unmounted.
   bool ApplyAllHunks(DiffActionDirection direction) const;
 
   /// @brief Reverts every hunk in the modified document back to match the original document.
