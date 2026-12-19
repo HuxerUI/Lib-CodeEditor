@@ -197,7 +197,10 @@ namespace huxerui::codeeditor {
         const auto search_end = wide_text.text.cend();
         while (search_begin <= search_end) {
           std::wsmatch match;
-          if (!std::regex_search(search_begin, search_end, match, regex)) {
+          const auto match_flags = search_begin == wide_text.text.cbegin()
+                                       ? std::regex_constants::match_default
+                                       : std::regex_constants::match_prev_avail;
+          if (!std::regex_search(search_begin, search_end, match, regex, match_flags)) {
             break;
           }
 

@@ -661,21 +661,21 @@ TEST_CASE("Read-only search allows navigation but rejects replacements without c
 }
 
 TEST_CASE("Repeated regex searches preserve anchors and word boundaries", "[core][search][regex]") {
-  EditHarness h("foofoo foo");
-  SECTION("start of text") {
-    REQUIRE(h.editor.search({.pattern = "^foo", .options = {.use_regex = true}}).handled);
-    CHECK(h.editor.getSearchState().match_count == 1);
+  const auto check = [](const char* original, const char* pattern, std::uint32_t count, const char* expected) {
+    CAPTURE(original, pattern);
+    EditHarness h(original);
+    REQUIRE(h.editor.search({.pattern = pattern, .options = {.use_regex = true}}).handled);
+    CHECK(h.editor.getSearchState().match_count == count);
     REQUIRE(h.editor.replaceAllSearchMatches("X").handled);
-    CHECK(h.doc->getU8Text() == "Xfoo foo");
-  }
-  SECTION("start of word") {
-    REQUIRE(h.editor.search({.pattern = R"(\bfoo)", .options = {.use_regex = true}}).handled);
-    CHECK(h.editor.getSearchState().match_count == 2);
-    REQUIRE(h.editor.replaceAllSearchMatches("X").handled);
-    CHECK(h.doc->getU8Text() == "Xfoo X");
-  }
-  REQUIRE(h.editor.undo().handled);
-  CHECK(h.doc->getU8Text() == "foofoo foo");
+    CHECK(h.doc->getU8Text() == expected);
+    REQUIRE(h.editor.undo().handled);
+    CHECK(h.doc->getU8Text() == original);
+  };
+  SECTION("start of text") { check("foofoo foo", "^foo", 1, "Xfoo foo"); }
+  SECTION("start of word") { check("foofoo foo", R"(\bfoo)", 2, "Xfoo X"); }
+  SECTION("inside a word") { check("foofoofoo", R"(\Bfoo)", 2, "fooXX"); }
+  SECTION("previous match consumed a separator") { check("foo,foo", R"(\bfoo,?)", 2, "XX"); }
+  SECTION("only one alternative is anchored") { check("foofoo bar", "^foo|bar", 2, "Xfoo X"); }
 }
 
 TEST_CASE("Zero-width regex matches do not create replacements or history", "[core][search][regex]") {
