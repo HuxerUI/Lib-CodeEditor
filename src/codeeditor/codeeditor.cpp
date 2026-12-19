@@ -1041,9 +1041,9 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
 
   bool ExpandDiffUnchangedRegion(std::size_t region_id) {
     if (!diff_original_) return false;
-    if (!diff_expanded_regions_.insert(region_id).second) return false;
     const DiffPresentation* pres = core_->getDiffPresentation();
-    if (!pres) return false;
+    if (!pres || !pres->hasCollapsedRegion(region_id)) return false;
+    if (!diff_expanded_regions_.insert(region_id).second) return false;
     ApplyInlineDiffResult(pres->diff_result);
     return true;
   }
@@ -3119,6 +3119,13 @@ bool EditorDiffBridge::SetDiffPresentation(const EditorController& controller, D
 bool EditorDiffBridge::ClearDiffPresentation(const EditorController& controller) {
   return EditorControllerAccess::State(controller)->Invoke([](EditorSession& editor) {
     return editor.ClearExternalDiffPresentation();
+  });
+}
+
+bool EditorDiffBridge::HasCollapsedRegion(const EditorController& controller, std::size_t region_id) {
+  return EditorControllerAccess::State(controller)->Invoke([&](EditorSession& editor) {
+    const DiffPresentation* pres = editor.Core().getDiffPresentation();
+    return pres && pres->hasCollapsedRegion(region_id);
   });
 }
 

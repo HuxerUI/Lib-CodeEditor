@@ -18,6 +18,8 @@ struct EditorDiffBridge {
 
   static bool ClearDiffPresentation(const EditorController& controller);
 
+  static bool HasCollapsedRegion(const EditorController& controller, std::size_t region_id);
+
   static std::optional<LineVerticalRange> GetLineBandRange(
       const EditorController& controller, std::size_t start_line, std::size_t line_count,
       bool viewport_space = false);

@@ -170,28 +170,44 @@ TEST_CASE("Side-by-side hunk navigation moves both cursors and respects wrap", "
   check(0, 1, 1);
 }
 
-TEST_CASE("Expanding an unknown or already expanded unchanged region is a no-op", "[ui][diff][collapse]") {
+TEST_CASE("Only currently collapsed unchanged regions can be expanded", "[ui][diff][collapse]") {
+  const bool collapse = GENERATE(true, false);
+  CAPTURE(collapse);
   const auto original = MakeNumberedDoc(100);
   auto modified = original;
-  modified.replace(modified.find("item_50"), 7, "changed");
+  modified.replace(modified.find("item_25"), 7, "first");
+  modified.replace(modified.find("item_75"), 7, "second");
   const auto check = [&](UiTest& ui, const ce::EditorController& pane, const ce::DiffResult& result, auto expand) {
     const auto regions = result.ComputeUnchangedRegions(2, 4);
-    REQUIRE(regions.size() == 2);
+    REQUIRE(regions.size() == 3);
+    REQUIRE(pane.GetScrollMetrics());
     const auto height = [&] { return pane.GetScrollMetrics()->content_height; };
-    const double collapsed = height();
+    const double initial = height();
+    if (!collapse) {
+      CHECK_FALSE(expand(regions.front().id));
+      ui.Pump();
+      CHECK(height() == Catch::Approx(initial));
+      return;
+    }
     CHECK_FALSE(expand(regions.back().id + 1));
     ui.Pump();
-    CHECK(height() == Catch::Approx(collapsed));
-    REQUIRE(expand(regions.front().id));
+    CHECK(height() == Catch::Approx(initial));
+
+    // Expanding the middle region leaves a gap in the remaining IDs.
+    REQUIRE(expand(regions[1].id));
     ui.Pump();
     const double expanded = height();
-    REQUIRE(expanded > collapsed);
-    CHECK_FALSE(expand(regions.front().id));
+    REQUIRE(expanded > initial);
+    CHECK_FALSE(expand(regions[1].id));
     ui.Pump();
     CHECK(height() == Catch::Approx(expanded));
     REQUIRE(expand(regions.back().id));
     ui.Pump();
-    CHECK(height() > expanded);
+    const double last_expanded = height();
+    REQUIRE(last_expanded > expanded);
+    REQUIRE(expand(regions.front().id));
+    ui.Pump();
+    CHECK(height() > last_expanded);
   };
 
   SECTION("Inline editor") {
@@ -200,7 +216,7 @@ TEST_CASE("Expanding an unknown or already expanded unchanged region is a no-op"
     UiTest ui(app.app);
     ui.Pump();
     ce::InlineDiffOptions options;
-    options.collapse_unchanged_regions = true;
+    options.collapse_unchanged_regions = collapse;
     options.unchanged_context_lines = 2;
     options.min_collapse_lines = 4;
     REQUIRE(editor.SetDiffOriginal(original, options));
@@ -209,15 +225,19 @@ TEST_CASE("Expanding an unknown or already expanded unchanged region is a no-op"
     REQUIRE(result);
     check(ui, editor, *result, [&](auto id) { return editor.ExpandDiffUnchangedRegion(id); });
   }
-  SECTION("Side-by-side editor") {
+  SECTION("Diff editor") {
+    const auto mode = GENERATE(ce::DiffViewMode::SideBySide, ce::DiffViewMode::Unified);
+    CAPTURE(mode);
     LiveDiff live;
     REQUIRE(live.diff.LoadDocuments(ce::Document(original), ce::Document(modified)));
     auto settings = *live.diff.GetDiffSettings();
-    settings.collapse_unchanged_regions = true;
+    settings.view_mode = mode;
+    settings.collapse_unchanged_regions = collapse;
     settings.unchanged_context_lines = 2;
     settings.min_collapse_lines = 4;
     REQUIRE(live.diff.ApplyDiffSettings(settings));
     live.ui.Pump();
+    REQUIRE(live.diff.GetViewMode() == mode);
     const auto result = live.diff.GetDiffResult();
     REQUIRE(result);
     check(live.ui, live.diff.GetModifiedEditor(), *result,

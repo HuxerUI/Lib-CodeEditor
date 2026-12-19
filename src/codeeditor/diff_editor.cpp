@@ -587,6 +587,7 @@ class DiffSession : public std::enable_shared_from_this<DiffSession> {
   }
 
   bool ExpandUnchangedRegion(std::size_t region_id) {
+    if (!EditorDiffBridge::HasCollapsedRegion(modified_controller_, region_id)) return false;
     if (!expanded_regions_.insert(region_id).second) return false;
     ApplyPresentations();
     return true;

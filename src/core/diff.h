@@ -81,6 +81,13 @@ struct DiffPresentation {
 
   bool empty() const { return !active; }
 
+  bool hasCollapsedRegion(size_t region_id) const {
+    for (const auto& banner : collapsed_banners) {
+      if (banner.region_id == region_id) return true;
+    }
+    return false;
+  }
+
   bool isLineCollapsedHidden(size_t line) const {
     for (const auto& banner : collapsed_banners) {
       if (line > banner.start_line && line <= banner.end_line) {
