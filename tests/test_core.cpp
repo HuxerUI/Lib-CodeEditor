@@ -980,6 +980,10 @@ TEST_CASE("Core deep B-Tree rebalance, height>=2 splits/merges, and boundary inv
     // MappedFileTextBuffer: 0-byte file and >150 KB multi-chunk mmap file edited in memory.
     const auto empty_path = std::filesystem::temp_directory_path() / "codeeditor_test_empty.txt";
     const auto multi_path = std::filesystem::temp_directory_path() / "codeeditor_test_multi.txt";
+    const auto utf8_path = [](const std::filesystem::path& path) {
+      const auto value = path.u8string();
+      return std::string(value.begin(), value.end());
+    };
     struct PathGuard {
       std::filesystem::path p;
       ~PathGuard() {
@@ -993,7 +997,7 @@ TEST_CASE("Core deep B-Tree rebalance, height>=2 splits/merges, and boundary inv
       REQUIRE(ofs.good());
     }
     {
-      auto buf = std::make_unique<ce::MappedFileTextBuffer>(empty_path.string());
+      auto buf = std::make_unique<ce::MappedFileTextBuffer>(utf8_path(empty_path));
       ce::CoreDocument mapped_empty(std::move(buf));
       REQUIRE(mapped_empty.verifyInvariants());
       REQUIRE(mapped_empty.getLineCount() == 1);
@@ -1011,7 +1015,7 @@ TEST_CASE("Core deep B-Tree rebalance, height>=2 splits/merges, and boundary inv
       REQUIRE(ofs.good());
     }
     {
-      auto buf = std::make_unique<ce::MappedFileTextBuffer>(multi_path.string());
+      auto buf = std::make_unique<ce::MappedFileTextBuffer>(utf8_path(multi_path));
       REQUIRE(buf->isValid());
       ce::CoreDocument mapped_doc(std::move(buf));
       REQUIRE(mapped_doc.verifyInvariants());

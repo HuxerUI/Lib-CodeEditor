@@ -9,6 +9,7 @@
 #endif
 
 #include "core/buffer.h"
+#include "core/utility.h"
 
 namespace huxerui::codeeditor {
 #pragma region[Class: StringTextBuffer]
@@ -48,8 +49,10 @@ namespace huxerui::codeeditor {
 #pragma region[Class: MappedFileTextBuffer]
   MappedFileTextBuffer::MappedFileTextBuffer(const U8String& path) {
 #ifdef _WIN32
-    m_file_handle_ =
-        CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    U16String wide_path;
+    StrUtil::convertUTF8ToUTF16(path, wide_path);
+    m_file_handle_ = CreateFileW(wide_path.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                                 FILE_ATTRIBUTE_NORMAL, NULL);
     if (m_file_handle_ == INVALID_HANDLE_VALUE) {
       return;
     }

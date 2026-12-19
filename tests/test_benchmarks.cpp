@@ -300,6 +300,8 @@ TEST_CASE("Quantify 1,000,000-line baseline performance and memory", "[.large-fi
   const double file_mb = static_cast<double>(source.size()) / (1024.0 * 1024.0);
 
   TempFileGuard temp_file{std::filesystem::temp_directory_path() / "codeeditor_bench_1m.cpp"};
+  const File source_file(temp_file.path.u8string());
+  const std::string utf8_path = source_file.Path();
   {
     std::ofstream ofs(temp_file.path, std::ios::binary | std::ios::trunc);
     REQUIRE(ofs.good());
@@ -342,7 +344,7 @@ TEST_CASE("Quantify 1,000,000-line baseline performance and memory", "[.large-fi
     const double mem_before = CurrentMemoryMB();
     std::shared_ptr<ce::CoreDocument> doc;
     const double load_ms = MeasureMs([&] {
-      auto buf = std::make_unique<ce::MappedFileTextBuffer>(temp_file.path.string());
+      auto buf = std::make_unique<ce::MappedFileTextBuffer>(utf8_path);
       REQUIRE(buf->isValid());
       doc = std::make_shared<ce::CoreDocument>(std::move(buf));
     });
@@ -368,7 +370,7 @@ TEST_CASE("Quantify 1,000,000-line baseline performance and memory", "[.large-fi
   // -------------------------------------------------------------------------
   std::printf("\n[2] Jump & Scroll Near Line 999,000\n");
   {
-    auto buf = std::make_unique<ce::MappedFileTextBuffer>(temp_file.path.string());
+    auto buf = std::make_unique<ce::MappedFileTextBuffer>(utf8_path);
     auto doc = std::make_shared<ce::CoreDocument>(std::move(buf));
     auto measurer = std::make_shared<ConfigurableMeasurer>(20.0F);
     ce::EditorCore editor(measurer, ce::CoreOptions{});
@@ -411,7 +413,7 @@ TEST_CASE("Quantify 1,000,000-line baseline performance and memory", "[.large-fi
 
   for (std::size_t target : {100'000UL, 300'000UL, 999'000UL}) {
     const double mem_before = CurrentMemoryMB();
-    auto buf = std::make_unique<ce::MappedFileTextBuffer>(temp_file.path.string());
+    auto buf = std::make_unique<ce::MappedFileTextBuffer>(utf8_path);
     auto doc = std::make_shared<ce::CoreDocument>(std::move(buf));
     auto measurer = std::make_shared<ConfigurableMeasurer>(20.0F);
     ce::EditorCore editor(measurer, ce::CoreOptions{});
@@ -430,7 +432,7 @@ TEST_CASE("Quantify 1,000,000-line baseline performance and memory", "[.large-fi
   // -------------------------------------------------------------------------
   std::printf("\n[3] Core Editing Latency (1,000,000 Lines)\n");
   {
-    auto buf = std::make_unique<ce::MappedFileTextBuffer>(temp_file.path.string());
+    auto buf = std::make_unique<ce::MappedFileTextBuffer>(utf8_path);
     auto doc = std::make_shared<ce::CoreDocument>(std::move(buf));
     auto measurer = std::make_shared<ConfigurableMeasurer>(20.0F);
     ce::EditorCore editor(measurer, ce::CoreOptions{});
@@ -502,7 +504,7 @@ TEST_CASE("Quantify 1,000,000-line baseline performance and memory", "[.large-fi
   // -------------------------------------------------------------------------
   std::printf("\n[4] Decorations & Fold Regions Overhead (1,000,000 Lines)\n");
   {
-    auto buf = std::make_unique<ce::MappedFileTextBuffer>(temp_file.path.string());
+    auto buf = std::make_unique<ce::MappedFileTextBuffer>(utf8_path);
     auto doc = std::make_shared<ce::CoreDocument>(std::move(buf));
     auto measurer = std::make_shared<ConfigurableMeasurer>(20.0F);
     ce::EditorCore editor(measurer, ce::CoreOptions{});
@@ -561,7 +563,7 @@ TEST_CASE("Quantify 1,000,000-line baseline performance and memory", "[.large-fi
   // -------------------------------------------------------------------------
   std::printf("\n[5] IME / Global UTF-16 Offset Queries (1,000,000 Lines)\n");
   {
-    auto buf = std::make_unique<ce::MappedFileTextBuffer>(temp_file.path.string());
+    auto buf = std::make_unique<ce::MappedFileTextBuffer>(utf8_path);
     auto doc = std::make_shared<ce::CoreDocument>(std::move(buf));
     doc->insertU8Text({10, 0}, "x");
 
@@ -591,7 +593,7 @@ TEST_CASE("Quantify 1,000,000-line baseline performance and memory", "[.large-fi
   // -------------------------------------------------------------------------
   std::printf("\n[6] Double-Precision Vertical Scroll Accuracy at Line 999,000\n");
   for (float lh : {20.0F, 21.3F, 28.0F}) {
-    auto buf = std::make_unique<ce::MappedFileTextBuffer>(temp_file.path.string());
+    auto buf = std::make_unique<ce::MappedFileTextBuffer>(utf8_path);
     auto doc = std::make_shared<ce::CoreDocument>(std::move(buf));
     auto measurer = std::make_shared<ConfigurableMeasurer>(lh);
     ce::EditorCore editor(measurer, ce::CoreOptions{});
@@ -619,7 +621,7 @@ TEST_CASE("Quantify 1,000,000-line baseline performance and memory", "[.large-fi
   {
     const double mem_before = CurrentMemoryMB();
     const ce::EditorController editor;
-    const ce::Document file_doc = ce::Document::FromFile(File(temp_file.path.string()));
+    const ce::Document file_doc = ce::Document::FromFile(source_file);
     const BenchApp app([&] {
       return ce::CodeEditor(editor, {.document = file_doc});
     });

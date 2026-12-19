@@ -619,7 +619,9 @@ TEST_CASE("Document from a local file preserves empty and mixed-ending lines", "
 }
 
 TEST_CASE("Document opens a local file with a Unicode name", "[document][file]") {
-  const TemporaryDocumentFile source(u8"\u6d4b\u8bd5.txt");
+  const auto name = GENERATE(u8"\u6d4b\u8bd5.txt", u8"note-\U0001f642.txt");
+  const TemporaryDocumentFile source(name);
+  INFO(source.file.Path());
   const std::string text = "first\nsecond";
   REQUIRE(source.file.WriteString(text));
   const auto bytes = source.file.ReadString();
