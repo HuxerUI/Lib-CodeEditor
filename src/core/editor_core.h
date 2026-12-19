@@ -229,6 +229,9 @@ namespace huxerui::codeeditor {
     /// @return Exact change info
     EditorActionResult insertText(const U8String& text);
 
+    /// Insert clipboard or provider text verbatim after settling any active composition.
+    EditorActionResult insertLiteralText(const U8String& text);
+
     /// Replace text in given range (atomic op, for exact replace cases like textEdit)
     /// @param range Text range to replace (same as insert when start == end)
     /// @param new_text New text after replace (same as delete when empty)

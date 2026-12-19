@@ -608,11 +608,34 @@ TEST_CASE("An empty paste leaves selected code and its redo history intact", "[u
   REQUIRE(editor.Undo());
   const ce::TextRange selection{{0, 0}, {0, 5}};
   REQUIRE(editor.SetSelection(selection));
-  editor.PasteFromClipboard();
+  CHECK_FALSE(editor.PasteFromClipboard());
   CHECK(editor.GetDocument()->GetText() == "value()");
   CHECK(editor.GetSelection() == selection);
   CHECK_FALSE(editor.CanUndo());
   CHECK(editor.CanRedo());
+}
+
+TEST_CASE("A single pasted bracket replaces the selection and stays separate from typing", "[ui][clipboard][undo]") {
+  const ce::EditorController editor;
+  std::shared_ptr<Clipboard> clipboard;
+  const UiTestApp app([&] {
+    clipboard = UseApplication().Clipboard();
+    return ce::CodeEditor(editor, {.document = "code"});
+  });
+  UiTest ui(app.app);
+  ui.Pump();
+  REQUIRE(clipboard);
+  REQUIRE(clipboard->WriteText("("));
+  const ce::TextRange selection{{0, 4}, {0, 0}};
+  REQUIRE(editor.SetSelection(selection));
+  REQUIRE(editor.PasteFromClipboard());
+  REQUIRE(editor.GetDocument()->GetText() == "(");
+  REQUIRE(editor.InsertText("x"));
+  REQUIRE(editor.Undo());
+  REQUIRE(editor.GetDocument()->GetText() == "(");
+  REQUIRE(editor.Undo());
+  CHECK(editor.GetSelection() == selection);
+  CHECK(editor.GetDocument()->GetText() == "code");
 }
 
 TEST_CASE("Cut and paste round-trip a backwards Unicode selection across CRLF", "[ui][ide][clipboard]") {

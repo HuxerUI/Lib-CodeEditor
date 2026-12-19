@@ -2022,6 +2022,24 @@ TEST_CASE("ClearSearch releases the active match but preserves an unrelated sele
   }
 }
 
+TEST_CASE("A newline provider can explicitly suppress inherited indentation", "[ui][newline]") {
+  const ce::EditorController editor;
+  const auto action = std::make_shared<NewLineSource>(ce::NewLineAction{"\n"});
+  const TestApplication app([&] {
+    return ce::CodeEditor(editor, {
+        .document = "  end", .settings = {.auto_indent_mode = ce::AutoIndentMode::KEEP_INDENT},
+        .newline_action_providers = {action},
+    });
+  });
+  UiTest ui(app.app);
+  ui.TapAt({80, 12});
+  REQUIRE(editor.SetCursorPosition({0, 5}));
+  ui.PressKey(Key::Enter);
+  CHECK(editor.GetDocument()->GetText() == "  end\n");
+  REQUIRE(editor.Undo());
+  CHECK(editor.GetDocument()->GetText() == "  end");
+}
+
 TEST_CASE("CodeEditor routes custom chords, newline providers, folds and search through the mounted session") {
   const ce::EditorController editor;
   const auto skip = std::make_shared<NewLineSource>(std::nullopt);

@@ -813,6 +813,14 @@ namespace huxerui::codeeditor {
     return finishAction(before, EditorActionSource::PROGRAMMATIC, resolution.handled, std::move(resolution));
   }
 
+  EditorActionResult EditorCore::insertLiteralText(const U8String& text) {
+    if (text.empty()) return {};
+    const ActionSnapshot before = captureActionSnapshot();
+    TextEditResult result = finishCompositionForAction();
+    appendTextEditResult(result, replaceTextInternal(m_caret_.normalizedSelection(), text));
+    return finishAction(before, EditorActionSource::PROGRAMMATIC, result.handled, std::move(result));
+  }
+
   EditorActionResult EditorCore::replaceText(const TextRange& range, const U8String& new_text) {
     const ActionSnapshot before = captureActionSnapshot();
     TextEditResult resolution = finishCompositionForAction();

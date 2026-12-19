@@ -1522,7 +1522,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
   bool Paste() {
     if (settings_.read_only || !clipboard_) return false;
     const auto text = clipboard_->ReadText();
-    return text && Dispatch(core_->insertText(*text));
+    return text && !text->empty() && Dispatch(core_->insertLiteralText(*text));
   }
 
   static void ValidateSettings(const EditorSettings& settings) {
@@ -1945,7 +1945,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     for (const auto& provider : newline_providers_) {
       try {
         if (auto action = provider->ProvideNewLineAction(context)) {
-          if (!action->text.empty()) Dispatch(core_->insertText(action->text));
+          if (!action->text.empty()) Dispatch(core_->insertLiteralText(action->text));
           return true;
         }
       } catch (const std::exception& error) {
