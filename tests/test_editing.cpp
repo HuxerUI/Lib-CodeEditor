@@ -1302,6 +1302,69 @@ TEST_CASE("Moving and duplicating code blocks keep a CRLF file consistent", "[co
   CHECK(h.doc->getU8Text() == expected);
 }
 
+TEST_CASE("Line commands reuse the local terminator, including on the last line", "[core][line_ops][eol]") {
+  const auto eol = GENERATE(std::string("\r\n"), std::string("\r"), std::string("\n"));
+  const std::string original = "head" + eol + "  end";
+  EditHarness h(original);
+  h.editor.setCursorPosition({1, 5});
+  auto expected = original;
+  SECTION("Enter") {
+    h.editor.setAutoIndentMode(ce::AutoIndentMode::KEEP_INDENT);
+    REQUIRE(h.pressKey(ce::KeyCode::ENTER).handled);
+    expected += eol + "  ";
+  }
+  SECTION("Insert above") {
+    REQUIRE(h.editor.insertLineAbove().handled);
+    expected = "head" + eol + eol + "  end";
+  }
+  SECTION("Insert below") {
+    REQUIRE(h.editor.insertLineBelow().handled);
+    expected += eol;
+  }
+  SECTION("Duplicate final line") {
+    REQUIRE(h.editor.copyLineDown().handled);
+    expected += eol + "  end";
+  }
+  REQUIRE(h.doc->getU8Text() == expected);
+  REQUIRE(h.editor.undo().handled);
+  CHECK(h.doc->getU8Text() == original);
+  REQUIRE(h.editor.redo().handled);
+  CHECK(h.doc->getU8Text() == expected);
+}
+
+TEST_CASE("Moving a mixed ending block keeps its internal separator and final selection", "[core][line_ops][eol]") {
+  EditHarness h("first\r\nlonger\nx");
+  h.editor.setSelection({{2, 0}, {0, 0}});
+  REQUIRE(h.editor.moveLineDown().handled);
+  CHECK(h.doc->getU8Text() == "x\nfirst\r\nlonger");
+  CHECK(h.editor.getSelection() == ce::TextRange{{2, 6}, {1, 0}});
+  REQUIRE(h.editor.undo().handled);
+  CHECK(h.doc->getU8Text() == "first\r\nlonger\nx");
+}
+
+TEST_CASE("Moving or deleting next to an empty line keeps distinct CR and LF breaks", "[core][line_ops][eol]") {
+  EditHarness h("a\rb\n\nc");
+  h.editor.setCursorPosition({1, 0});
+  SECTION("Move past the blank line") {
+    REQUIRE(h.editor.moveLineDown().handled);
+    CHECK(h.doc->getLineCount() == 4);
+    CHECK(h.doc->getLineU8Text(1).empty());
+    CHECK(h.doc->getLineU8Text(2) == "b");
+  }
+  SECTION("Delete the line before the blank line") {
+    REQUIRE(h.editor.deleteLine().handled);
+    CHECK(h.doc->getLineCount() == 3);
+    CHECK(h.doc->getLineU8Text(1).empty());
+  }
+  SECTION("Enter at the start of the line") {
+    REQUIRE(h.pressKey(ce::KeyCode::ENTER).handled);
+    CHECK(h.doc->getLineCount() == 5);
+    CHECK(h.doc->getLineU8Text(2) == "b");
+  }
+  REQUIRE(h.editor.undo().handled);
+  CHECK(h.doc->getU8Text() == "a\rb\n\nc");
+}
+
 TEST_CASE("Moving a whole-line selection to EOF keeps the last line selected", "[core][ide][line_ops][undo]") {
   const bool reverse = GENERATE(false, true);
   CAPTURE(reverse);

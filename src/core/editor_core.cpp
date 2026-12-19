@@ -18,12 +18,38 @@ namespace huxerui::codeeditor {
              && left.range.end == right.range.start;
     }
 
+    const char* localLineEnding(const CoreDocument& document, size_t line) {
+      LineEnding ending = document.getLineEnding(line);
+      if (ending == LineEnding::NONE && line > 0) ending = document.getLineEnding(line - 1);
+      if (ending == LineEnding::CRLF) return "\r\n";
+      return ending == LineEnding::CR ? "\r" : "\n";
+    }
+
     bool followsCr(const CoreDocument& document, TextPosition pos) {
       return pos.column == 0 && pos.line > 0 && document.getLineEnding(pos.line - 1) == LineEnding::CR;
     }
 
     bool precedesLf(const CoreDocument& document, TextPosition pos) {
       return document.getLineEnding(pos.line) == LineEnding::LF && pos.column == document.getLineColumns(pos.line);
+    }
+
+    // Line commands must keep two logical breaks even if moving an empty line brings CR and LF together.
+    void preserveLineBreaks(const CoreDocument& document, const TextRange& range, U8String& text) {
+      if (text.empty()) {
+        if (followsCr(document, range.start) && precedesLf(document, range.end)) text = "\r";
+        return;
+      }
+      if (text.front() == '\n' && followsCr(document, range.start)) text.insert(text.begin(), '\r');
+      if (text.back() == '\r' && precedesLf(document, range.end)) text.push_back('\n');
+    }
+
+    U8String joinLineBlocks(U8String left, std::string_view separator, const U8String& right) {
+      if ((left.ends_with('\r') && separator == "\n") || (separator == "\r" && right.starts_with('\n'))) {
+        separator = "\r\n";
+      }
+      left += separator;
+      left += right;
+      return left;
     }
 
     // A logical position cannot address the middle of CRLF. Include the original terminator
@@ -739,7 +765,7 @@ namespace huxerui::codeeditor {
         }
         break;
       case EditorBuiltinCommand::INSERT_NEWLINE:
-        edit_result = insertTextInternal("\n");
+        edit_result = insertNewLineInternal(true);
         break;
       case EditorBuiltinCommand::INSERT_LINE_ABOVE:
         edit_result = insertLineAboveInternal();
@@ -756,16 +782,16 @@ namespace huxerui::codeeditor {
         handled = edit_result.handled;
         break;
       case EditorBuiltinCommand::MOVE_LINE_UP:
-        edit_result = moveLineUpInternal();
+        edit_result = moveLinesInternal(false);
         break;
       case EditorBuiltinCommand::MOVE_LINE_DOWN:
-        edit_result = moveLineDownInternal();
+        edit_result = moveLinesInternal(true);
         break;
       case EditorBuiltinCommand::COPY_LINE_UP:
-        edit_result = copyLineUpInternal();
+        edit_result = copyLinesInternal(false);
         break;
       case EditorBuiltinCommand::COPY_LINE_DOWN:
-        edit_result = copyLineDownInternal();
+        edit_result = copyLinesInternal(true);
         break;
       case EditorBuiltinCommand::DELETE_LINE:
         edit_result = deleteLineInternal();
@@ -978,7 +1004,7 @@ namespace huxerui::codeeditor {
   EditorActionResult EditorCore::moveLineUp() {
     const ActionSnapshot before = captureActionSnapshot();
     TextEditResult resolution = finishCompositionForAction();
-    TextEditResult edit_result = moveLineUpInternal();
+    TextEditResult edit_result = moveLinesInternal(false);
     appendTextEditResult(resolution, std::move(edit_result));
     return finishAction(before, EditorActionSource::PROGRAMMATIC, resolution.handled, std::move(resolution));
   }
@@ -986,7 +1012,7 @@ namespace huxerui::codeeditor {
   EditorActionResult EditorCore::moveLineDown() {
     const ActionSnapshot before = captureActionSnapshot();
     TextEditResult resolution = finishCompositionForAction();
-    TextEditResult edit_result = moveLineDownInternal();
+    TextEditResult edit_result = moveLinesInternal(true);
     appendTextEditResult(resolution, std::move(edit_result));
     return finishAction(before, EditorActionSource::PROGRAMMATIC, resolution.handled, std::move(resolution));
   }
@@ -994,7 +1020,7 @@ namespace huxerui::codeeditor {
   EditorActionResult EditorCore::copyLineUp() {
     const ActionSnapshot before = captureActionSnapshot();
     TextEditResult resolution = finishCompositionForAction();
-    TextEditResult edit_result = copyLineUpInternal();
+    TextEditResult edit_result = copyLinesInternal(false);
     appendTextEditResult(resolution, std::move(edit_result));
     return finishAction(before, EditorActionSource::PROGRAMMATIC, resolution.handled, std::move(resolution));
   }
@@ -1002,7 +1028,7 @@ namespace huxerui::codeeditor {
   EditorActionResult EditorCore::copyLineDown() {
     const ActionSnapshot before = captureActionSnapshot();
     TextEditResult resolution = finishCompositionForAction();
-    TextEditResult edit_result = copyLineDownInternal();
+    TextEditResult edit_result = copyLinesInternal(true);
     appendTextEditResult(resolution, std::move(edit_result));
     return finishAction(before, EditorActionSource::PROGRAMMATIC, resolution.handled, std::move(resolution));
   }
@@ -2409,29 +2435,27 @@ namespace huxerui::codeeditor {
 
 #pragma region[Editing & Cursor Internals]
 
+  TextEditResult EditorCore::insertNewLineInternal(bool use_local_ending) {
+    if (m_document_ == nullptr || m_settings_.read_only) return {};
+    const TextRange range = m_caret_.normalizedSelection();
+    U8String ending = use_local_ending ? localLineEnding(*m_document_, range.start.line) : "\n";
+    if (m_settings_.auto_indent_mode == AutoIndentMode::KEEP_INDENT) {
+      const auto prefix = m_document_->getLineSliceU16(range.start.line, 0, 256);
+      for (auto ch : prefix) {
+        if (ch != u' ' && ch != u'\t') break;
+        ending += static_cast<char>(ch);
+      }
+    }
+    if (use_local_ending) preserveLineBreaks(*m_document_, range, ending);
+    return replaceTextInternal(range, ending);
+  }
+
   TextEditResult EditorCore::insertTextInternal(const U8String& text) {
     if (m_document_ == nullptr || m_settings_.read_only) return {};
     if (text.empty() && !hasSelection()) return {};
+    if (text == "\n") return insertNewLineInternal(false);
 
-    // Auto-indent: when inserting a newline with KEEP_INDENT enabled, append previous line's leading whitespace
-    U8String actual_text = text;
-    if (text == "\n" && m_settings_.auto_indent_mode == AutoIndentMode::KEEP_INDENT) {
-      size_t current_line = hasSelection() ? m_caret_.normalizedSelection().start.line : m_caret_.active.line;
-      const U16String indent_prefix = m_document_->getLineSliceU16(current_line, 0, 256);
-      U8String indent;
-      for (auto ch : indent_prefix) {
-        if (ch == CHAR16(' ') || ch == CHAR16('\t')) {
-          indent += static_cast<char>(ch);
-        } else {
-          break;
-        }
-      }
-      if (!indent.empty()) {
-        actual_text = "\n" + indent;
-      }
-    }
-
-    if (!m_auto_closing_pairs_.empty() && !text.empty() && text != "\n" && !isInLinkedEditing()) {
+    if (!m_auto_closing_pairs_.empty() && !text.empty() && !isInLinkedEditing()) {
       auto it = text.begin();
       auto next_it = it;
       char32_t input_char = StrUtil::utf8Next(next_it, text.end());
@@ -2526,8 +2550,7 @@ namespace huxerui::codeeditor {
 
     const TextRange range =
         hasSelection() ? m_caret_.normalizedSelection() : TextRange{m_caret_.active, m_caret_.active};
-    TextEditResult result = replaceTextInternal(
-        range, actual_text, text.size() == 1 && text.front() != '\n' && text.front() != '\r');
+    TextEditResult result = replaceTextInternal(range, text, text.size() == 1 && text.front() != '\r');
     LOGD("EditorCore::insertText, cursor = %s", m_caret_.active.dump().c_str());
     return result;
   }
@@ -2723,177 +2746,70 @@ namespace huxerui::codeeditor {
     return {};
   }
 
-  TextEditResult EditorCore::moveLineUpInternal() {
+  TextRange EditorCore::selectedLineBlock() const {
+    const TextRange selection = m_caret_.normalizedSelection();
+    size_t last = selection.end.line;
+    if (last > selection.start.line && selection.end.column == 0) --last;
+    return {{selection.start.line, 0}, {last, m_document_->getLineColumns(last)}};
+  }
+
+  TextEditResult EditorCore::moveLinesInternal(bool down) {
     if (m_document_ == nullptr || m_settings_.read_only) return {};
+    const TextRange block = selectedLineBlock();
+    const size_t count = m_document_->getLineCount();
+    if (down ? block.end.line + 1 >= count : block.start.line == 0) return {};
 
-    size_t first_line, last_line;
-    if (hasSelection()) {
-      TextRange sel = m_caret_.normalizedSelection();
-      first_line = sel.start.line;
-      last_line = sel.end.column > 0 ? sel.end.line : (sel.end.line > sel.start.line ? sel.end.line - 1 : sel.end.line);
-    } else {
-      first_line = last_line = m_caret_.active.line;
-    }
+    const size_t neighbor = down ? block.end.line + 1 : block.start.line - 1;
+    const TextPosition start = down ? block.start : TextPosition{neighbor, 0};
+    const TextPosition end = down ? TextPosition{neighbor, m_document_->getLineColumns(neighbor)} : block.end;
+    const auto separator = localLineEnding(*m_document_, down ? block.end.line : neighbor);
+    auto text = down ? joinLineBlocks(m_document_->getLineU8Text(neighbor), separator, m_document_->getU8Text(block))
+                     : joinLineBlocks(m_document_->getU8Text(block), separator, m_document_->getLineU8Text(neighbor));
+    preserveLineBreaks(*m_document_, {start, end}, text);
 
-    if (first_line == 0) return {};
-
-    U8String prev_text =
-        m_document_->getU8Text({{first_line - 1, 0}, {first_line - 1, m_document_->getLineColumns(first_line - 1)}});
-    U8String block_text;
-    for (size_t i = first_line; i <= last_line; ++i) {
-      block_text += m_document_->getU8Text({{i, 0}, {i, m_document_->getLineColumns(i)}});
-      if (i < last_line) block_text += "\n";
-    }
-
-    TextRange full_range = {{first_line - 1, 0}, {last_line, m_document_->getLineColumns(last_line)}};
-    U8String new_text = block_text + "\n" + prev_text;
-
-    const CaretState caret_before = m_caret_;
+    const CaretState before = m_caret_;
     cancelLinkedEditingInternal();
-    auto result = applyReplacement(full_range, new_text);
+    auto result = applyReplacement({start, end}, text);
     if (result.contentChanged()) {
-      CaretState caret_after = caret_before;
-      caret_after.anchor.line = caret_after.anchor.line > 0 ? caret_after.anchor.line - 1 : 0;
-      caret_after.active.line = caret_after.active.line > 0 ? caret_after.active.line - 1 : 0;
-      restoreCaretState(caret_after);
-    }
-    finishEdit(result, caret_before);
-    if (result.contentChanged()) {
+      const auto moved = [&](TextPosition pos) {
+        pos = pos.withLineDelta(down ? 1 : -1);
+        // A whole-line selection ending at the next line start may now end at EOF.
+        if (pos.line >= count) return TextPosition{count - 1, block.end.column};
+        return pos;
+      };
+      restoreCaretState({moved(before.anchor), moved(before.active), before.active_affinity});
       result.change_kind = TextChangeKind::MOVE;
+      finishEdit(result, before);
     }
     return result;
   }
 
-  TextEditResult EditorCore::moveLineDownInternal() {
+  TextEditResult EditorCore::copyLinesInternal(bool down) {
     if (m_document_ == nullptr || m_settings_.read_only) return {};
-
-    size_t first_line, last_line;
-    if (hasSelection()) {
-      TextRange sel = m_caret_.normalizedSelection();
-      first_line = sel.start.line;
-      last_line = sel.end.column > 0 ? sel.end.line : (sel.end.line > sel.start.line ? sel.end.line - 1 : sel.end.line);
-    } else {
-      first_line = last_line = m_caret_.active.line;
-    }
-
-    size_t line_count = m_document_->getLineCount();
-    if (last_line + 1 >= line_count) return {};
-
-    U8String next_text =
-        m_document_->getU8Text({{last_line + 1, 0}, {last_line + 1, m_document_->getLineColumns(last_line + 1)}});
-    U8String block_text;
-    for (size_t i = first_line; i <= last_line; ++i) {
-      block_text += m_document_->getU8Text({{i, 0}, {i, m_document_->getLineColumns(i)}});
-      if (i < last_line) block_text += "\n";
-    }
-
-    TextRange full_range = {{first_line, 0}, {last_line + 1, m_document_->getLineColumns(last_line + 1)}};
-    U8String new_text = next_text + "\n" + block_text;
-
-    const CaretState caret_before = m_caret_;
+    const TextRange block = selectedLineBlock();
+    const TextPosition pos = down ? block.end : block.start;
+    const auto separator = localLineEnding(*m_document_, block.end.line);
+    auto text = down ? joinLineBlocks({}, separator, m_document_->getU8Text(block))
+                     : joinLineBlocks(m_document_->getU8Text(block), separator, {});
+    preserveLineBreaks(*m_document_, {pos, pos}, text);
     cancelLinkedEditingInternal();
-    auto result = applyReplacement(full_range, new_text);
-    if (result.contentChanged()) {
-      CaretState caret_after = caret_before;
-      ++caret_after.anchor.line;
-      ++caret_after.active.line;
-      restoreCaretState(caret_after);
-    }
-    finishEdit(result, caret_before);
-    if (result.contentChanged()) {
-      result.change_kind = TextChangeKind::MOVE;
-    }
-    return result;
-  }
-
-  TextEditResult EditorCore::copyLineUpInternal() {
-    if (m_document_ == nullptr || m_settings_.read_only) return {};
-
-    size_t first_line, last_line;
-    if (hasSelection()) {
-      TextRange sel = m_caret_.normalizedSelection();
-      first_line = sel.start.line;
-      last_line = sel.end.column > 0 ? sel.end.line : (sel.end.line > sel.start.line ? sel.end.line - 1 : sel.end.line);
-    } else {
-      first_line = last_line = m_caret_.active.line;
-    }
-
-    U8String block_text;
-    for (size_t i = first_line; i <= last_line; ++i) {
-      block_text += m_document_->getU8Text({{i, 0}, {i, m_document_->getLineColumns(i)}});
-      if (i < last_line) block_text += "\n";
-    }
-
-    // Insert copied line block + newline at the start of first_line
-    TextPosition insert_pos = {first_line, 0};
-    U8String insert_text = block_text + "\n";
-
-    cancelLinkedEditingInternal();
-    auto result = applyEdit({insert_pos, insert_pos}, insert_text);
-
-    return result;
-  }
-
-  TextEditResult EditorCore::copyLineDownInternal() {
-    if (m_document_ == nullptr || m_settings_.read_only) return {};
-
-    size_t first_line, last_line;
-    if (hasSelection()) {
-      TextRange sel = m_caret_.normalizedSelection();
-      first_line = sel.start.line;
-      last_line = sel.end.column > 0 ? sel.end.line : (sel.end.line > sel.start.line ? sel.end.line - 1 : sel.end.line);
-    } else {
-      first_line = last_line = m_caret_.active.line;
-    }
-
-    U8String block_text;
-    for (size_t i = first_line; i <= last_line; ++i) {
-      block_text += m_document_->getU8Text({{i, 0}, {i, m_document_->getLineColumns(i)}});
-      if (i < last_line) block_text += "\n";
-    }
-
-    // Insert newline + copied line block at the end of last_line
-    uint32_t last_cols = m_document_->getLineColumns(last_line);
-    TextPosition insert_pos = {last_line, last_cols};
-    U8String insert_text = "\n" + block_text;
-
-    cancelLinkedEditingInternal();
-    auto result = applyEdit({insert_pos, insert_pos}, insert_text);
-
-    return result;
+    return applyEdit({pos, pos}, text);
   }
 
   TextEditResult EditorCore::deleteLineInternal() {
     if (m_document_ == nullptr || m_settings_.read_only) return {};
-
-    size_t first_line, last_line;
-    if (hasSelection()) {
-      TextRange sel = m_caret_.normalizedSelection();
-      first_line = sel.start.line;
-      last_line = sel.end.column > 0 ? sel.end.line : (sel.end.line > sel.start.line ? sel.end.line - 1 : sel.end.line);
-    } else {
-      first_line = last_line = m_caret_.active.line;
+    TextRange range = selectedLineBlock();
+    if (range.end.line + 1 < m_document_->getLineCount()) {
+      range.end = {range.end.line + 1, 0};
+    } else if (range.start.line > 0) {
+      --range.start.line;
+      range.start.column = m_document_->getLineColumns(range.start.line);
     }
-
-    size_t line_count = m_document_->getLineCount();
-    TextRange del_range;
-    if (last_line + 1 < line_count) {
-      // Delete the line block + following newline
-      del_range = {{first_line, 0}, {last_line + 1, 0}};
-    } else if (first_line > 0) {
-      // Last lines: delete preceding newline + line block
-      del_range = {{first_line - 1, m_document_->getLineColumns(first_line - 1)},
-                   {last_line, m_document_->getLineColumns(last_line)}};
-    } else {
-      // Only line: clear content
-      del_range = {{0, 0}, {last_line, m_document_->getLineColumns(last_line)}};
-    }
-
-    if (!del_range.isCollapsed()) {
-      cancelLinkedEditingInternal();
-    }
-    auto result = applyEdit(del_range, "");
-    return result;
+    if (range.isCollapsed()) return {};
+    cancelLinkedEditingInternal();
+    U8String replacement;
+    preserveLineBreaks(*m_document_, range, replacement);
+    return applyEdit(range, replacement);
   }
 
   TextEditResult EditorCore::insertLineAboveInternal() {
@@ -2904,7 +2820,7 @@ namespace huxerui::codeeditor {
 
     const CaretState caret_before = m_caret_;
     cancelLinkedEditingInternal();
-    auto result = applyReplacement({insert_pos, insert_pos}, "\n");
+    auto result = applyReplacement({insert_pos, insert_pos}, localLineEnding(*m_document_, line > 0 ? line - 1 : 0));
 
     // Keep cursor on the newly inserted empty line
     if (result.contentChanged()) {
@@ -2923,9 +2839,7 @@ namespace huxerui::codeeditor {
     TextPosition insert_pos = {line, line_cols};
 
     cancelLinkedEditingInternal();
-    auto result = applyEdit({insert_pos, insert_pos}, "\n");
-    // applyEdit has already moved cursor to the start of the new line
-    return result;
+    return applyEdit({insert_pos, insert_pos}, localLineEnding(*m_document_, line));
   }
 
   TextEditResult EditorCore::replayHistory(TextChangeKind kind) {

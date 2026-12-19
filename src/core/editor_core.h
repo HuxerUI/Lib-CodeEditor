@@ -809,15 +809,15 @@ namespace huxerui::codeeditor {
 
 #pragma region[Editing & Cursor Internals]
 
+    TextEditResult insertNewLineInternal(bool use_local_ending);
     TextEditResult insertTextInternal(const U8String& text);
     TextEditResult replaceTextInternal(const TextRange& range, const U8String& new_text, bool allows_merge = false);
     TextEditResult deleteTextInternal(const TextRange& range);
     TextEditResult backspaceInternal();
     TextEditResult deleteForwardInternal();
-    TextEditResult moveLineUpInternal();
-    TextEditResult moveLineDownInternal();
-    TextEditResult copyLineUpInternal();
-    TextEditResult copyLineDownInternal();
+    TextRange selectedLineBlock() const;
+    TextEditResult moveLinesInternal(bool down);
+    TextEditResult copyLinesInternal(bool down);
     TextEditResult deleteLineInternal();
     TextEditResult insertLineAboveInternal();
     TextEditResult insertLineBelowInternal();
