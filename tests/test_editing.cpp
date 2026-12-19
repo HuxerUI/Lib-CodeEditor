@@ -47,7 +47,144 @@ struct EditHarness {
   }
 };
 
+void RequireWrappedCluster(const std::string& cluster, ce::WrapMode mode) {
+  EditHarness h(std::string(8192, 'x'));
+  h.editor.setWrapMode(mode);
+  h.editor.buildRenderModel(h.model);
+  REQUIRE(h.model.lines.size() >= 2);
+  REQUIRE_FALSE(h.model.lines[1].runs.empty());
+  const auto boundary = h.model.lines[1].runs.front().column;
+  REQUIRE(boundary > 1);
+
+  // Straddle the measured boundary so this also exercises different viewport widths and gutters.
+  const ce::TextPosition start{0, boundary - 1};
+  REQUIRE(h.editor.replaceText({start, start}, cluster).handled);
+  h.editor.buildRenderModel(h.model);
+  std::string visible;
+  std::size_t whole_rows = 0;
+  for (const auto& row : h.model.lines) {
+    std::string text;
+    for (const auto& run : row.runs) {
+      if (run.type != ce::VisualRunType::TEXT) continue;
+      ce::U16String decoded;
+      ce::StrUtil::convertUTF8ToUTF16(run.utf8_text, decoded);
+      CHECK(decoded == run.text);
+      text += run.utf8_text;
+    }
+    if (text.find(cluster) != std::string::npos) ++whole_rows;
+    visible += text;
+  }
+  CHECK(whole_rows == 1);
+  CHECK(visible.find(cluster) == boundary - 1);
+  h.editor.setCursorPosition(start);
+  h.editor.moveCursorRight();
+  CHECK(h.editor.getCursorPosition() == ce::TextPosition{0, start.column + ce::StrUtil::utf16Length(cluster)});
+  REQUIRE(h.editor.backspace().handled);
+  REQUIRE(h.doc->getU8Text() == std::string(8192, 'x'));
+}
+
 }  // namespace
+
+TEST_CASE("Virtual wrap keeps a surrogate pair together at a row boundary", "[core][wrap][unicode][long_line]") {
+  RequireWrappedCluster("\xF0\x9F\x99\x82", ce::WrapMode::CHAR_BREAK);
+}
+
+TEST_CASE("Virtual wrap keeps extended graphemes on one row", "[core][wrap][unicode][long_line]") {
+  SECTION("combining accent") {
+    RequireWrappedCluster("e\xCC\x81", ce::WrapMode::WORD_BREAK);
+  }
+  SECTION("family joined with ZWJ") {
+    RequireWrappedCluster("\xF0\x9F\x91\xA8\xE2\x80\x8D\xF0\x9F\x91\xA9\xE2\x80\x8D\xF0\x9F\x91\xA7",
+                          ce::WrapMode::WORD_BREAK);
+  }
+}
+
+TEST_CASE("Horizontal long-line windows never cache half a surrogate pair", "[core][unicode][long_line]") {
+  ce::TextStyleRegistry styles;
+  ce::TextLayout layout(std::make_shared<EditingTestMeasurer>(), styles);
+  layout.setViewport({640.0F, 320.0F});
+  layout.setWrapMode(ce::WrapMode::NONE);
+  layout.loadDocument(std::make_shared<ce::CoreDocument>(std::string(8192, 'x')));
+  layout.setViewState({.scroll_x = 16000.0});
+  const auto& probe = layout.layoutLine(0);
+  const auto left = probe.window_start_col;
+  const auto right = probe.window_end_col;
+  REQUIRE(left > 1);
+  REQUIRE(right > left + 1);
+  REQUIRE(right < 8192);
+  std::string text(8192, 'x');
+  text.replace(right - 1, 2, "\xF0\x9F\x99\x82");
+  text.replace(left - 1, 2, "\xF0\x9F\x99\x82");
+  layout.loadDocument(std::make_shared<ce::CoreDocument>(text));
+  const auto& window = layout.layoutLine(0);
+  REQUIRE(window.visual_lines.size() == 1);
+  const auto& runs = window.visual_lines.front().runs;
+  REQUIRE_FALSE(runs.empty());
+  REQUIRE_FALSE(runs.front().text.empty());
+  REQUIRE_FALSE(runs.back().text.empty());
+  CHECK_FALSE(ce::UnicodeUtil::isTrailSurrogate(runs.front().text.front()));
+  CHECK_FALSE(ce::UnicodeUtil::isLeadSurrogate(runs.back().text.back()));
+  CHECK(window.window_start_col < 2000);
+  CHECK(window.window_end_col > 2080);
+}
+
+TEST_CASE("Edits across the long-line threshold keep the final row and caret reachable", "[core][wrap][long_line]") {
+  const auto threshold = ce::TextLayout::kLongLineColumnThreshold;
+  EditHarness h(std::string(threshold - 1, 'x'));
+  h.editor.setWrapMode(ce::WrapMode::CHAR_BREAK);
+  h.editor.gotoPosition(0, threshold - 1);
+  const auto check_end = [&](std::size_t columns) {
+    CAPTURE(columns);
+    h.editor.buildRenderModel(h.model);
+    REQUIRE(h.doc->getLineColumns(0) == columns);
+    REQUIRE(h.editor.getCursorPosition() == ce::TextPosition{0, columns});
+    const auto rect = h.editor.getCursorScreenRect();
+    CHECK(rect.y >= 0.0F);
+    CHECK(rect.y < 320.0F);
+    REQUIRE_FALSE(h.model.lines.empty());
+    REQUIRE_FALSE(h.model.lines.back().runs.empty());
+    const auto& last = h.model.lines.back().runs.back();
+    CHECK(last.column + last.length == columns);
+  };
+  check_end(threshold - 1);
+  REQUIRE(h.editor.insertText("A").handled);
+  check_end(threshold);
+  REQUIRE(h.editor.insertText("B").handled);
+  check_end(threshold + 1);
+  REQUIRE(h.editor.backspace().handled);
+  check_end(threshold);
+  REQUIRE(h.editor.backspace().handled);
+  check_end(threshold - 1);
+  REQUIRE(h.doc->getU8Text() == std::string(threshold - 1, 'x'));
+}
+
+TEST_CASE("CJK, tab and emoji agree on long-line click, selection and deletion positions",
+          "[core][unicode][long_line][interaction]") {
+  const std::string mixed = "\xE4\xB8\xAD\t\xF0\x9F\x99\x82";
+  const std::string prefix(6000, 'a');
+  const std::string suffix(2000, 'b');
+  EditHarness h(prefix + mixed + suffix);
+  h.editor.gotoPosition(0, 6004);
+  h.editor.buildRenderModel(h.model);
+  const auto rect = h.editor.getPositionScreenRect({0, 6002});
+  REQUIRE(rect.x > 0.0F);
+  REQUIRE(rect.x < 640.0F);
+  ce::GestureEvent click;
+  click.points.push_back({rect.x + 1.0F, rect.y + rect.height * 0.5F});
+  click.type = ce::EventType::MOUSE_DOWN;
+  h.editor.handleGestureEvent(click);
+  click.type = ce::EventType::MOUSE_UP;
+  h.editor.handleGestureEvent(click);
+  REQUIRE(h.editor.getCursorPosition() == ce::TextPosition{0, 6002});
+  h.editor.moveCursorRight();
+  REQUIRE(h.editor.getCursorPosition() == ce::TextPosition{0, 6004});
+  h.editor.setSelection({{0, 6000}, {0, 6004}});
+  REQUIRE(h.editor.getSelectedText() == mixed);
+  REQUIRE(h.editor.backspace().handled);
+  REQUIRE(h.doc->getU8Text() == prefix + suffix);
+  REQUIRE(h.editor.undo().handled);
+  REQUIRE(h.doc->getU8Text() == prefix + mixed + suffix);
+}
 
 TEST_CASE("EditorCore auto-closing pairs handle insert, skip-over, context guard, selection wrap, and pair backspace",
           "[core][editing][auto_close]") {

@@ -144,12 +144,20 @@ TEST_CASE("UI keyboard editing handles auto-indent, line ops, undo/redo, and lin
   REQUIRE(editor.GetDocument()->GetLineText(2) == "third");
   REQUIRE(editor.GetDocument()->GetLineText(3) == "second");
 
+  const auto before_delete = editor.GetDocument()->GetText();
   REQUIRE(editor.DeleteLine());
   REQUIRE(editor.GetDocument()->GetLineCount() == 3);
+  REQUIRE(editor.GetDocument()->GetLineText(2) == "third");
+  const auto after_delete = editor.GetDocument()->GetText();
 
   ui.PressKey(Key::Z, {.control = true});
   ui.Pump();
-  REQUIRE(editor.GetDocument()->GetLineCount() == 4);
+  REQUIRE(editor.GetDocument()->GetText() == before_delete);
+  REQUIRE(editor.CanRedo());
+  ui.PressKey(Key::Y, {.control = true});
+  ui.Pump();
+  REQUIRE(editor.GetDocument()->GetText() == after_delete);
+  REQUIRE_FALSE(editor.CanRedo());
 
   // Snippet expansion and Tab navigation in mounted UI session.
   REQUIRE(editor.SetCursorPosition({1, 6}));

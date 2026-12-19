@@ -5,6 +5,7 @@
 #include <huxerui/testing/ui_test.h>
 
 #include <chrono>
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -37,7 +38,255 @@ std::string MakeNumberedDoc(std::size_t line_count, std::string_view prefix = "i
   return out;
 }
 
+struct LiveDiff {
+  ce::DiffController diff;
+  std::vector<ce::DiffResult> updates;
+  std::function<void()> unmount;
+  DiffUiTestApp app{[this] {
+    const auto visible = UseState(true);
+    unmount = [visible] { visible = false; };
+    if (!visible.Get()) return View{};
+    ce::DiffOptions options;
+    options.original.document = "head\nold\ntail";
+    options.modified.document = "head\nnew\ntail";
+    options.diff_settings.recompute_debounce_ms = 80;
+    return ce::DiffEditor(diff, std::move(options))
+        .On<ce::DiffEvents::DiffUpdated>([this](const auto& event) { updates.push_back(event.result); });
+  }};
+  UiTest ui{app.app, {.viewport = {800, 320}}};
+
+  LiveDiff() {
+    ui.UpdateWindowLifecycleState(WindowLifecycleState::Active);
+    ui.PumpUntil([&] { return !updates.empty(); });
+    REQUIRE(updates.back().hunks.size() == 1);
+    updates.clear();
+  }
+};
+
 }  // namespace
+
+TEST_CASE("Live inline diff coalesces rapid edits and publishes the latest revision", "[ui][diff][async]") {
+  const ce::EditorController editor;
+  std::vector<ce::DiffResult> updates;
+  const DiffUiTestApp app([&] {
+    return ce::CodeEditor(editor, {.document = "head\nold\ntail"})
+        .On<ce::EditorEvents::DiffUpdated>([&](const auto& event) { updates.push_back(event.result); });
+  });
+  UiTest ui(app.app);
+  ui.UpdateWindowLifecycleState(WindowLifecycleState::Active);
+  ui.Pump();
+  REQUIRE(editor.SetDiffOriginal("head\nold\ntail", {.recompute_debounce_ms = 80}));
+  updates.clear();
+  REQUIRE(editor.InsertTextAt({0, 0}, "intro\n"));
+  ui.Pump(50ms);
+  REQUIRE(editor.ReplaceText({{2, 0}, {2, 3}}, "changed"));
+  ui.Pump(50ms);
+  REQUIRE(editor.InsertTextAt({3, 4}, "\nend"));
+  ui.Pump(79ms);
+  REQUIRE(updates.empty());
+  ui.PumpUntil([&] { return !updates.empty(); }, {.timeout = 5s, .step = 1ms});
+  ui.Pump(200ms);
+  const auto expected = ce::ComputeDiff("head\nold\ntail", "intro\nhead\nchanged\ntail\nend");
+  REQUIRE(updates.size() == 1);
+  REQUIRE(updates.front() == expected);
+  REQUIRE(editor.GetDiffResult() == expected);
+}
+
+TEST_CASE("Reverting during debounce never overwrites a line shifted into a stale hunk", "[ui][diff][async]") {
+  const auto check_revert = [](UiTest& ui, const ce::EditorController& editor, auto revert) {
+    REQUIRE(editor.GetDocument());
+    REQUIRE(editor.GetDocument()->GetText() == "head\nnew\ntail");
+    REQUIRE(editor.InsertTextAt({0, 0}, "intro\n"));
+    const auto edited = editor.GetDocument()->GetText();
+    REQUIRE(edited == "intro\nhead\nnew\ntail");
+    REQUIRE_FALSE(revert(0));
+    REQUIRE(editor.GetDocument()->GetText() == edited);
+
+    const auto expected = ce::ComputeDiff("head\nold\ntail", edited);
+    REQUIRE(expected.hunks.size() == 2);
+    ui.PumpUntil([&] { return editor.GetDiffResult() == expected; }, {.timeout = 5s, .step = 1ms});
+    REQUIRE(revert(1));
+    REQUIRE(editor.GetDocument()->GetText() == "intro\nhead\nold\ntail");
+    REQUIRE(editor.Undo());
+    REQUIRE(editor.GetDocument()->GetText() == edited);
+  };
+  SECTION("inline") {
+    const ce::EditorController editor;
+    const DiffUiTestApp app([&] { return ce::CodeEditor(editor, {.document = "head\nnew\ntail"}); });
+    UiTest ui(app.app);
+    ui.Pump();
+    REQUIRE(editor.SetDiffOriginal("head\nold\ntail", {.recompute_debounce_ms = 80}));
+    REQUIRE(editor.GetDiffResult() == ce::ComputeDiff("head\nold\ntail", "head\nnew\ntail"));
+    check_revert(ui, editor, [&](std::size_t index) { return editor.RevertDiffHunk(index); });
+  }
+  SECTION("side by side") {
+    LiveDiff live;
+    check_revert(live.ui, live.diff.GetModifiedEditor(), [&](std::size_t index) { return live.diff.RevertHunk(index); });
+  }
+  SECTION("editing the original invalidates transfers in both directions") {
+    LiveDiff live;
+    REQUIRE(live.diff.SetReadOnly(ce::DiffSide::Original, false));
+    REQUIRE(live.diff.GetOriginalEditor().InsertTextAt({0, 0}, "intro\n"));
+    REQUIRE_FALSE(live.diff.ApplyHunk(0, ce::DiffActionDirection::ModifiedToOriginal));
+    REQUIRE_FALSE(live.diff.RevertHunk(0));
+    REQUIRE(live.diff.GetOriginalDocument()->GetText() == "intro\nhead\nold\ntail");
+    REQUIRE(live.diff.GetModifiedDocument()->GetText() == "head\nnew\ntail");
+    REQUIRE(live.diff.SetViewMode(ce::DiffViewMode::Unified));
+    const auto right = live.diff.GetModifiedEditor();
+    REQUIRE_FALSE(right.RevertDiffHunk(0));
+    REQUIRE(live.diff.GetModifiedDocument()->GetText() == "head\nnew\ntail");
+    live.ui.PumpUntil([&] { return !live.updates.empty(); }, {.timeout = 5s, .step = 1ms});
+    REQUIRE(right.RevertDiffHunk(1));
+    REQUIRE(live.diff.GetModifiedDocument()->GetText() == "head\nold\ntail");
+    REQUIRE(right.Undo());
+    REQUIRE(live.diff.GetModifiedDocument()->GetText() == "head\nnew\ntail");
+  }
+}
+
+TEST_CASE("Loading another document pair retires queued diff results", "[ui][diff][async]") {
+  LiveDiff live;
+  REQUIRE(live.diff.GetModifiedEditor().InsertTextAt({0, 0}, "stale\n"));
+  live.ui.Pump(40ms);
+  const ce::Document left("fresh\nleft");
+  const ce::Document right("fresh\nleft\nextra");
+  REQUIRE(live.diff.LoadDocuments(left, right));
+  live.ui.Pump(200ms);
+  live.ui.Pump();
+  REQUIRE(live.diff.GetOriginalEditor().GetDocument() == left);
+  REQUIRE(live.diff.GetModifiedEditor().GetDocument() == right);
+  REQUIRE(live.updates.size() == 1);
+  REQUIRE(live.updates.front() == ce::ComputeDiff(left, right));
+  REQUIRE(live.diff.GetDiffResult() == live.updates.front());
+}
+
+TEST_CASE("Disabling inline diff cancels a pending update", "[ui][diff][async]") {
+  const ce::EditorController editor;
+  std::vector<ce::DiffResult> updates;
+  const DiffUiTestApp app([&] {
+    return ce::CodeEditor(editor, {.document = "new"})
+        .On<ce::EditorEvents::DiffUpdated>([&](const auto& event) { updates.push_back(event.result); });
+  });
+  UiTest ui(app.app);
+  ui.Pump();
+  REQUIRE(editor.SetDiffOriginal("old", {.recompute_debounce_ms = 80}));
+  REQUIRE(editor.InsertTextAt({0, 0}, "prefix\n"));
+  ui.Pump(40ms);
+  REQUIRE(editor.SetDiffOriginal(std::nullopt));
+  REQUIRE_FALSE(editor.GetDiffResult());
+  const auto count = updates.size();
+  ui.Pump(200ms);
+  ui.Pump();
+  REQUIRE(updates.size() == count);
+  REQUIRE_FALSE(editor.GetDiffResult());
+  REQUIRE_FALSE(editor.RevertDiffHunk(0));
+  REQUIRE(editor.GetDocument()->GetText() == "prefix\nnew");
+}
+
+TEST_CASE("Unmounting a live diff retires both panes and pending updates", "[ui][diff][async]") {
+  LiveDiff live;
+  const auto right = live.diff.GetModifiedEditor();
+  const auto left = live.diff.GetOriginalEditor();
+  REQUIRE(right.InsertTextAt({0, 0}, "pending\n"));
+  live.ui.Pump(40ms);
+  live.unmount();
+  live.ui.Pump();
+  REQUIRE_FALSE(right.GetDocument());
+  REQUIRE_FALSE(left.GetDocument());
+  live.ui.Pump(200ms);
+  live.ui.Pump();
+  REQUIRE(live.updates.empty());
+  REQUIRE_FALSE(live.diff.GetDiffResult());
+  REQUIRE_FALSE(live.diff.RevertHunk(0));
+}
+
+TEST_CASE("A pending diff follows the modified document across view mode changes", "[ui][diff][async]") {
+  LiveDiff live;
+  const auto right = live.diff.GetModifiedEditor();
+  const auto document = right.GetDocument();
+  REQUIRE(document);
+  REQUIRE(right.ReplaceText({{1, 0}, {1, 3}}, "old"));
+  live.ui.Pump(40ms);
+  REQUIRE(live.diff.SetViewMode(ce::DiffViewMode::Unified));
+  live.ui.PumpUntil([&] { return !live.updates.empty(); }, {.timeout = 5s, .step = 1ms});
+  REQUIRE(live.updates.back().IsEmpty());
+  REQUIRE(right.GetDocument() == document);
+  REQUIRE(right.Undo());
+  live.ui.Pump(40ms);
+  REQUIRE(live.diff.SetViewMode(ce::DiffViewMode::SideBySide));
+  live.ui.PumpUntil([&] { return live.updates.size() >= 2; }, {.timeout = 5s, .step = 1ms});
+  REQUIRE(live.updates.size() == 2);
+  REQUIRE(live.updates.back() == ce::ComputeDiff("head\nold\ntail", "head\nnew\ntail"));
+  REQUIRE(live.diff.GetModifiedEditor() == right);
+  REQUIRE(right.GetDocument() == document);
+  REQUIRE(right.GetDocument()->GetText() == "head\nnew\ntail");
+}
+
+TEST_CASE("Reverting a strict EOL diff restores the original line terminators", "[ui][diff][roundtrip]") {
+  const ce::EditorController editor;
+  const DiffUiTestApp app([&] { return ce::CodeEditor(editor); });
+  UiTest ui(app.app);
+  ui.Pump();
+  ce::InlineDiffOptions options;
+  options.compare.ignore_eol = false;
+  options.recompute_debounce_ms = 0;
+  const auto check_revert = [&](const std::string& original, const std::string& modified) {
+    const ce::Document document(modified);
+    REQUIRE(editor.LoadDocument(document));
+    REQUIRE(editor.SetDiffOriginal(original, options));
+    const auto before = editor.GetDiffResult();
+    REQUIRE(before);
+    REQUIRE(before->hunks.size() == 1);
+    const bool applied = editor.RevertDiffHunk(0);
+    CHECK(document.GetText() == original);
+    REQUIRE(applied);
+    REQUIRE(editor.GetDiffResult());
+    REQUIRE(editor.GetDiffResult()->IsEmpty());
+    REQUIRE(editor.Undo());
+    REQUIRE(document.GetText() == modified);
+    REQUIRE(editor.GetDiffResult() == before);
+  };
+  SECTION("restore CRLF") { check_revert("first\r\nlast", "first\nlast"); }
+  SECTION("restore CR") { check_revert("first\rlast", "first\nlast"); }
+  SECTION("restore LF") { check_revert("first\nlast", "first\rlast"); }
+}
+
+TEST_CASE("Reverse hunk transfer requires a mounted destination and preserves the shared original", "[ui][diff][roundtrip]") {
+  const ce::DiffController diff;
+  const ce::Document original("head\r\nold\r\ntail");
+  const ce::Document modified("head\r\nnew\r\ntail");
+  const DiffUiTestApp app([&] {
+    ce::DiffOptions options;
+    options.original.document = original;
+    options.original.read_only = false;
+    options.modified.document = modified;
+    options.diff_settings.view_mode = ce::DiffViewMode::Unified;
+    return ce::DiffEditor(diff, std::move(options));
+  });
+  UiTest ui(app.app);
+  ui.Pump();
+  REQUIRE_FALSE(diff.GetOriginalEditor().GetDocument());
+  REQUIRE(diff.GetOriginalDocument() == original);
+  REQUIRE(diff.GetDiffResult());
+  REQUIRE(diff.GetDiffResult()->hunks.size() == 1);
+  SECTION("unmounted original rejects the edit") {
+    CHECK_FALSE(diff.ApplyHunk(0, ce::DiffActionDirection::ModifiedToOriginal));
+    const auto current = diff.GetOriginalDocument();
+    REQUIRE(current);
+    CHECK(current == original);
+    CHECK(current->GetText() == "head\r\nold\r\ntail");
+    CHECK(original.GetText() == "head\r\nold\r\ntail");
+  }
+  SECTION("remounted original accepts one undoable edit") {
+    REQUIRE(diff.SetViewMode(ce::DiffViewMode::SideBySide));
+    ui.PumpUntil([&] { return diff.GetOriginalEditor().GetDocument().has_value(); });
+    REQUIRE(diff.ApplyHunk(0, ce::DiffActionDirection::ModifiedToOriginal));
+    REQUIRE(diff.GetOriginalDocument() == original);
+    REQUIRE(original.GetText() == "head\r\nnew\r\ntail");
+    REQUIRE(diff.GetOriginalEditor().Undo());
+    REQUIRE(original.GetText() == "head\r\nold\r\ntail");
+  }
+  REQUIRE(modified.GetText() == "head\r\nnew\r\ntail");
+}
 
 TEST_CASE("CodeEditor upgraded single-pane inline diff supports navigation, revert, and collapse",
           "[ui][diff][inline]") {
@@ -90,9 +339,22 @@ TEST_CASE("CodeEditor upgraded single-pane inline diff supports navigation, reve
   REQUIRE(editor.GetDocument()->GetLineText(1) == "changed_1");
   REQUIRE(editor.GetDiffResult()->hunks.size() == 2);
 
-  // Expand / collapse unchanged regions cleanly.
+  const auto collapsed_height = editor.GetScrollMetrics()->content_height;
   REQUIRE(editor.ExpandAllDiffUnchangedRegions());
+  ui.Pump();
+  REQUIRE(editor.GetScrollMetrics()->content_height > collapsed_height);
   REQUIRE(editor.CollapseAllDiffUnchangedRegions());
+  ui.Pump();
+  REQUIRE(editor.GetScrollMetrics()->content_height == Catch::Approx(collapsed_height));
+  REQUIRE(editor.GetDocument()->GetText() == modified);
+  REQUIRE(editor.GetDiffResult() == result);
+
+  opts.recompute_debounce_ms = 80;
+  REQUIRE(editor.SetDiffOriginal(original, opts));
+  REQUIRE(editor.InsertTextAt({0, 0}, "intro\n"));
+  REQUIRE(editor.ExpandAllDiffUnchangedRegions());
+  REQUIRE_FALSE(editor.RevertDiffHunk(0));
+  REQUIRE(editor.GetDocument()->GetText() == "intro\n" + modified);
 
   // Negative debounce throws invalid_argument.
   ce::InlineDiffOptions bad_opts;
@@ -171,6 +433,9 @@ TEST_CASE("DiffEditor supports JetBrains side-by-side editing, hunk apply/revert
   REQUIRE(diff.GetOriginalDocument()->GetLineText(3) == "delta_new");
   REQUIRE(diff.GetDiffResult()->hunks.size() == 1);
 
+  const auto right = diff.GetModifiedEditor();
+  const auto right_document = diff.GetModifiedDocument();
+  REQUIRE(right.InsertTextAt({0, 0}, "prefix "));
   // Switch to Unified mode: modified editor preserves its document and undo stack.
   REQUIRE(diff.SetViewMode(ce::DiffViewMode::Unified));
   ui.Pump();
@@ -178,7 +443,11 @@ TEST_CASE("DiffEditor supports JetBrains side-by-side editing, hunk apply/revert
   REQUIRE(diff.GetViewMode() == ce::DiffViewMode::Unified);
   REQUIRE(mode_events.size() == 1);
   REQUIRE(mode_events.back() == ce::DiffViewMode::Unified);
-  REQUIRE(diff.GetModifiedDocument()->GetLineText(1) == "beta_new");
+  REQUIRE(diff.GetModifiedEditor() == right);
+  REQUIRE(diff.GetModifiedDocument() == right_document);
+  REQUIRE(right.GetDocument()->GetText() == "prefix " + modified);
+  REQUIRE(right.Undo());
+  REQUIRE(right.GetDocument()->GetText() == modified);
   REQUIRE(diff.GetDiffResult()->hunks.size() == 1);
 
   // Switch back to SideBySide mode and verify left pane remounts cleanly with updated original document.
@@ -186,6 +455,11 @@ TEST_CASE("DiffEditor supports JetBrains side-by-side editing, hunk apply/revert
   ui.Pump();
   ui.Pump();
   REQUIRE(diff.GetViewMode() == ce::DiffViewMode::SideBySide);
+  REQUIRE(diff.GetModifiedEditor() == right);
+  REQUIRE(right.Redo());
+  REQUIRE(right.GetDocument()->GetText() == "prefix " + modified);
+  REQUIRE(right.Undo());
+  REQUIRE(right.GetDocument()->GetText() == modified);
   REQUIRE(diff.GetOriginalDocument()->GetLineText(3) == "delta_new");
   REQUIRE(diff.GetDiffResult()->hunks.size() == 1);
 

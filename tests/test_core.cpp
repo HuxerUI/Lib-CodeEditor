@@ -14,6 +14,8 @@
 #include <fstream>
 #include <map>
 #include <random>
+#include <stdexcept>
+#include <string_view>
 #include <thread>
 
 namespace ce = huxerui::codeeditor;
@@ -45,6 +47,24 @@ class FixedWidthMeasurer final : public ce::CoreTextMeasurer {
   std::string last_icon_id;
   std::size_t measure_calls = 0;
 };
+
+// Scan the flat UTF-8 reference independently of the PieceTree's line and column indices.
+std::size_t ReferenceByteOffset(std::string_view text, ce::TextPosition position) {
+  std::size_t offset = 0;
+  for (std::size_t line = 0; line < position.line; ++line) {
+    const auto end = text.find_first_of("\r\n", offset);
+    if (end == std::string_view::npos) throw std::out_of_range("Missing reference line");
+    offset = end + (text.substr(end, 2) == "\r\n" ? 2 : 1);
+  }
+  for (std::size_t column = 0; column < position.column;) {
+    const auto ch = static_cast<unsigned char>(text.at(offset));
+    if (ch == '\r' || ch == '\n') throw std::out_of_range("Missing reference column");
+    column += ch >= 0xF0 ? 2 : 1;
+    if (column > position.column) throw std::out_of_range("Split reference surrogate pair");
+    offset += ch < 0x80 ? 1 : ch < 0xE0 ? 2 : ch < 0xF0 ? 3 : 4;
+  }
+  return offset;
+}
 
 }  // namespace
 
@@ -597,10 +617,12 @@ TEST_CASE("Core CoreDocument handles CRLF boundaries, Unicode slices, fuzz edits
       const ce::TextRange range{{s_line, s_col}, {e_line, e_col}};
       const std::string& insert_text = (rng() % 3 == 0) ? std::string{} : payloads[rng() % payloads.size()];
 
-      // Compute exact byte offsets in ref via snapshot before mutating.
+      const size_t b_start = ReferenceByteOffset(ref, range.start);
+      const size_t b_end = ReferenceByteOffset(ref, range.end);
       const ce::PieceTreeSnapshot pre_snap = doc.createSnapshot();
-      const size_t b_start = pre_snap.getByteOffsetFromPosition(range.start);
-      const size_t b_end = pre_snap.getByteOffsetFromPosition(range.end);
+      CAPTURE(step, s_line, s_col, e_line, e_col);
+      REQUIRE(pre_snap.getByteOffsetFromPosition(range.start) == b_start);
+      REQUIRE(pre_snap.getByteOffsetFromPosition(range.end) == b_end);
 
       doc.replaceU8Text(range, insert_text);
       ref.replace(b_start, b_end - b_start, insert_text);
@@ -923,8 +945,7 @@ TEST_CASE("Core deep B-Tree rebalance, height>=2 splits/merges, and boundary inv
     ce::CoreDocument doc(ref);
     for (size_t i = 0; i < 1400; ++i) {
       const size_t line = (i * 13) % 1990;
-      const ce::PieceTreeSnapshot pre = doc.createSnapshot();
-      const size_t byte_off = pre.getByteOffsetFromPosition({line, 5});
+      const size_t byte_off = ReferenceByteOffset(ref, {line, 5});
       doc.insertU8Text({line, 5}, "Q");
       ref.insert(byte_off, "Q");
     }
@@ -936,9 +957,8 @@ TEST_CASE("Core deep B-Tree rebalance, height>=2 splits/merges, and boundary inv
     // > 64 KB single paste (dedicated edit page + asymmetric-height concat).
     const std::string big_paste(80 * 1024, 'P');
     {
-      const ce::PieceTreeSnapshot pre = doc.createSnapshot();
-      const size_t b_start = pre.getByteOffsetFromPosition({200, 0});
-      const size_t b_end = pre.getByteOffsetFromPosition({1200, 0});
+      const size_t b_start = ReferenceByteOffset(ref, {200, 0});
+      const size_t b_end = ReferenceByteOffset(ref, {1200, 0});
       doc.replaceU8Text({{200, 0}, {1200, 0}}, big_paste);
       ref.replace(b_start, b_end - b_start, big_paste);
     }
@@ -996,8 +1016,8 @@ TEST_CASE("Core deep B-Tree rebalance, height>=2 splits/merges, and boundary inv
       ce::CoreDocument mapped_doc(std::move(buf));
       REQUIRE(mapped_doc.verifyInvariants());
       REQUIRE(mapped_doc.getU8Text() == disk_text);
-      const size_t b_start = mapped_doc.createSnapshot().getByteOffsetFromPosition({1000, 0});
-      const size_t b_end = mapped_doc.createSnapshot().getByteOffsetFromPosition({2200, 0});
+      const size_t b_start = ReferenceByteOffset(disk_text, {1000, 0});
+      const size_t b_end = ReferenceByteOffset(disk_text, {2200, 0});
       mapped_doc.replaceU8Text({{1000, 0}, {2200, 0}}, "REPLACED\n");
       std::string expected = disk_text;
       expected.replace(b_start, b_end - b_start, "REPLACED\n");

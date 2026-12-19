@@ -519,7 +519,7 @@ class DiffSession : public std::enable_shared_from_this<DiffSession> {
   }
 
   bool ApplyHunk(std::size_t hunk_index, DiffActionDirection direction) {
-    if (hunk_index >= diff_result_.hunks.size()) return false;
+    if (diff_revision_ != edit_revision_ || hunk_index >= diff_result_.hunks.size()) return false;
     const DiffHunk hunk = diff_result_.hunks[hunk_index];
 
     if (direction == DiffActionDirection::OriginalToModified) {
@@ -959,6 +959,7 @@ class DiffSession : public std::enable_shared_from_this<DiffSession> {
 
   void ApplyComputedDiff(DiffResult next_result) {
     diff_result_ = std::move(next_result);
+    diff_revision_ = edit_revision_;
     if (diff_result_.hunks.empty()) {
       SetActiveHunk(std::nullopt);
     } else if (!active_hunk_index_ || *active_hunk_index_ >= diff_result_.hunks.size()) {
@@ -987,7 +988,7 @@ class DiffSession : public std::enable_shared_from_this<DiffSession> {
       DiffPresentation pres = buildUnifiedDiffPresentation(
           diff_result_, original_lines_, modified_document_.GetLineCount(), inline_opts,
           expanded_regions_, original_syntax_spans_);
-      EditorDiffBridge::SetDiffPresentation(modified_controller_, std::move(pres));
+      EditorDiffBridge::SetDiffPresentation(modified_controller_, std::move(pres), diff_revision_ == edit_revision_);
       return;
     }
 
@@ -1128,6 +1129,7 @@ class DiffSession : public std::enable_shared_from_this<DiffSession> {
   bool syncing_scroll_ = false;
 
   std::uint64_t edit_revision_ = 0;
+  std::uint64_t diff_revision_ = 0;
   std::uint64_t recompute_generation_ = 0;
   std::optional<TaskHandle> recompute_task_;
 

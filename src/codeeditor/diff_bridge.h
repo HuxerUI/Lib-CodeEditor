@@ -13,7 +13,8 @@ namespace huxerui::codeeditor::detail {
 /// Internal bridge allowing DiffEditor to drive mounted CodeEditor sessions
 /// without exposing core types in public headers.
 struct EditorDiffBridge {
-  static bool SetDiffPresentation(const EditorController& controller, DiffPresentation presentation);
+  static bool SetDiffPresentation(const EditorController& controller, DiffPresentation presentation,
+                                  bool allow_inline_revert = false);
 
   static bool ClearDiffPresentation(const EditorController& controller);
 

@@ -295,7 +295,7 @@ class DiffController {
   /// @brief Transfers one hunk's text across panes as a single undoable edit on the destination document.
   /// @param hunk_index Zero-based index into GetDiffResult()->hunks.
   /// @param direction Transfer direction (OriginalToModified or ModifiedToOriginal).
-  /// @return True if applied; false if the destination pane is read-only, unmounted, or hunk_index is out of range.
+  /// @return True if applied. Returns false for a stale diff, a read-only or unmounted destination, or an invalid index.
   bool ApplyHunk(std::size_t hunk_index, DiffActionDirection direction) const;
 
   /// @brief Reverts one hunk in the modified document back to its original lines.

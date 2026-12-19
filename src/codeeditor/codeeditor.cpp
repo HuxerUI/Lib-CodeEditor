@@ -890,6 +890,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     CancelPendingDiff();
     if (!diff_original_ || !document_) return;
     const DiffResult result = ComputeDiff(*diff_original_, document_->getU8Text(), diff_options_.compare);
+    diff_edit_generation_ = edit_generation_;
     ApplyInlineDiffResult(result);
   }
 
@@ -919,6 +920,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
       co_return;
     }
     editor->diff_task_.reset();
+    editor->diff_edit_generation_ = edit_generation;
     editor->ApplyInlineDiffResult(std::move(computed));
   }
 
@@ -1016,7 +1018,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
   }
 
   bool RevertDiffHunk(std::size_t hunk_index) {
-    if (settings_.read_only || !document_) return false;
+    if (settings_.read_only || !document_ || diff_edit_generation_ != edit_generation_) return false;
     const DiffPresentation* pres = core_->getDiffPresentation();
     if (!pres || hunk_index >= pres->diff_result.hunks.size()) return false;
     const DiffHunk hunk = pres->diff_result.hunks[hunk_index];
@@ -1069,10 +1071,11 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     return true;
   }
 
-  bool SetExternalDiffPresentation(DiffPresentation presentation) {
+  bool SetExternalDiffPresentation(DiffPresentation presentation, bool allow_inline_revert) {
     CancelPendingDiff();
     diff_original_.reset();
     diff_original_lines_.clear();
+    diff_edit_generation_ = allow_inline_revert ? std::optional{edit_generation_} : std::nullopt;
     return Dispatch(core_->setDiffPresentation(std::move(presentation)));
   }
 
@@ -2794,6 +2797,8 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
   std::optional<std::size_t> diff_active_hunk_;
   std::optional<TaskHandle> diff_task_;
   std::uint64_t diff_generation_ = 0;
+  // Rebuilding the presentation for folding must preserve the computed result's edit generation.
+  std::optional<std::uint64_t> diff_edit_generation_;
   bool suppress_scroll_event_ = false;
   std::function<void(std::size_t)> collapsed_region_click_handler_;
   std::function<void()> geometry_change_handler_;
@@ -3104,9 +3109,10 @@ bool EditorController::ExpandAllDiffUnchangedRegions() const {
 
 namespace detail {
 
-bool EditorDiffBridge::SetDiffPresentation(const EditorController& controller, DiffPresentation presentation) {
+bool EditorDiffBridge::SetDiffPresentation(const EditorController& controller, DiffPresentation presentation,
+                                           bool allow_inline_revert) {
   return EditorControllerAccess::State(controller)->Invoke([&](EditorSession& editor) {
-    return editor.SetExternalDiffPresentation(std::move(presentation));
+    return editor.SetExternalDiffPresentation(std::move(presentation), allow_inline_revert);
   });
 }
 

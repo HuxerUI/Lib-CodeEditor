@@ -513,7 +513,7 @@ class EditorController {
 
   /// @brief Restores one inline diff hunk in the active document back to its baseline text as a single undoable edit.
   /// @param hunk_index Zero-based index into GetDiffResult()->hunks.
-  /// @return True if the edit was applied; false if read-only, unmounted, or hunk_index is out of range.
+  /// @return True if applied. Returns false for a stale diff, a read-only or unmounted editor, or an invalid index.
   bool RevertDiffHunk(std::size_t hunk_index) const;
 
   /// @brief Expands one collapsed unchanged region in inline diff mode.

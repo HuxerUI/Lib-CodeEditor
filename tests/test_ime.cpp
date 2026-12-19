@@ -257,6 +257,8 @@ TEST_CASE("EditorCore IME COMMAND model covers composition sources, undo/edit se
     long_del_cp.text_unit = ce::ImeTextUnit::UNICODE_CODE_POINT;
     const auto t0 = std::chrono::steady_clock::now();
     REQUIRE(lh.editor.applyImeCommands({ls.session_id, {long_del_cp}}).ime_state.result_code == ce::ImeResultCode::OK);
+    REQUIRE(lh.editor.getCursorPosition() == ce::TextPosition{0, 10'000});
+    REQUIRE(lh.doc->getLineSliceU8(0, 9'999, 6) == "aY\xF0\x9F\x98\x80Za");
     // Remaining around col 10000: 'Y' + emoji2 + 'Z'. Now caret is at 10000; delete 2 code points after ('Y' + emoji2).
     ce::ImeCommand long_del_after;
     long_del_after.kind = ce::ImeCommandKind::DELETE_SURROUNDING;
@@ -265,6 +267,8 @@ TEST_CASE("EditorCore IME COMMAND model covers composition sources, undo/edit se
     long_del_after.text_unit = ce::ImeTextUnit::UNICODE_CODE_POINT;
     REQUIRE(lh.editor.applyImeCommands({ls.session_id, {long_del_after}}).ime_state.result_code ==
             ce::ImeResultCode::OK);
+    REQUIRE(lh.editor.getCursorPosition() == ce::TextPosition{0, 10'000});
+    REQUIRE(lh.doc->getLineSliceU8(0, 9'999, 3) == "aZa");
     // Verify UTF16_CODE_UNIT also works on ultra-long line (delete 1 ASCII before and 1 ('Z') after).
     ce::ImeCommand long_del_u16;
     long_del_u16.kind = ce::ImeCommandKind::DELETE_SURROUNDING;
@@ -275,7 +279,8 @@ TEST_CASE("EditorCore IME COMMAND model covers composition sources, undo/edit se
     const double elapsed_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 
-    REQUIRE(lh.doc->getLineSliceU8(0, 9'998, 4) == "aaaa");
+    REQUIRE(lh.editor.getCursorPosition() == ce::TextPosition{0, 9'999});
+    REQUIRE(lh.doc->getU8Text() == std::string(19'990, 'a'));
     REQUIRE(elapsed_ms < 50.0);
     REQUIRE(lh.editor.endImeSession(ls.session_id).ime_state.result_code == ce::ImeResultCode::OK);
   }

@@ -87,13 +87,16 @@ TEST_CASE("TextInputBridge bounds oversized IME context queries while keeping sm
 
   // 2. Large document (~100K lines, ~4.5 MB): simulate Android getExtractedText(0, INT_MAX) and
   //    getCursorCapsMode(0, selStart) at caret line 50,000.
-  BridgeHarness large(BuildLargeCodeDocument(100'000));
-  const auto total_u16 = static_cast<TextOffset>(large.document->getLogicalUtf16Length());
+  // Each byte of this ASCII fixture corresponds to one logical UTF-16 unit.
+  const auto reference = BuildLargeCodeDocument(100'000);
+  BridgeHarness large(reference);
+  const auto total_u16 = static_cast<TextOffset>(reference.size());
   REQUIRE(total_u16 > 4'000'000);
 
   large.core->setCursorPosition({50'000, 10});
   const auto begin = large.bridge->BeginTextInput(7);
   const TextOffset caret = begin.selection.active;
+  REQUIRE(caret == static_cast<TextOffset>(reference.find("int line_50000 ") + 10));
   REQUIRE(caret > 2'000'000);
 
   // Android getExtractedText(0, INT32_MAX): must return a bounded caret-centered window in sub-millisecond time.
@@ -111,11 +114,7 @@ TEST_CASE("TextInputBridge bounds oversized IME context queries while keeping sm
   REQUIRE(extracted.selection.active == caret);
   REQUIRE(elapsed_extracted_ms < 50.0);
 
-  // Verify the returned slice matches the exact document content at [slice_start, slice_start + extracted_u16).
-  const auto expected_slice = large.document->getU8Text(
-      {large.document->getPositionFromCharIndex(static_cast<std::size_t>(extracted.slice_start)),
-       large.document->getPositionFromCharIndex(static_cast<std::size_t>(extracted.slice_start + extracted_u16))});
-  REQUIRE(extracted.text == expected_slice);
+  REQUIRE(extracted.text == reference.substr(extracted.slice_start, 8192));
 
   // Android getCursorCapsMode(0, selStart): must clamp to a bounded suffix immediately before the caret.
   const auto t1 = std::chrono::steady_clock::now();
@@ -126,17 +125,20 @@ TEST_CASE("TextInputBridge bounds oversized IME context queries while keeping sm
   const auto caps_u16 = static_cast<TextOffset>(ce::StrUtil::utf16Length(caps_prefix.text));
   REQUIRE(caps_u16 == 8192);
   REQUIRE(caps_prefix.slice_start + caps_u16 == caret);
+  REQUIRE(caps_prefix.text == reference.substr(caret - 8192, 8192));
   REQUIRE(elapsed_caps_ms < 50.0);
 
   // Regular small surrounding queries (getTextBeforeCursor / getTextAfterCursor) stay exact.
   const auto before = large.bridge->QueryTextInputContext(7, caret - 64, 64);
   REQUIRE(before.result_code == TextInputResultCode::Ok);
   REQUIRE(before.slice_start == caret - 64);
+  REQUIRE(before.text == reference.substr(caret - 64, 64));
   REQUIRE(static_cast<TextOffset>(ce::StrUtil::utf16Length(before.text)) == 64);
 
   const auto after = large.bridge->QueryTextInputContext(7, caret, 64);
   REQUIRE(after.result_code == TextInputResultCode::Ok);
   REQUIRE(after.slice_start == caret);
+  REQUIRE(after.text == reference.substr(caret, 64));
   REQUIRE(static_cast<TextOffset>(ce::StrUtil::utf16Length(after.text)) == 64);
 
   // Caret at document start with getExtractedText(0, INT32_MAX) returns leading [0, 8192).
@@ -144,6 +146,7 @@ TEST_CASE("TextInputBridge bounds oversized IME context queries while keeping sm
   const auto leading = large.bridge->QueryTextInputContext(7, 0, std::numeric_limits<std::int32_t>::max());
   REQUIRE(leading.result_code == TextInputResultCode::Ok);
   REQUIRE(leading.slice_start == 0);
+  REQUIRE(leading.text == reference.substr(0, 8192));
   REQUIRE(static_cast<TextOffset>(ce::StrUtil::utf16Length(leading.text)) == 8192);
 
   // Select All over the entire 4.5 MB document still returns a bounded slice containing the active caret.
@@ -152,6 +155,8 @@ TEST_CASE("TextInputBridge bounds oversized IME context queries while keeping sm
   REQUIRE(all_sel.result_code == TextInputResultCode::Ok);
   const auto all_sel_u16 = static_cast<TextOffset>(ce::StrUtil::utf16Length(all_sel.text));
   REQUIRE(all_sel_u16 == 8192);
+  REQUIRE(all_sel.selection.active == total_u16);
+  REQUIRE(all_sel.text == reference.substr(reference.size() - 8192));
   REQUIRE(all_sel.slice_start <= all_sel.selection.active);
   REQUIRE(all_sel.selection.active <= all_sel.slice_start + all_sel_u16);
 }

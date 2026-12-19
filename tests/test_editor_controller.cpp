@@ -6,6 +6,7 @@
 #include <huxerui/testing/ui_test.h>
 
 #include <chrono>
+#include <filesystem>
 
 namespace {
 
@@ -22,6 +23,24 @@ class TestApplication {
   ~TestApplication() { root = {}; }
 
   const Application app{[] { return root(); }, {.show_debug_overlay = false}};
+};
+
+struct TemporaryDocumentFile {
+  std::filesystem::path directory = std::filesystem::temp_directory_path() /
+      ("codeeditor_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  std::filesystem::path path;
+  File file;
+
+  explicit TemporaryDocumentFile(const std::filesystem::path& name = "source.txt")
+      : path(directory / name), file(path.u8string()) {
+    REQUIRE(std::filesystem::create_directory(directory));
+  }
+
+  ~TemporaryDocumentFile() {
+    std::error_code error;
+    std::filesystem::remove(path, error);
+    std::filesystem::remove(directory, error);
+  }
 };
 
 class LinkProvider final : public ce::DecorationProvider {
@@ -573,6 +592,83 @@ TEST_CASE("CodeEditor delivers string IDs for CodeLens clicks and updates inline
   REQUIRE(editor.SetDiffOriginal(std::nullopt));
   ui.Pump();
   REQUIRE(ui.CaptureSnapshot() == without_diff);
+}
+
+TEST_CASE("Document from a local file preserves empty and mixed-ending lines", "[document][file]") {
+  const TemporaryDocumentFile source;
+  SECTION("empty file") {
+    REQUIRE(source.file.WriteString(""));
+    const auto doc = ce::Document::FromFile(source.file);
+    REQUIRE(doc.GetByteLength() == 0);
+    REQUIRE(doc.GetLineCount() == 1);
+    REQUIRE(doc.GetLineText(0).empty());
+    REQUIRE(doc.CreateSnapshot().IsValid());
+  }
+  SECTION("UTF-8 with a trailing line break") {
+    const std::string text = "a\r\n\xe4\xb8\xad\xf0\x9f\x98\x80\rb\n";
+    REQUIRE(source.file.WriteString(text));
+    const auto doc = ce::Document::FromFile(source.file);
+    REQUIRE(doc.GetText() == text);
+    REQUIRE(doc.GetByteLength() == text.size());
+    REQUIRE(doc.GetLineCount() == 4);
+    REQUIRE(doc.GetLineColumns(1) == 3);
+    REQUIRE(doc.GetLineSlice(1, 1, 2) == "\xf0\x9f\x98\x80");
+    REQUIRE(doc.GetLineText(2) == "b");
+    REQUIRE(doc.GetLineText(3).empty());
+  }
+}
+
+TEST_CASE("Document opens a local file with a Unicode name", "[document][file]") {
+  const TemporaryDocumentFile source(u8"\u6d4b\u8bd5.txt");
+  const std::string text = "first\nsecond";
+  REQUIRE(source.file.WriteString(text));
+  const auto bytes = source.file.ReadString();
+  REQUIRE(bytes.Succeeded());
+  REQUIRE(bytes.Value() == text);
+  const auto doc = ce::Document::FromFile(source.file);
+  REQUIRE(doc.GetText() == text);
+  REQUIRE(doc.GetLineText(1) == "second");
+}
+
+TEST_CASE("Editing a mapped document keeps changes in memory across undo and redo", "[ui][document][file]") {
+  const TemporaryDocumentFile source;
+  const std::string text = "head\r\nold\r\ntail";
+  REQUIRE(source.file.WriteString(text));
+  {
+    const auto doc = ce::Document::FromFile(source.file);
+    const auto snapshot = doc.CreateSnapshot();
+    const ce::EditorController editor;
+    const TestApplication app([&] { return ce::CodeEditor(editor, {.document = doc}); });
+    UiTest ui(app.app);
+    ui.Pump();
+    REQUIRE(editor.GetDocument() == doc);
+    REQUIRE(editor.ReplaceText({{1, 0}, {1, 3}}, "new text"));
+    REQUIRE(doc.GetText() == "head\r\nnew text\r\ntail");
+    REQUIRE(editor.Undo());
+    REQUIRE(doc.GetText() == text);
+    REQUIRE(editor.Redo());
+    REQUIRE(doc.GetText() == "head\r\nnew text\r\ntail");
+    REQUIRE(snapshot.GetText() == text);
+  }
+  const auto disk = source.file.ReadString();
+  REQUIRE(disk.Succeeded());
+  REQUIRE(disk.Value() == text);
+}
+
+TEST_CASE("A mapped snapshot retains its text after the document is destroyed", "[document][file]") {
+  const TemporaryDocumentFile source;
+  const std::string prefix(65'535, 'a');
+  const std::string emoji = "\xf0\x9f\x98\x80";
+  const std::string text = prefix + emoji + "\r\nend";
+  REQUIRE(source.file.WriteString(text));
+  const auto snapshot = ce::Document::FromFile(source.file).CreateSnapshot();
+  REQUIRE(snapshot.IsValid());
+  REQUIRE(snapshot.GetByteLength() == text.size());
+  REQUIRE(snapshot.GetLineCount() == 2);
+  REQUIRE(snapshot.GetLineColumns(0) == prefix.size() + 2);
+  REQUIRE(snapshot.GetLineSlice(0, prefix.size(), 2) == emoji);
+  REQUIRE(snapshot.GetRangeText({{0, 65'534}, {1, 2}}) == "a" + emoji + "\r\nen");
+  REQUIRE(snapshot.GetText() == text);
 }
 
 TEST_CASE("DocumentSnapshot provides O(1) immutable views and large documents bound semantics") {

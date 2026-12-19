@@ -6,6 +6,7 @@
 #include "core/editor_core.h"
 
 #include <memory>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -39,7 +40,87 @@ std::string MakeNumberedLines(std::size_t count, std::string_view prefix = "line
   return out;
 }
 
+void RequireHunkRoundTrip(const std::string& original, const std::string& modified,
+                          ce::DiffAlgorithm algorithm = ce::DiffAlgorithm::Histogram) {
+  const auto diff = ce::ComputeDiff(original, modified, {.algorithm = algorithm});
+  const auto source = ce::splitDiffLinesUtf8(original);
+  ce::CoreDocument target(modified);
+  REQUIRE(diff.original_line_count == source.size());
+  REQUIRE(diff.modified_line_count == target.getLineCount());
+  REQUIRE(diff.IsEmpty() == (original == modified));
+
+  // Applying bottom-up keeps the remaining ranges in their pre-edit coordinates.
+  std::size_t left = source.size();
+  std::size_t right = target.getLineCount();
+  for (auto it = diff.hunks.rbegin(); it != diff.hunks.rend(); ++it) {
+    const auto from = it->original_range;
+    const auto to = it->modified_range;
+    REQUIRE(from.start_line <= left);
+    REQUIRE(to.start_line <= right);
+    REQUIRE(from.line_count <= left - from.start_line);
+    REQUIRE(to.line_count <= right - to.start_line);
+    const std::vector<std::string> replacement(source.begin() + from.start_line, source.begin() + from.EndLine());
+    const auto edit = ce::buildHunkReplacementEdit(target, to, replacement);
+    target.replaceU8Text(edit.range, edit.new_text);
+    left = from.start_line;
+    right = to.start_line;
+  }
+  REQUIRE(target.getU8Text() == original);
+  REQUIRE(target.verifyInvariants());
+}
+
 }  // namespace
+
+TEST_CASE("Diff hunks reconstruct empty and populated documents in both directions", "[core][diff][roundtrip]") {
+  for (const std::string text : {"x", "\n", "\nalpha\nbeta", "one\ntwo\n"}) {
+    CAPTURE(text);
+    RequireHunkRoundTrip("", text);
+    RequireHunkRoundTrip(text, "");
+  }
+}
+
+TEST_CASE("Diff hunks add and remove trailing line breaks without changing the last line", "[core][diff][roundtrip]") {
+  for (const std::string base : {"last", "first\nlast", "first\nlast\n"}) {
+    CAPTURE(base);
+    RequireHunkRoundTrip(base, base + "\n");
+    RequireHunkRoundTrip(base + "\n", base);
+  }
+}
+
+TEST_CASE("Histogram and Myers reconstruct randomized edits with repeated lines", "[core][diff][roundtrip]") {
+  std::mt19937 rng(0xD1FFu);
+  const std::vector<std::string> tokens = {"", "{", "}", "  return;", "id", "\xE4\xB8\xAD", "\xF0\x9F\x99\x82"};
+  auto join = [](const std::vector<std::string>& lines) {
+    std::string text;
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+      if (i) text += '\n';
+      text += lines[i];
+    }
+    return text;
+  };
+  for (int trial = 0; trial < 128; ++trial) {
+    std::vector<std::string> lines(1 + rng() % 48);
+    for (auto& line : lines) line = tokens[rng() % tokens.size()];
+    const auto original = join(lines);
+    for (int i = 0; i < 12; ++i) {
+      const auto index = rng() % (lines.size() + 1);
+      const auto op = rng() % 3;
+      if (op == 0 || index == lines.size()) {
+        lines.insert(lines.begin() + index, tokens[rng() % tokens.size()]);
+      } else if (op == 1) {
+        lines.erase(lines.begin() + index);
+      } else {
+        lines[index] = tokens[rng() % tokens.size()];
+      }
+    }
+    const auto modified = join(lines);
+    for (auto algorithm : {ce::DiffAlgorithm::Histogram, ce::DiffAlgorithm::Myers}) {
+      CAPTURE(trial, algorithm, original, modified);
+      RequireHunkRoundTrip(original, modified, algorithm);
+      RequireHunkRoundTrip(modified, original, algorithm);
+    }
+  }
+}
 
 TEST_CASE("ComputeDiff handles identical, insert, delete, and trailing EOF deletions", "[core][diff]") {
   SECTION("identical texts produce empty diff") {
@@ -159,15 +240,19 @@ TEST_CASE("ComputeDiff respects whitespace, EOL, Histogram, and Myers options", 
   SECTION("Large 4k-line diff with 20 scattered edits uses linear-space Myers cleanly") {
     std::string orig = MakeNumberedLines(4000);
     std::string mod = orig;
-    for (std::size_t k = 100; k < 3900; k += 200) {
+    for (std::size_t k = 100; k < 4000; k += 200) {
       const std::string needle = "line_" + std::to_string(k);
       const auto pos = mod.find(needle);
       REQUIRE(pos != std::string::npos);
       mod.replace(pos, needle.size(), "changed_" + std::to_string(k));
     }
-    const auto diff = ce::ComputeDiff(orig, mod);
-    REQUIRE(diff.hunks.size() == 19);
-    REQUIRE(diff.stats.modified_lines == 19);
+    const auto diff = ce::ComputeDiff(orig, mod, {.algorithm = ce::DiffAlgorithm::Myers});
+    REQUIRE(diff.hunks.size() == 20);
+    REQUIRE(diff.stats.modified_lines == 20);
+    for (std::size_t i = 0; i < diff.hunks.size(); ++i) {
+      REQUIRE(diff.hunks[i].original_range == ce::DiffLineRange{100 + 200 * i, 1});
+      REQUIRE(diff.hunks[i].modified_range == diff.hunks[i].original_range);
+    }
   }
 }
 
