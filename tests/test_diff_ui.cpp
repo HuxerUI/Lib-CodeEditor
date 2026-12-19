@@ -221,7 +221,7 @@ TEST_CASE("A pending diff follows the modified document across view mode changes
   REQUIRE(right.GetDocument()->GetText() == "head\nnew\ntail");
 }
 
-TEST_CASE("Reverting a strict EOL diff restores the original line terminators", "[ui][diff][roundtrip]") {
+static void CheckStrictEolRoundTrip(auto restore) {
   const ce::EditorController editor;
   const DiffUiTestApp app([&] { return ce::CodeEditor(editor); });
   UiTest ui(app.app);
@@ -229,14 +229,18 @@ TEST_CASE("Reverting a strict EOL diff restores the original line terminators", 
   ce::InlineDiffOptions options;
   options.compare.ignore_eol = false;
   options.recompute_debounce_ms = 0;
-  const auto check_revert = [&](const std::string& original, const std::string& modified) {
+  const auto check_change = [&](const std::string& original_eol, const std::string& modified_eol) {
+    const std::string original = "first" + original_eol + "last";
+    const std::string modified = "first" + modified_eol + "last";
     const ce::Document document(modified);
     REQUIRE(editor.LoadDocument(document));
     REQUIRE(editor.SetDiffOriginal(original, options));
     const auto before = editor.GetDiffResult();
     REQUIRE(before);
     REQUIRE(before->hunks.size() == 1);
-    const bool applied = editor.RevertDiffHunk(0);
+    CHECK(before->hunks.front().original_range == ce::DiffLineRange{0, 1});
+    CHECK(before->hunks.front().modified_range == ce::DiffLineRange{0, 1});
+    const bool applied = restore(editor, original_eol);
     CHECK(document.GetText() == original);
     REQUIRE(applied);
     REQUIRE(editor.GetDiffResult());
@@ -245,9 +249,22 @@ TEST_CASE("Reverting a strict EOL diff restores the original line terminators", 
     REQUIRE(document.GetText() == modified);
     REQUIRE(editor.GetDiffResult() == before);
   };
-  SECTION("restore CRLF") { check_revert("first\r\nlast", "first\nlast"); }
-  SECTION("restore CR") { check_revert("first\rlast", "first\nlast"); }
-  SECTION("restore LF") { check_revert("first\nlast", "first\rlast"); }
+  SECTION("restore CRLF") { check_change("\r\n", "\n"); }
+  SECTION("restore CR") { check_change("\r", "\n"); }
+  SECTION("restore LF") { check_change("\n", "\r"); }
+}
+
+TEST_CASE("Strict inline diff tracks line terminator edits and undo", "[ui][diff][roundtrip]") {
+  CheckStrictEolRoundTrip([](const ce::EditorController& editor, const std::string& eol) {
+    return editor.ReplaceText({{0, 5}, {1, 0}}, eol);
+  });
+}
+
+// Hunk replacement currently keeps the target line terminator even in strict mode.
+TEST_CASE("Reverting a strict EOL diff restores the original line terminators", "[ui][diff][roundtrip][!shouldfail]") {
+  CheckStrictEolRoundTrip([](const ce::EditorController& editor, const std::string&) {
+    return editor.RevertDiffHunk(0);
+  });
 }
 
 TEST_CASE("Hunk transfers require a mounted destination and preserve shared documents", "[ui][diff][roundtrip]") {

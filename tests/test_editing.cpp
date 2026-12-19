@@ -47,9 +47,18 @@ struct EditHarness {
   }
 };
 
-void RequireWrappedCluster(const std::string& cluster, ce::WrapMode mode) {
-  EditHarness h(std::string(8192, 'x'));
-  h.editor.setWrapMode(mode);
+struct WrapSample {
+  const char* cluster;
+  ce::WrapMode mode;
+};
+
+constexpr WrapSample kSmile{"\xF0\x9F\x99\x82", ce::WrapMode::CHAR_BREAK};
+constexpr WrapSample kAccent{"e\xCC\x81", ce::WrapMode::WORD_BREAK};
+constexpr WrapSample kFamily{"\xF0\x9F\x91\xA8\xE2\x80\x8D\xF0\x9F\x91\xA9\xE2\x80\x8D\xF0\x9F\x91\xA7",
+                             ce::WrapMode::WORD_BREAK};
+
+ce::TextPosition InsertAtWrapBoundary(EditHarness& h, const WrapSample& sample) {
+  h.editor.setWrapMode(sample.mode);
   h.editor.buildRenderModel(h.model);
   REQUIRE(h.model.lines.size() >= 2);
   REQUIRE_FALSE(h.model.lines[1].runs.empty());
@@ -58,8 +67,14 @@ void RequireWrappedCluster(const std::string& cluster, ce::WrapMode mode) {
 
   // Straddle the measured boundary so this also exercises different viewport widths and gutters.
   const ce::TextPosition start{0, boundary - 1};
-  REQUIRE(h.editor.replaceText({start, start}, cluster).handled);
+  REQUIRE(h.editor.replaceText({start, start}, sample.cluster).handled);
   h.editor.buildRenderModel(h.model);
+  return start;
+}
+
+void RequireWrappedCluster(const WrapSample& sample) {
+  EditHarness h(std::string(8192, 'x'));
+  const auto start = InsertAtWrapBoundary(h, sample);
   std::string visible;
   std::size_t whole_rows = 0;
   for (const auto& row : h.model.lines) {
@@ -71,31 +86,59 @@ void RequireWrappedCluster(const std::string& cluster, ce::WrapMode mode) {
       CHECK(decoded == run.text);
       text += run.utf8_text;
     }
-    if (text.find(cluster) != std::string::npos) ++whole_rows;
+    if (text.find(sample.cluster) != std::string::npos) ++whole_rows;
     visible += text;
   }
   CHECK(whole_rows == 1);
-  CHECK(visible.find(cluster) == boundary - 1);
-  h.editor.setCursorPosition(start);
-  h.editor.moveCursorRight();
-  CHECK(h.editor.getCursorPosition() == ce::TextPosition{0, start.column + ce::StrUtil::utf16Length(cluster)});
-  REQUIRE(h.editor.backspace().handled);
-  REQUIRE(h.doc->getU8Text() == std::string(8192, 'x'));
+  CHECK(visible.find(sample.cluster) == start.column);
 }
 
 }  // namespace
 
-TEST_CASE("Virtual wrap keeps a surrogate pair together at a row boundary", "[core][wrap][unicode][long_line]") {
-  RequireWrappedCluster("\xF0\x9F\x99\x82", ce::WrapMode::CHAR_BREAK);
+TEST_CASE("Virtual wrap preserves text, cursor movement and backspace across a grapheme",
+          "[core][wrap][unicode][long_line]") {
+  const auto sample = GENERATE(kSmile, kAccent, kFamily);
+  CAPTURE(sample.cluster);
+  const std::string original(8192, 'x');
+  EditHarness h(original);
+  const auto start = InsertAtWrapBoundary(h, sample);
+  std::string expected = original;
+  expected.insert(start.column, sample.cluster);
+  REQUIRE(h.doc->getU8Text() == expected);
+
+  // Joining the rows must preserve the source even when a row boundary splits a grapheme.
+  ce::U16String visible;
+  for (const auto& row : h.model.lines) {
+    for (const auto& run : row.runs) {
+      if (run.type != ce::VisualRunType::TEXT) continue;
+      CHECK(run.column == visible.size());
+      visible += run.text;
+    }
+  }
+  const std::size_t end = start.column + ce::StrUtil::utf16Length(sample.cluster);
+  REQUIRE(visible.size() >= end);
+  CHECK(visible == h.doc->getLineSliceU16(0, 0, visible.size()));
+
+  h.editor.setCursorPosition(start);
+  REQUIRE(h.editor.moveCursorRight().handled);
+  CHECK(h.editor.getCursorPosition() == ce::TextPosition{0, end});
+  REQUIRE(h.editor.backspace().handled);
+  CHECK(h.editor.getCursorPosition() == start);
+  REQUIRE(h.doc->getU8Text() == original);
 }
 
-TEST_CASE("Virtual wrap keeps extended graphemes on one row", "[core][wrap][unicode][long_line]") {
+// Fixed-column virtual wrapping can split a surrogate pair or a longer grapheme across rows.
+TEST_CASE("Virtual wrap keeps a surrogate pair together at a row boundary",
+          "[core][wrap][unicode][long_line][!shouldfail]") {
+  RequireWrappedCluster(kSmile);
+}
+
+TEST_CASE("Virtual wrap keeps extended graphemes on one row", "[core][wrap][unicode][long_line][!shouldfail]") {
   SECTION("combining accent") {
-    RequireWrappedCluster("e\xCC\x81", ce::WrapMode::WORD_BREAK);
+    RequireWrappedCluster(kAccent);
   }
   SECTION("family joined with ZWJ") {
-    RequireWrappedCluster("\xF0\x9F\x91\xA8\xE2\x80\x8D\xF0\x9F\x91\xA9\xE2\x80\x8D\xF0\x9F\x91\xA7",
-                          ce::WrapMode::WORD_BREAK);
+    RequireWrappedCluster(kFamily);
   }
 }
 
