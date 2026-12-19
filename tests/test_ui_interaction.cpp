@@ -500,6 +500,40 @@ TEST_CASE("Completion on a snippet placeholder updates its mirrors and retains t
   CHECK(editor.GetDocument()->GetText().empty());
 }
 
+TEST_CASE("Only local plain completions participate in linked editing", "[ui][completion][snippet]") {
+  const ce::EditorController editor;
+  const UiTestApp app([&] { return ce::CodeEditor(editor, {.document = ""}); });
+  UiTest ui(app.app);
+  ui.TapAt({80, 12});
+  REQUIRE(editor.InsertSnippet("let ${1:name} = ${1:name};$0"));
+  const auto original = editor.GetDocument()->GetText();
+  SECTION("Label replaces the selected placeholder") {
+    REQUIRE(editor.ShowCompletionItems({{.label = "count"}}));
+    ui.PressKey(Key::Enter);
+    CHECK(editor.GetDocument()->GetText() == "let count = count;");
+    CHECK(editor.IsInLinkedEditing());
+  }
+  SECTION("Explicit edit outside the placeholder") {
+    REQUIRE(editor.ShowCompletionItems({{.label = "var", .text_edit = ce::TextEdit{{{0, 0}, {0, 3}}, "var"}}}));
+    ui.PressKey(Key::Tab);
+    CHECK(editor.GetDocument()->GetText() == "var name = name;");
+    CHECK_FALSE(editor.IsInLinkedEditing());
+  }
+  SECTION("Additional import makes the entire completion a separate batch") {
+    REQUIRE(editor.ShowCompletionItems({{
+        .label = "count", .text_edit = ce::TextEdit{*editor.GetSelection(), "count"},
+        .additional_text_edits = {{{{0, 0}, {0, 0}}, "import x;\n"}},
+    }}));
+    ui.PressKey(Key::Tab);
+    CHECK(editor.GetDocument()->GetText() == "import x;\nlet count = name;");
+    CHECK_FALSE(editor.IsInLinkedEditing());
+  }
+  REQUIRE(editor.Undo());
+  CHECK(editor.GetDocument()->GetText() == original);
+  REQUIRE(editor.Undo());
+  CHECK(editor.GetDocument()->GetText().empty());
+}
+
 TEST_CASE("Accepting a multiline inline suggestion inserts it once and undoes it as one edit",
           "[ui][ide][suggestion]") {
   const ce::EditorController editor;

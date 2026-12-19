@@ -1930,6 +1930,10 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     TextEdit primary = item.text_edit ? std::move(*item.text_edit) :
         TextEdit{{caret, caret}, item.insert_text.value_or(item.label)};
     const bool snippet = item.insert_text_format == InsertTextFormat::Snippet;
+    if (!snippet && item.additional_text_edits.empty() && core_->isInLinkedEditing()) {
+      if (!item.text_edit && core_->hasSelection()) primary.range = core_->getSelection();
+      return Dispatch(core_->replaceText(primary.range, primary.new_text));
+    }
     if (snippet && primary.range.isCollapsed() && primary.range.start == caret && item.additional_text_edits.empty()) {
       if (primary.new_text.empty()) return false;
       if (core_->hasSelection()) primary.range = core_->getSelection();
