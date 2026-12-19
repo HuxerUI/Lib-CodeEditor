@@ -7,6 +7,7 @@
 
 #include <chrono>
 #include <filesystem>
+#include <thread>
 
 namespace {
 
@@ -49,12 +50,38 @@ class LinkProvider final : public ce::DecorationProvider {
 
   Task<void> ProvideDecorations(ce::DecorationContext context, ce::DecorationReceiver receiver) override {
     latest = std::move(receiver);
-    visible = context.visible_line_range;
+    last_context = std::move(context);
     co_return;
   }
 
   std::optional<ce::DecorationReceiver> latest;
-  ce::IntRange visible;
+  ce::DecorationContext last_context;
+};
+
+ce::DecorationResult LinkUpdate(std::string target) {
+  ce::DecorationResult result;
+  result.links.mode = ce::ApplyMode::ReplaceAll;
+  result.links.values[0].push_back({0, 2, std::move(target)});
+  return result;
+}
+
+class PendingCompletionSource final : public ce::CompletionProvider {
+ public:
+  struct Request {
+    ce::CompletionContext context;
+    CallbackCompletion<ce::CompletionResult> reply;
+  };
+
+  bool IsTriggerCharacter(std::string_view value) const override { return value == "."; }
+
+  Task<ce::CompletionResult> ProvideCompletions(ce::CompletionContext context) override {
+    return AwaitCallback<ce::CompletionResult>([this, context = std::move(context)](auto reply) mutable {
+      requests.push_back({std::move(context), std::move(reply)});
+      return std::function<void()>{};
+    });
+  }
+
+  std::vector<Request> requests;
 };
 
 class CompletionSource final : public ce::CompletionProvider {
@@ -233,6 +260,68 @@ TEST_CASE("CodeEditor replaces text-backed documents only when the declared text
   REQUIRE(loads == 3);
 }
 
+TEST_CASE("Conflicting batch edits preserve selection, redo history and event count", "[ui][edit][undo]") {
+  const ce::EditorController editor;
+  unsigned events = 0;
+  const TestApplication app([&] {
+    return ce::CodeEditor(editor, {.document = "one two three"})
+        .On<ce::EditorEvents::TextChanged>([&](const auto&) { ++events; });
+  });
+  UiTest ui(app.app);
+  ui.Pump();
+  REQUIRE(editor.InsertText("prefix "));
+  REQUIRE(editor.Undo());
+  REQUIRE(editor.CanRedo());
+  const ce::TextRange selection{{0, 4}, {0, 7}};
+  REQUIRE(editor.SetSelection(selection));
+  ui.Pump();
+  REQUIRE(events == 2);
+  REQUIRE_FALSE(editor.ApplyTextEdits({
+      {{{0, 8}, {0, 13}}, "valid"},
+      {{{0, 0}, {0, 5}}, "first"},
+      {{{0, 3}, {0, 7}}, "second"},
+  }));
+  ui.Pump();
+  CHECK(events == 2);
+  CHECK(editor.GetDocument()->GetText() == "one two three");
+  CHECK(editor.GetSelection() == selection);
+  CHECK(editor.GetCursorPosition() == selection.end);
+  CHECK_FALSE(editor.CanUndo());
+  REQUIRE(editor.CanRedo());
+  REQUIRE(editor.Redo());
+  REQUIRE(editor.GetDocument()->GetText() == "prefix one two three");
+}
+
+TEST_CASE("A Unicode edit batch publishes one ordered TextChanged event in UTF-16 coordinates", "[ui][edit][unicode]") {
+  const ce::EditorController editor;
+  const std::string smile = "\xF0\x9F\x99\x82";
+  const std::string cjk = "\xE4\xB8\xAD";
+  const std::string original = "A" + smile + cjk + "B\r\nend";
+  std::vector<ce::TextChangedEvent> events;
+  const TestApplication app([&] {
+    return ce::CodeEditor(editor, {.document = original})
+        .On<ce::EditorEvents::TextChanged>([&](const auto& event) { events.push_back(event); });
+  });
+  UiTest ui(app.app);
+  ui.Pump();
+  REQUIRE(editor.ApplyTextEdits({
+      {{{0, 3}, {0, 4}}, cjk + smile},
+      {{{0, 0}, {0, 0}}, ">"},
+      {{{1, 0}, {1, 3}}, "next\nline"},
+  }));
+  ui.Pump();
+  REQUIRE(editor.GetDocument()->GetText() == ">A" + smile + cjk + smile + "B\r\nnext\nline");
+  REQUIRE(editor.GetCursorPosition() == ce::TextPosition{0, 7});
+  REQUIRE(events.size() == 1);
+  CHECK(events[0].source == ce::EditorActionSource::PROGRAMMATIC);
+  CHECK(events[0].kind == ce::TextChangeKind::MIXED);
+  REQUIRE(events[0].changes == std::vector<ce::TextChange>{
+      {{{1, 0}, {1, 3}}, "end", "next\nline"},
+      {{{0, 3}, {0, 4}}, cjk, cjk + smile},
+      {{{0, 0}, {0, 0}}, "", ">"},
+  });
+}
+
 TEST_CASE("CodeEditor dispatches one atomic IME batch with UTF-16 offsets") {
   const ce::EditorController editor;
   std::vector<ce::TextChangedEvent> changes;
@@ -285,7 +374,7 @@ TEST_CASE("CodeEditor combines decoration updates and rejects retired receivers"
   });
   UiTest ui(app.app, {.viewport = {340, 150}});
   ui.PumpUntil([&] { return first->latest && second->latest; });
-  REQUIRE(first->visible.end < 100);
+  REQUIRE(first->last_context.visible_line_range.end < 100);
 
   ce::DecorationResult merge;
   merge.links.values[0].push_back({0, 2, "first"});
@@ -315,6 +404,147 @@ TEST_CASE("CodeEditor combines decoration updates and rejects retired receivers"
   REQUIRE(retired.IsCancelled());
   REQUIRE_FALSE(retired.Accept({}));
   REQUIRE(editor.GetLinkTargetAt({0, 6}).empty());
+}
+
+TEST_CASE("Queued decoration updates cannot reach a replacement document", "[ui][decoration]") {
+  const bool pump_before_switch = GENERATE(false, true);
+  CAPTURE(pump_before_switch);
+  const ce::EditorController editor;
+  const auto provider = std::make_shared<LinkProvider>();
+  const TestApplication app([&] {
+    return ce::CodeEditor(editor, {.document = "source", .decoration_providers = {provider}});
+  });
+  UiTest ui(app.app);
+  ui.PumpUntil([&] { return provider->latest.has_value(); });
+  const auto old = *provider->latest;
+  bool accepted = false;
+  std::thread worker([&] { accepted = old.Accept(LinkUpdate("stale")); });
+  worker.join();
+  REQUIRE(accepted);
+  REQUIRE(editor.GetLinkTargetAt({0, 0}).empty());
+  if (pump_before_switch) ui.Pump();
+
+  provider->latest.reset();
+  REQUIRE(editor.LoadDocument(ce::Document("target")));
+  REQUIRE(old.IsCancelled());
+  ui.PumpUntil([&] { return provider->latest.has_value(); });
+  REQUIRE(editor.GetLinkTargetAt({0, 0}).empty());
+  REQUIRE(provider->latest->Accept(LinkUpdate("fresh")));
+  ui.PumpUntil([&] { return editor.GetLinkTargetAt({0, 0}) == "fresh"; });
+}
+
+TEST_CASE("A late decoration result cannot replace links from a newer refresh", "[ui][decoration]") {
+  const ce::EditorController editor;
+  const auto provider = std::make_shared<LinkProvider>();
+  const TestApplication app([&] {
+    return ce::CodeEditor(editor, {.document = "source", .decoration_providers = {provider}});
+  });
+  UiTest ui(app.app);
+  ui.PumpUntil([&] { return provider->latest.has_value(); });
+  const auto old = *provider->latest;
+  provider->latest.reset();
+  REQUIRE(editor.RequestDecorationRefresh());
+  ui.PumpUntil([&] { return provider->latest.has_value(); });
+  REQUIRE(provider->latest->Accept(LinkUpdate("fresh")));
+  ui.PumpUntil([&] { return editor.GetLinkTargetAt({0, 0}) == "fresh"; });
+
+  CHECK(old.IsCancelled());
+  CHECK_FALSE(old.Accept(LinkUpdate("late")));
+  ui.Pump();
+  ui.Pump();
+  REQUIRE(editor.GetLinkTargetAt({0, 0}) == "fresh");
+}
+
+TEST_CASE("Removing a decoration provider or unmounting the editor retires its receiver", "[ui][decoration]") {
+  const ce::EditorController editor;
+  const auto provider = std::make_shared<LinkProvider>();
+  const TestApplication app([&] {
+    const auto visible = UseState(true);
+    return Column{
+        Button("Unmount").OnClick([visible] { visible = false; }),
+        visible.Get() ? ce::CodeEditor(editor, {.document = "source", .decoration_providers = {provider}})
+                            .With(Grow{}) : View{},
+    }.With(CrossAlign(CrossAxisAlignment::Stretch));
+  });
+  UiTest ui(app.app);
+  ui.PumpUntil([&] { return provider->latest.has_value(); });
+  const auto receiver = *provider->latest;
+  REQUIRE_FALSE(receiver.IsCancelled());
+  SECTION("Provider removed") {
+    REQUIRE(editor.RemoveDecorationProvider(provider));
+    REQUIRE(editor.GetDocument());
+  }
+  SECTION("Editor unmounted") {
+    ui.Find(UiSelector::Text("Unmount")).Tap();
+    ui.Pump();
+    REQUIRE_FALSE(editor.GetDocument());
+  }
+  REQUIRE(receiver.IsCancelled());
+  REQUIRE_FALSE(receiver.Accept(LinkUpdate("late")));
+}
+
+TEST_CASE("Decoration changes replay from the previous snapshot across edits and Undo", "[ui][decoration]") {
+  const ce::EditorController editor;
+  const auto provider = std::make_shared<LinkProvider>();
+  const TestApplication app([&] {
+    return ce::CodeEditor(editor, {.document = "abcd", .decoration_providers = {provider}});
+  });
+  UiTest ui(app.app);
+  ui.PumpUntil([&] { return provider->latest.has_value(); });
+  const auto initial = provider->last_context;
+  const auto verify_changes = [&](const ce::DecorationContext& previous, std::size_t count) {
+    ui.PumpUntil([&] { return provider->last_context.text_revision > previous.text_revision; });
+    const auto& next = provider->last_context;
+    REQUIRE(next.document_generation == previous.document_generation);
+    REQUIRE(next.previous_text_revision == previous.text_revision);
+    REQUIRE(next.text_changes.size() == count);
+    // On a single ASCII line, UTF-16 columns index the reference string directly.
+    auto replay = previous.document.GetText();
+    for (const auto& change : next.text_changes) {
+      const auto& [start, end] = change.range;
+      REQUIRE(start.line == 0);
+      REQUIRE(end.line == 0);
+      REQUIRE(start.column <= end.column);
+      REQUIRE(end.column <= replay.size());
+      REQUIRE(replay.substr(start.column, end.column - start.column) == change.old_text);
+      replay.replace(start.column, end.column - start.column, change.new_text);
+    }
+    REQUIRE(replay == next.document.GetText());
+    REQUIRE(replay == editor.GetDocument()->GetText());
+  };
+
+  REQUIRE(editor.ReplaceText({{0, 1}, {0, 3}}, "LONG"));
+  REQUIRE(editor.InsertText("!"));
+  verify_changes(initial, 2);
+  const auto edited = provider->last_context;
+  REQUIRE(editor.Undo());
+  verify_changes(edited, 1);
+  REQUIRE(initial.document.GetText() == "abcd");
+  REQUIRE(edited.document.GetText() == "aLONG!d");
+  REQUIRE(provider->last_context.document.GetText() == "aLONGd");
+}
+
+TEST_CASE("Loading an equal-length document starts a new decoration generation without pending edits",
+          "[ui][decoration]") {
+  const ce::EditorController editor;
+  const auto provider = std::make_shared<LinkProvider>();
+  const TestApplication app([&] {
+    return ce::CodeEditor(editor, {.document = "source", .decoration_providers = {provider}});
+  });
+  UiTest ui(app.app);
+  ui.PumpUntil([&] { return provider->latest.has_value(); });
+  const auto initial = provider->last_context;
+  REQUIRE(editor.ReplaceText({{0, 0}, {0, 1}}, "S"));
+  REQUIRE(editor.GetDocument()->GetText() == "Source");
+  provider->latest.reset();
+  REQUIRE(editor.LoadDocument(ce::Document("target")));
+  ui.PumpUntil([&] { return provider->latest.has_value(); });
+  const auto& next = provider->last_context;
+  REQUIRE(next.document_generation != initial.document_generation);
+  REQUIRE(next.text_changes.empty());
+  REQUIRE(next.previous_text_revision == next.text_revision);
+  REQUIRE(next.document.GetText() == "target");
+  REQUIRE(initial.document.GetText() == "source");
 }
 
 TEST_CASE("CodeEditor merges Task completions and applies the selected item as one edit batch") {
@@ -350,6 +580,159 @@ TEST_CASE("CodeEditor merges Task completions and applies the selected item as o
   ui.Pump(100ms);
   REQUIRE_FALSE(first->last_context);
   REQUIRE_FALSE(second->last_context);
+}
+
+TEST_CASE("Late completion callbacks cannot overwrite a newer result", "[ui][completion]") {
+  const ce::EditorController editor;
+  const auto source = std::make_shared<PendingCompletionSource>();
+  const TestApplication app([&] {
+    return ce::CodeEditor(editor, {.document = "ab", .completion_providers = {source}});
+  });
+  UiTest ui(app.app);
+  ui.TapAt({80, 12});
+  REQUIRE(editor.SetCursorPosition({0, 2}));
+  REQUIRE(editor.TriggerCompletion());
+  ui.PumpUntil([&] { return source->requests.size() == 1; });
+  REQUIRE(editor.TriggerCompletion());
+  ui.PumpUntil([&] { return source->requests.size() == 2; });
+
+  source->requests[1].reply.Complete({.items = {{.label = "fresh"}}});
+  ui.PumpUntil([&] { return ui.Find(UiSelector::Text("fresh")).Exists(); });
+  source->requests[0].reply.Complete({.items = {{.label = "obsolete"}}});
+  ui.Pump();
+  CHECK_FALSE(ui.Find(UiSelector::Text("obsolete")).Exists());
+  CHECK(ui.Find(UiSelector::Text("fresh")).Exists());
+  ui.PressKey(Key::Enter);
+  REQUIRE(editor.GetDocument()->GetText() == "abfresh");
+}
+
+TEST_CASE("Escape and provider removal dismiss pending completions before their callback", "[ui][completion]") {
+  const ce::EditorController editor;
+  const auto source = std::make_shared<PendingCompletionSource>();
+  const TestApplication app([&] {
+    return ce::CodeEditor(editor, {.document = "ab", .completion_providers = {source}});
+  });
+  UiTest ui(app.app);
+  ui.TapAt({80, 12});
+  REQUIRE(editor.TriggerCompletion());
+  ui.PumpUntil([&] { return source->requests.size() == 1; });
+  SECTION("Escape") {
+    ui.PressKey(Key::Escape);
+  }
+  SECTION("Provider removed") {
+    REQUIRE(editor.RemoveCompletionProvider(source));
+  }
+  source->requests[0].reply.Complete({.items = {{.label = "obsolete"}}});
+  ui.Pump();
+  ui.Pump();
+  CHECK_FALSE(ui.Find(UiSelector::Text("obsolete")).Exists());
+  CHECK_FALSE(editor.DismissCompletion());
+  REQUIRE(editor.GetDocument()->GetText() == "ab");
+  REQUIRE_FALSE(editor.CanUndo());
+}
+
+TEST_CASE("Only incomplete empty results retrigger completion with the updated word and caret", "[ui][completion]") {
+  const bool incomplete = GENERATE(false, true);
+  CAPTURE(incomplete);
+  const ce::EditorController editor;
+  const auto source = std::make_shared<PendingCompletionSource>();
+  const TestApplication app([&] {
+    return ce::CodeEditor(editor, {.document = "obj", .completion_providers = {source}});
+  });
+  UiTest ui(app.app);
+  ui.TapAt({80, 12});
+  REQUIRE(editor.SetCursorPosition({0, 3}));
+  const auto type = [&](std::string text) {
+    const auto input = ui.ActiveTextInput();
+    REQUIRE(input);
+    const TextInputCommand command{.kind = TextInputCommandKind::CommitText, .text = std::move(text)};
+    REQUIRE(ui.SendTextInput({input->session_id, {command}}).result_code == TextInputResultCode::Ok);
+  };
+
+  type(".");
+  ui.PumpUntil([&] { return source->requests.size() == 1; });
+  const auto& trigger = source->requests[0].context;
+  REQUIRE(trigger.trigger_kind == ce::CompletionTriggerKind::Character);
+  REQUIRE(trigger.trigger_character == ".");
+  REQUIRE(trigger.line_text == "obj.");
+  REQUIRE(trigger.cursor_position == ce::TextPosition{0, 4});
+  source->requests[0].reply.Complete({.is_incomplete = incomplete});
+  ui.Pump();
+
+  type("s");
+  if (!incomplete) {
+    ui.Pump();
+    REQUIRE(source->requests.size() == 1);
+    REQUIRE(editor.GetDocument()->GetText() == "obj.s");
+    return;
+  }
+  ui.PumpUntil([&] { return source->requests.size() == 2; });
+  const auto& retry = source->requests[1].context;
+  REQUIRE(retry.trigger_kind == ce::CompletionTriggerKind::Retrigger);
+  REQUIRE(retry.trigger_character.empty());
+  REQUIRE(retry.line_text == "obj.s");
+  REQUIRE(retry.cursor_position == ce::TextPosition{0, 5});
+  REQUIRE(retry.word_range == ce::TextRange{{0, 4}, {0, 5}});
+  const ce::CompletionItem item{.label = "size", .text_edit = ce::TextEdit{retry.word_range, "size"}};
+  source->requests[1].reply.Complete({.items = {item}});
+  ui.PumpUntil([&] { return ui.Find(UiSelector::Text("size")).Exists(); });
+  ui.PressKey(Key::Enter);
+  REQUIRE(editor.GetDocument()->GetText() == "obj.size");
+}
+
+TEST_CASE("A completion with conflicting additional edits rejects the entire batch", "[ui][completion]") {
+  const ce::EditorController editor;
+  unsigned events = 0;
+  const TestApplication app([&] {
+    return ce::CodeEditor(editor, {.document = "head\nword tail"})
+        .On<ce::EditorEvents::TextChanged>([&](const auto&) { ++events; });
+  });
+  UiTest ui(app.app);
+  ui.TapAt({80, 12});
+  REQUIRE(editor.SetCursorPosition({1, 4}));
+  REQUIRE(editor.ShowCompletionItems({{
+      .label = "conflict",
+      .text_edit = ce::TextEdit{{{1, 0}, {1, 4}}, "value"},
+      .additional_text_edits = {{{{0, 0}, {0, 0}}, "import\n"}, {{{1, 2}, {1, 6}}, "overlap"}},
+  }}));
+  ui.PumpUntil([&] { return ui.Find(UiSelector::Text("conflict")).Exists(); });
+  ui.PressKey(Key::Enter);
+  CHECK_FALSE(ui.Find(UiSelector::Text("conflict")).Exists());
+  CHECK(editor.GetDocument()->GetText() == "head\nword tail");
+  CHECK(editor.GetCursorPosition() == ce::TextPosition{1, 4});
+  CHECK(events == 0);
+  CHECK_FALSE(editor.CanUndo());
+  CHECK_FALSE(editor.CanRedo());
+}
+
+TEST_CASE("Snippet completion shifts UTF-16 tab stops after an import and preserves the suffix",
+          "[ui][completion][snippet]") {
+  const ce::EditorController editor;
+  const std::string smile = "\xF0\x9F\x99\x82";
+  const std::string original = "head\n" + smile + " go;";
+  const TestApplication app([&] { return ce::CodeEditor(editor, {.document = original}); });
+  UiTest ui(app.app);
+  ui.TapAt({80, 12});
+  REQUIRE(editor.SetCursorPosition({1, 5}));
+  REQUIRE(editor.ShowCompletionItems({{
+      .label = "call",
+      .insert_text_format = ce::InsertTextFormat::Snippet,
+      .text_edit = ce::TextEdit{{{1, 3}, {1, 5}}, "call(${1:key}, ${2:value})$0"},
+      .additional_text_edits = {{{{0, 0}, {0, 0}}, "import lib\n"}},
+  }}));
+  ui.PressKey(Key::Enter);
+  const std::string expanded = "import lib\nhead\n" + smile + " call(key, value);";
+  REQUIRE(editor.GetDocument()->GetText() == expanded);
+  REQUIRE(editor.IsInLinkedEditing());
+  REQUIRE(editor.GetSelection() == ce::TextRange{{2, 8}, {2, 11}});
+  REQUIRE(editor.GetSelectedText() == "key");
+  ui.PressKey(Key::Tab);
+  REQUIRE(editor.GetSelection() == ce::TextRange{{2, 13}, {2, 18}});
+  REQUIRE(editor.GetSelectedText() == "value");
+  ui.PressKey(Key::Tab);
+  REQUIRE(editor.GetCursorPosition() == ce::TextPosition{2, 19});
+  REQUIRE_FALSE(editor.GetSelection());
+  REQUIRE(editor.GetDocument()->GetText() == expanded);
 }
 
 TEST_CASE("CodeEditor routes custom chords, newline providers, folds and search through the mounted session") {

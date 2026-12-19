@@ -254,6 +254,158 @@ TEST_CASE("CJK, tab and emoji agree on long-line click, selection and deletion p
   REQUIRE(h.doc->getU8Text() == prefix + mixed + suffix);
 }
 
+TEST_CASE("Unordered multiline edits keep the caret at the end of the primary replacement", "[core][edit][undo]") {
+  const std::string original = "head\n  old\nend tail";
+  const std::string edited = "import\nhead\n  new\nresult X";
+  EditHarness h(original);
+  const ce::TextRange selection{{1, 2}, {2, 3}};
+  REQUIRE(h.editor.setSelection(selection).handled);
+  REQUIRE(h.editor.applyTextEdits({
+      {selection, "new\nresult"},
+      {{{0, 0}, {0, 0}}, "import\n"},
+      {{{2, 4}, {2, 8}}, "X"},
+  }).handled);
+  REQUIRE(h.doc->getU8Text() == edited);
+  CHECK_FALSE(h.editor.hasSelection());
+  CHECK(h.editor.getCursorPosition().line == 3);
+  CHECK(h.editor.getCursorPosition().column == 6);
+
+  REQUIRE(h.editor.undo().handled);
+  REQUIRE(h.doc->getU8Text() == original);
+  CHECK(h.editor.getSelection() == selection);
+  CHECK_FALSE(h.editor.canUndo());
+  REQUIRE(h.editor.redo().handled);
+  REQUIRE(h.doc->getU8Text() == edited);
+  CHECK(h.editor.getCursorPosition().line == 3);
+  CHECK(h.editor.getCursorPosition().column == 6);
+  CHECK_FALSE(h.editor.canRedo());
+}
+
+TEST_CASE("Editing after Undo discards the abandoned redo branch", "[core][edit][undo]") {
+  EditHarness h("");
+  REQUIRE(h.editor.insertText("first").handled);
+  REQUIRE(h.editor.insertText(" old").handled);
+  REQUIRE(h.editor.undo().handled);
+  REQUIRE(h.doc->getU8Text() == "first");
+  REQUIRE(h.editor.canRedo());
+
+  REQUIRE(h.editor.insertText(" new").handled);
+  REQUIRE_FALSE(h.editor.canRedo());
+  REQUIRE_FALSE(h.editor.redo().handled);
+  REQUIRE(h.doc->getU8Text() == "first new");
+  REQUIRE(h.editor.undo().handled);
+  REQUIRE(h.doc->getU8Text() == "first");
+  REQUIRE(h.editor.redo().handled);
+  REQUIRE(h.doc->getU8Text() == "first new");
+}
+
+TEST_CASE("Undo history evicts only the oldest transaction at its configured limit", "[core][edit][undo]") {
+  ce::EditorCore editor(std::make_shared<EditingTestMeasurer>(), ce::CoreOptions{.max_undo_stack_size = 2});
+  const auto doc = std::make_shared<ce::CoreDocument>("");
+  editor.loadDocument(doc);
+  REQUIRE(editor.insertText("one").handled);
+  REQUIRE(editor.insertText(" two").handled);
+  REQUIRE(editor.insertText(" three").handled);
+  REQUIRE(editor.undo().handled);
+  REQUIRE(doc->getU8Text() == "one two");
+  REQUIRE(editor.undo().handled);
+  REQUIRE_FALSE(editor.canUndo());
+  REQUIRE_FALSE(editor.undo().handled);
+  REQUIRE(doc->getU8Text() == "one");
+  REQUIRE(editor.redo().handled);
+  REQUIRE(doc->getU8Text() == "one two");
+  REQUIRE(editor.redo().handled);
+  REQUIRE(doc->getU8Text() == "one two three");
+  REQUIRE_FALSE(editor.canRedo());
+}
+
+TEST_CASE("An edit before a search hit invalidates both replacement commands", "[core][search]") {
+  EditHarness h("foo foo");
+  REQUIRE(h.editor.search({.pattern = "foo"}).handled);
+  REQUIRE(h.editor.findNextSearchMatch().handled);
+  REQUIRE(h.editor.getSelection() == ce::TextRange{{0, 4}, {0, 7}});
+  REQUIRE(h.editor.setCursorPosition({0, 0}).handled);
+  REQUIRE(h.editor.insertText("prefix ").handled);
+  const auto stale = h.editor.getSearchState();
+  CHECK(stale.status == ce::SearchStatus::STALE);
+  CHECK(stale.match_count == 0);
+  CHECK(stale.current_index == -1);
+  CHECK_FALSE(stale.has_current_match);
+  CHECK(stale.current_range == ce::TextRange{});
+  CHECK_FALSE(h.editor.replaceCurrentSearchMatch("bad").handled);
+  CHECK_FALSE(h.editor.replaceAllSearchMatches("bad").handled);
+  REQUIRE(h.doc->getU8Text() == "prefix foo foo");
+  REQUIRE(h.editor.undo().handled);
+  REQUIRE(h.doc->getU8Text() == "foo foo");
+  REQUIRE_FALSE(h.editor.canUndo());
+}
+
+TEST_CASE("Search navigation honors wrap-around at both boundaries", "[core][search]") {
+  const bool wrap = GENERATE(false, true);
+  CAPTURE(wrap);
+  EditHarness h("hit\nlast hit");
+  const ce::TextRange first{{0, 0}, {0, 3}};
+  const ce::TextRange last{{1, 5}, {1, 8}};
+  REQUIRE(h.editor.search({.pattern = "hit", .options = {.wrap_around = wrap}}).handled);
+  REQUIRE(h.editor.findNextSearchMatch().handled);
+  REQUIRE(h.editor.getSelection() == last);
+  REQUIRE(h.editor.findNextSearchMatch().handled == wrap);
+  REQUIRE(h.editor.getSelection() == (wrap ? first : last));
+  REQUIRE(h.editor.getSearchState().current_index == (wrap ? 0 : 1));
+
+  if (!wrap) REQUIRE(h.editor.findPreviousSearchMatch().handled);
+  REQUIRE(h.editor.getSelection() == first);
+  REQUIRE(h.editor.findPreviousSearchMatch().handled == wrap);
+  REQUIRE(h.editor.getSelection() == (wrap ? last : first));
+  REQUIRE(h.editor.getSearchState().current_index == (wrap ? 1 : 0));
+}
+
+TEST_CASE("Literal search combines case sensitivity and whole-word boundaries", "[core][search]") {
+  const bool sensitive = GENERATE(false, true);
+  const bool whole = GENERATE(false, true);
+  CAPTURE(sensitive, whole);
+  EditHarness h("foo FOO foo_bar food xfoo");
+  REQUIRE(h.editor.search({.pattern = "foo", .options = {.case_sensitive = sensitive, .whole_word = whole}}).handled);
+  REQUIRE(h.editor.getSearchState().match_count == (whole ? 1 : 4) + (sensitive ? 0 : 1));
+  REQUIRE(h.editor.replaceAllSearchMatches("X").handled);
+  const std::string prefix = sensitive ? "X FOO " : "X X ";
+  REQUIRE(h.doc->getU8Text() == prefix + (whole ? "foo_bar food xfoo" : "X_bar Xd xX"));
+}
+
+TEST_CASE("Replace All uses UTF-16 ranges across CRLF lines and undoes in one action", "[core][search][unicode]") {
+  const std::string word = "\xE4\xB8\xAD\xE6\x96\x87";
+  const std::string original = kSmile.cluster + word + "!\r\nA" + kSmile.cluster + word + "\r\n";
+  EditHarness h(original);
+  REQUIRE(h.editor.search({.pattern = word}).handled);
+  REQUIRE(h.editor.getSearchState().match_count == 2);
+  REQUIRE(h.editor.getSearchState().current_range == ce::TextRange{{0, 2}, {0, 4}});
+  REQUIRE(h.editor.findNextSearchMatch().handled);
+  REQUIRE(h.editor.getSelection() == ce::TextRange{{1, 3}, {1, 5}});
+  REQUIRE(h.editor.getSelectedText() == word);
+  REQUIRE(h.editor.replaceAllSearchMatches("X").handled);
+  REQUIRE(h.doc->getU8Text() == std::string(kSmile.cluster) + "X!\r\nA" + kSmile.cluster + "X\r\n");
+  REQUIRE(h.editor.undo().handled);
+  REQUIRE(h.doc->getU8Text() == original);
+  REQUIRE_FALSE(h.editor.canUndo());
+}
+
+TEST_CASE("Read-only search allows navigation but rejects replacements without changing history", "[core][search]") {
+  EditHarness h("one one");
+  REQUIRE(h.editor.setReadOnly(true).handled);
+  REQUIRE(h.editor.search({.pattern = "one"}).handled);
+  REQUIRE(h.editor.findNextSearchMatch().handled);
+  REQUIRE(h.editor.getSelection() == ce::TextRange{{0, 4}, {0, 7}});
+  const auto state = h.editor.getSearchState();
+  CHECK_FALSE(h.editor.replaceCurrentSearchMatch("two").handled);
+  CHECK_FALSE(h.editor.replaceAllSearchMatches("two").handled);
+  REQUIRE(h.doc->getU8Text() == "one one");
+  REQUIRE(h.editor.getSearchState() == state);
+  REQUIRE_FALSE(h.editor.canUndo());
+  REQUIRE_FALSE(h.editor.canRedo());
+  REQUIRE(h.editor.findPreviousSearchMatch().handled);
+  REQUIRE(h.editor.getSelection() == ce::TextRange{{0, 0}, {0, 3}});
+}
+
 TEST_CASE("EditorCore auto-closing pairs handle insert, skip-over, context guard, selection wrap, and pair backspace",
           "[core][editing][auto_close]") {
   EditHarness h("");
