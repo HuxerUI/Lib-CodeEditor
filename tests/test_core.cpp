@@ -603,6 +603,46 @@ TEST_CASE("Core LineHeightTree matches flat vector across folds, wraps, and edit
   verify();
 }
 
+TEST_CASE("Line slices clamp oversized lengths at the UTF-16 line end", "[core][piece_tree][slice]") {
+  const std::string suffix = "\xE4\xB8\xAD\xF0\x9F\x99\x82";
+  const ce::U16String suffix_u16 = CHAR16("\u4E2D\U0001F642");
+  const ce::CoreDocument doc("head\nab" + suffix + "\r\nnext");
+  for (const auto length : {suffix_u16.size(), std::string::npos - 1, std::string::npos}) {
+    CAPTURE(length);
+    CHECK(doc.getLineSliceU8(1, 2, length) == suffix);
+    CHECK(doc.getLineSliceU16(1, 2, length) == suffix_u16);
+  }
+  CHECK(doc.getLineSliceU8(1, 2, 1) == "\xE4\xB8\xAD");
+  CHECK(doc.getLineSliceU16(1, 2, 1) == CHAR16("\u4E2D"));
+  CHECK(doc.getLineSliceU16(1, 2, 0).empty());
+  for (const auto start : {std::size_t{doc.getLineColumns(1)}, std::string::npos}) {
+    CAPTURE(start);
+    CHECK(doc.getLineSliceU8(1, start, std::string::npos).empty());
+    CHECK(doc.getLineSliceU16(1, start, std::string::npos).empty());
+  }
+}
+
+TEST_CASE("Byte slices and logical UTF-16 counts clamp oversized lengths at EOF", "[core][piece_tree][slice]") {
+  const std::string prefix(65'534, 'x');
+  const std::string suffix = "\xF0\x9F\x99\x82\r\n\xE4\xB8\xAD";
+  const ce::CoreDocument doc(prefix + suffix);
+  const auto snapshot = doc.createSnapshot();
+  for (const auto length : {suffix.size(), std::string::npos - 1, std::string::npos}) {
+    CAPTURE(length);
+    CHECK(snapshot.getU8Text(prefix.size(), length) == suffix);
+    CHECK(snapshot.countChars(prefix.size(), length) == 4);
+  }
+  CHECK(snapshot.getU8Text(prefix.size(), 4) == "\xF0\x9F\x99\x82");
+  CHECK(snapshot.countChars(prefix.size(), 4) == 2);
+  CHECK(snapshot.getU8Text(prefix.size(), 0).empty());
+  CHECK(snapshot.countChars(prefix.size(), 0) == 0);
+  for (const auto start : {snapshot.getByteLength(), std::string::npos}) {
+    CAPTURE(start);
+    CHECK(snapshot.getU8Text(start, std::string::npos).empty());
+    CHECK(snapshot.countChars(start, std::string::npos) == 0);
+  }
+}
+
 TEST_CASE("Core CoreDocument handles CRLF boundaries, Unicode slices, fuzz edits, and concurrent CoW snapshots",
           "[core][piece_tree]") {
   // 1. Chunk-boundary CRLF and 4-byte UTF-8 emoji placement around 64 KB.

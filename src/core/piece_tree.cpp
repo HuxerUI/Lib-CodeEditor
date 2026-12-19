@@ -359,7 +359,7 @@ U8String PieceTreeSnapshot::getLineSliceU8(size_t line, size_t start_column, siz
   if (start_column >= line_cols) {
     return {};
   }
-  const size_t end_col = std::min(line_cols, start_column + max_columns);
+  const size_t end_col = start_column + std::min(max_columns, line_cols - start_column);
   const size_t line_start_u16 = lineStartLogicalUtf16(line);
   const size_t byte_from = byteOffsetFromLogicalUtf16(line_start_u16 + start_column);
   const size_t byte_to = byteOffsetFromLogicalUtf16(line_start_u16 + end_col);
@@ -374,7 +374,7 @@ U16String PieceTreeSnapshot::getLineSliceU16(size_t line, size_t start_column, s
   if (start_column >= line_cols) {
     return {};
   }
-  const size_t end_col = std::min(line_cols, start_column + max_columns);
+  const size_t end_col = start_column + std::min(max_columns, line_cols - start_column);
   const size_t line_start_u16 = lineStartLogicalUtf16(line);
   // Bracket the requested UTF-16 range with whole UTF-8 codepoints (`round_up=false` at start,
   // `round_up=true` at end), decode to UTF-16, then trim `lead_skip` / trailing units if either
@@ -406,7 +406,7 @@ U8String PieceTreeSnapshot::getU8Text(size_t start_byte, size_t byte_length) con
   if (!m_root_ || byte_length == 0 || start_byte >= total) {
     return {};
   }
-  const size_t end_byte = std::min(total, start_byte + byte_length);
+  const size_t end_byte = start_byte + std::min(byte_length, total - start_byte);
   U8String result;
   result.reserve(end_byte - start_byte);
   readBytesRec(m_root_.get(), 0, start_byte, end_byte, result);
@@ -442,7 +442,7 @@ size_t PieceTreeSnapshot::countChars(size_t start_byte, size_t byte_length) cons
   if (!m_root_ || byte_length == 0 || start_byte >= total) {
     return 0;
   }
-  const size_t end_byte = std::min(total, start_byte + byte_length);
+  const size_t end_byte = start_byte + std::min(byte_length, total - start_byte);
   const size_t start_u16 = logicalUtf16FromByteOffset(start_byte);
   const size_t end_u16 = logicalUtf16FromByteOffset(end_byte);
   return (end_u16 >= start_u16) ? (end_u16 - start_u16) : 0;
