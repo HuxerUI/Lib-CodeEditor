@@ -10,7 +10,7 @@ namespace huxerui::codeeditor {
 
 namespace {
 
-inline uint32_t decodeUtf8At(const unsigned char* data, size_t len, size_t& index) {
+inline uint32_t decodeUtf8At(const unsigned char* data, size_t len, size_t& index, bool* valid_utf8 = nullptr) {
   const unsigned char b0 = data[index];
   if (b0 < 0x80u) {
     ++index;
@@ -47,6 +47,7 @@ inline uint32_t decodeUtf8At(const unsigned char* data, size_t len, size_t& inde
       }
     }
   }
+  if (valid_utf8) *valid_utf8 = false;
   ++index;
   return 0xFFFDu;
 }
@@ -100,7 +101,8 @@ size_t StrUtil::utf16Length(const U8String& utf8_str) {
   return utf16Length(utf8_str.data(), utf8_str.size());
 }
 
-size_t StrUtil::utf16Length(const char* utf8_data, size_t utf8_length) {
+size_t StrUtil::utf16Length(const char* utf8_data, size_t utf8_length, bool* valid_utf8) {
+  if (valid_utf8) *valid_utf8 = true;
   if (!utf8_data || utf8_length == 0) return 0;
   const auto* bytes = reinterpret_cast<const unsigned char*>(utf8_data);
   size_t count = 0;
@@ -112,7 +114,7 @@ size_t StrUtil::utf16Length(const char* utf8_data, size_t utf8_length) {
       ++i;
       ++count;
     } else {
-      const uint32_t cp = decodeUtf8At(bytes, utf8_length, i);
+      const uint32_t cp = decodeUtf8At(bytes, utf8_length, i, valid_utf8);
       count += (cp > 0xFFFFu) ? 2 : 1;
     }
   }

@@ -559,6 +559,145 @@ TEST_CASE("Core LineHeightTree matches flat vector across folds, wraps, and edit
   verify();
 }
 
+TEST_CASE("Line lookups keep byte and UTF-16 boundaries across a fragmented edit", "[core][piece_tree][unicode]") {
+  const std::string emoji = "\xF0\x9F\x99\x82";
+  const std::string cjk = "\xE4\xB8\xAD";
+  const std::string prefix(ce::PieceTree::kChunkTargetBytes - 2, 'x');
+  const std::string first = prefix + "\r\n";
+  const std::string body = "a" + emoji + cjk;
+  ce::CoreDocument doc(first + body + "\r\n\r" + cjk);
+  const auto original = doc.createSnapshot();
+
+  auto verify = [&](const ce::PieceTreeSnapshot& snap) {
+    REQUIRE(snap.getLineCount() == 4);
+    CHECK(snap.getLineColumns(0) == prefix.size());
+    CHECK(snap.getLineColumns(1) == 4);
+    CHECK(snap.getLineColumns(2) == 0);
+    CHECK(snap.getLineColumns(3) == 1);
+    CHECK(snap.getByteOffsetFromPosition({1, 2}) == first.size() + 1);
+    CHECK(snap.getByteOffsetFromPosition({1, 3}) == first.size() + 5);
+    CHECK(snap.getByteOffsetFromPosition({1, std::string::npos}) == first.size() + body.size());
+    CHECK(snap.getByteOffsetFromPosition({2, 0}) == first.size() + body.size() + 2);
+    CHECK(snap.getByteOffsetFromPosition({3, 1}) == snap.getByteLength());
+    CHECK(snap.getLineSliceU8(1, 1, 1).empty());
+    CHECK(snap.getLineSliceU8(1, 2, 1) == emoji);
+    CHECK(snap.getLineSliceU16(1, 1, 1) == ce::U16String(1, static_cast<ce::U16Char>(0xD83D)));
+    CHECK(snap.getLineSliceU16(1, 2, 1) == ce::U16String(1, static_cast<ce::U16Char>(0xDE42)));
+    CHECK(snap.getLineSliceU8(2, 0, 1).empty());
+    CHECK(snap.getLineSliceU16(3, 0, 2) == CHAR16("\u4E2D"));
+  };
+
+  verify(original);
+  doc.replaceU8Text({{1, 1}, {1, 3}}, "abc");
+  REQUIRE(doc.getU8Text() == first + "aabc" + cjk + "\r\n\r" + cjk);
+  doc.replaceU8Text({{1, 1}, {1, 4}}, emoji);
+  verify(doc.createSnapshot());
+  verify(original);
+}
+
+TEST_CASE("An inserted line keeps its columns and UTF-16 slices across line endings", "[core][piece_tree][unicode]") {
+  const std::string emoji = "\xF0\x9F\x99\x82";
+  const std::string body = "\xE4\xB8\xAD" + emoji + "z";
+  for (const std::string ending : {"\n", "\r", "\r\n"}) {
+    CAPTURE(ending);
+    ce::CoreDocument doc("head\ntail");
+    doc.insertU8Text({1, 0}, body + ending);
+    const auto snap = doc.createSnapshot();
+    REQUIRE(snap.getLineCount() == 3);
+    CHECK(snap.getLineColumns(1) == 4);
+    CHECK(snap.getLineSliceU8(1, 1, 2) == emoji);
+    CHECK(snap.getLineSliceU16(1, 2, 2) == ce::U16String{static_cast<ce::U16Char>(0xDE42), 'z'});
+    CHECK(snap.getByteOffsetFromPosition({1, 4}) == 5 + body.size());
+    doc.replaceU8Text({{1, 1}, {1, 3}}, "x");
+    CHECK(doc.getU8Text() == "head\n\xE4\xB8\xADxz" + ending + "tail");
+    CHECK(snap.getLineU8Text(1) == body);
+  }
+}
+
+TEST_CASE("Malformed UTF-8 never consumes the next character when a line is split", "[core][piece_tree][unicode]") {
+  const std::string emoji = "\xF0\x9F\x99\x82";
+  for (const std::string bad : {"\xC2", "\xE4\xB8", "\xF0\x9F", "\xED\xA0\x80", "\xC0\x80"}) {
+    CAPTURE(static_cast<unsigned char>(bad.front()));
+    const std::string line = "A" + bad + "BC" + emoji;
+    const size_t col = 1 + bad.size();
+    const size_t end_col = col + 4;
+    ce::CoreDocument doc(line + "\r\nZ");
+    const auto before = doc.createSnapshot();
+    // Replace C with itself to change the piece boundaries without changing the bytes.
+    doc.replaceU8Text({{0, col + 1}, {0, col + 2}}, "C");
+    REQUIRE(doc.getU8Text() == line + "\r\nZ");
+    for (const auto& snap : {before, doc.createSnapshot()}) {
+      CHECK(snap.getLineColumns(0) == end_col);
+      CHECK(snap.getByteOffsetFromPosition({0, col}) == col);
+      CHECK(snap.getLineSliceU8(0, col, 1) == "B");
+      CHECK(snap.getLineSliceU16(0, col, 1) == CHAR16("B"));
+      CHECK(snap.getLineSliceU8(0, col + 2, 2) == emoji);
+      CHECK(snap.getPositionFromCharIndex(end_col) == ce::TextPosition{0, end_col});
+    }
+    doc.replaceU8Text({{0, col}, {0, col + 1}}, "x");
+    CHECK(doc.getU8Text() == "A" + bad + "xC" + emoji + "\r\nZ");
+  }
+}
+
+TEST_CASE("Line lookup stays consistent across short and long lines", "[core][piece_tree][slice][unicode]") {
+  const std::string emoji = "\xF0\x9F\x99\x82";
+  for (size_t bytes : {4095u, 4096u, 4097u, 131072u}) {
+    CAPTURE(bytes);
+    const std::string line = std::string(bytes - emoji.size(), 'x') + emoji;
+    const std::string prefix = "\xE4\xB8\xAD\r\n";
+    ce::CoreDocument doc(prefix + line + "\r\n");
+    const auto snap = doc.createSnapshot();
+    const size_t col = bytes - emoji.size();
+    CHECK(snap.getLineColumns(1) == col + 2);
+    CHECK(snap.getByteOffsetFromPosition({1, col + 1}) == prefix.size() + col);
+    CHECK(snap.getLineSliceU8(1, col, std::string::npos) == emoji);
+    CHECK(snap.getLineSliceU16(1, col, std::string::npos) == CHAR16("\U0001F642"));
+    CHECK(snap.getLineColumns(2) == 0);
+    CHECK(snap.getByteOffsetFromPosition({2, 0}) == snap.getByteLength());
+    doc.replaceU8Text({{1, col}, {1, col + 2}}, "z");
+    CHECK(doc.getU8Text() == prefix + std::string(col, 'x') + "z\r\n");
+  }
+}
+
+TEST_CASE("Mixed line lookups agree with a flat UTF-16 reference", "[core][piece_tree][slice][unicode]") {
+  std::mt19937 rng(0xCE1A41);
+  const std::vector<std::string> tokens{"x", "\t", "\xC3\xA9", "\xE4\xB8\xAD", "\xF0\x9F\x99\x82", "e\xCC\x81"};
+  const std::vector<std::string> endings{"\r", "\n", "\r\n"};
+  std::vector<std::string> lines;
+  std::string text;
+  for (size_t i = 0; i < 80; ++i) {
+    std::string line = "a";
+    for (size_t j = rng() % 10; j > 0; --j) line += tokens[rng() % tokens.size()];
+    if (i != 0) text += endings[rng() % endings.size()];
+    lines.push_back(line);
+    text += line;
+  }
+  const ce::CoreDocument doc(text);
+  const auto snap = doc.createSnapshot();
+  size_t logical = 0;
+  for (size_t i = 0; i < lines.size(); ++i) {
+    ce::U16String ref;
+    ce::StrUtil::convertUTF8ToUTF16(lines[i], ref);
+    REQUIRE(snap.getLineColumns(i) == ref.size());
+    const auto byte_at = [&](size_t col) {
+      if (col < ref.size() && ce::UnicodeUtil::isTrailSurrogate(ref[col])) --col;
+      return ReferenceByteOffset(text, {i, col});
+    };
+    for (size_t col = 0; col <= ref.size(); ++col) {
+      CAPTURE(i, col);
+      const size_t length = 1 + rng() % 5;
+      const auto start = byte_at(col);
+      const auto end = byte_at(std::min(col + length, ref.size()));
+      REQUIRE(snap.getByteOffsetFromPosition({i, col}) == start);
+      REQUIRE(snap.getCharIndexFromPosition({i, col}) == logical + col);
+      REQUIRE(snap.getPositionFromCharIndex(logical + col) == ce::TextPosition{i, col});
+      REQUIRE(snap.getLineSliceU8(i, col, length) == text.substr(start, end - start));
+      REQUIRE(snap.getLineSliceU16(i, col, length) == ref.substr(col, length));
+    }
+    logical += ref.size() + 1;
+  }
+}
+
 TEST_CASE("Line slices clamp oversized lengths at the UTF-16 line end", "[core][piece_tree][slice]") {
   const std::string suffix = "\xE4\xB8\xAD\xF0\x9F\x99\x82";
   const ce::U16String suffix_u16 = CHAR16("\u4E2D\U0001F642");

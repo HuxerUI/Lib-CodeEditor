@@ -63,11 +63,56 @@ uint32_t logicalUtf16InPieceRange(const PieceTreeSpan& piece, uint32_t rel_start
   return static_cast<uint32_t>(raw_u16 - crlf_count);
 }
 
-// Resolves a piece-local logical UTF-16 offset to a byte offset.
-// When `target_utf16` falls inside a 4-byte UTF-8 sequence (a 2-unit UTF-16 surrogate pair):
-// - `round_up == false`: stop BEFORE the 4-byte character (used for slice starts & cursor offsets).
-// - `round_up == true`:  step PAST the 4-byte character (used for slice ends so `getLineSliceU16`
-//   can decode the full pair and then trim to the exact requested UTF-16 window).
+struct Utf16Offset {
+  size_t byte{0};
+  size_t column{0};
+};
+
+// Keep the actual column when rounding a surrogate boundary so the next slice endpoint
+// can continue from the same code point without rescanning the prefix.
+Utf16Offset resolveUtf16Offset(std::string_view text, bool valid_utf8, size_t target, bool round_up,
+                              Utf16Offset pos = {}) {
+  const char* it = text.data() + pos.byte;
+  const char* end = text.data() + text.size();
+  while (pos.column < target && it < end) {
+    const char* start = it;
+    const auto ch = static_cast<uint8_t>(*it);
+    bool surrogate_pair = false;
+    if (ch < 0x80u) {
+      // ASCII bytes map one-to-one to logical columns unless a CR starts a CRLF pair.
+      if (target - pos.column >= 8 && end - it >= 8) {
+        uint64_t word;
+        std::memcpy(&word, it, sizeof(word));
+        if (!(word & kSwarHigh) && !swarHasZeroByte(word ^ kSwarCr)) {
+          it += 8;
+          pos.column += 8;
+          continue;
+        }
+      }
+      ++it;
+      if (ch == '\r' && it < end && *it == '\n') ++it;
+    } else if (!valid_utf8) {
+      surrogate_pair = StrUtil::utf8Next(it, end) > 0xFFFFu;
+    } else if (ch < 0xE0u) {
+      it += 2;
+    } else if (ch < 0xF0u) {
+      it += 3;
+    } else {
+      it += 4;
+      surrogate_pair = true;
+    }
+    if (surrogate_pair) {
+      if (!round_up && pos.column + 1 == target) {
+        it = start;
+        break;
+      }
+      ++pos.column;
+    }
+    ++pos.column;
+  }
+  return {static_cast<size_t>(it - text.data()), pos.column};
+}
+
 uint32_t byteOffsetInPieceForLogicalUtf16(const PieceTreeSpan& piece, uint32_t target_utf16, bool round_up = false) {
   if (target_utf16 == 0) {
     return 0;
@@ -79,37 +124,8 @@ uint32_t byteOffsetInPieceForLogicalUtf16(const PieceTreeSpan& piece, uint32_t t
     return target_utf16;
   }
 
-  const char* data = piece.data();
-  const uint32_t len = piece.byte_length;
-  uint32_t byte_pos = 0;
-  uint32_t u16_acc = 0;
-  while (byte_pos < len && u16_acc < target_utf16) {
-    const uint8_t b = static_cast<uint8_t>(data[byte_pos]);
-    if (b < 0x80u) {
-      if (b == '\r' && byte_pos + 1 < len && data[byte_pos + 1] == '\n') {
-        byte_pos += 2;
-      } else {
-        byte_pos += 1;
-      }
-      u16_acc += 1;
-    } else if ((b & 0xE0u) == 0xC0u) {
-      byte_pos += (byte_pos + 2 <= len) ? 2 : (len - byte_pos);
-      u16_acc += 1;
-    } else if ((b & 0xF0u) == 0xE0u) {
-      byte_pos += (byte_pos + 3 <= len) ? 3 : (len - byte_pos);
-      u16_acc += 1;
-    } else if ((b & 0xF8u) == 0xF0u) {
-      if (!round_up && u16_acc + 2 > target_utf16) {
-        break;
-      }
-      byte_pos += (byte_pos + 4 <= len) ? 4 : (len - byte_pos);
-      u16_acc += 2;
-    } else {
-      byte_pos += 1;
-      u16_acc += 1;
-    }
-  }
-  return byte_pos;
+  const auto pos = resolveUtf16Offset({piece.data(), piece.byte_length}, piece.valid_utf8, target_utf16, round_up);
+  return static_cast<uint32_t>(pos.byte);
 }
 
 void readBytesRec(const PieceTreeNode* node, size_t node_start_byte, size_t req_start, size_t req_end, U8String& out) {
@@ -155,6 +171,7 @@ struct LineBreakLocation {
   size_t piece_start_byte{0};
   size_t piece_start_utf16{0};
   uint32_t rel_after_break{0};
+  uint32_t index_in_piece{0};
 };
 
 LineBreakLocation findLineBreak(const PieceTreeNode* root, size_t break_index) {
@@ -178,13 +195,83 @@ LineBreakLocation findLineBreak(const PieceTreeNode* root, size_t break_index) {
   }
   for (const PieceTreeSpan& piece : node->pieces) {
     if (rem_breaks < piece.line_breaks) {
-      return {&piece, byte_acc, utf16_acc, (*piece.line_starts)[rem_breaks]};
+      return {&piece, byte_acc, utf16_acc, (*piece.line_starts)[rem_breaks], static_cast<uint32_t>(rem_breaks)};
     }
     rem_breaks -= piece.line_breaks;
     byte_acc += piece.byte_length;
     utf16_acc += piece.utf16_length;
   }
   return {};
+}
+
+size_t logicalOffsetAfterBreak(const LineBreakLocation& loc) {
+  return loc.piece_start_utf16 + logicalUtf16InPieceRange(*loc.piece, 0, loc.rel_after_break);
+}
+
+struct LineLookup {
+  size_t start_byte{0};
+  size_t start_utf16{0};  // Global offset for the tree-based path.
+  uint32_t columns{0};
+  bool valid_utf8{true};
+  std::string_view local{};
+
+  Utf16Offset localOffset(size_t column, bool round_up = false, Utf16Offset from = {}) const {
+    if (local.size() == columns) return {column, column};
+    if (column == columns) return {local.size(), column};
+    return resolveUtf16Offset(local, valid_utf8, column, round_up, from);
+  }
+};
+
+LineLookup lookupLine(const PieceTreeNode* root, size_t line) {
+  const size_t breaks = root ? root->line_breaks : 0;
+  if (line > breaks) {
+    throw std::out_of_range("PieceTreeSnapshot::getLineColumns line index out of range");
+  }
+  if (!root) return {};
+  if (breaks == 0) return {0, 0, static_cast<uint32_t>(root->utf16_len)};
+
+  const auto next = line < breaks ? findLineBreak(root, line) : LineBreakLocation{};
+  LineBreakLocation prev;
+  if (next.index_in_piece != 0) {
+    // Consecutive breaks in this piece share the same path through the tree.
+    prev = next;
+    --prev.index_in_piece;
+    prev.rel_after_break = (*prev.piece->line_starts)[prev.index_in_piece];
+  } else if (line != 0) {
+    prev = findLineBreak(root, line - 1);
+  }
+  const size_t start = prev.piece_start_byte + prev.rel_after_break;
+
+  // Both ends must belong to this piece. A piece boundary can fall in the middle of a line.
+  const auto& anchor = next.piece ? next : prev;
+  const auto& piece = *anchor.piece;
+  const size_t piece_start = anchor.piece_start_byte;
+  if (start >= piece_start && (next.piece || piece_start + piece.byte_length == root->byte_len)) {
+    const char* data = piece.data();
+    const size_t limit = next.piece ? next.rel_after_break : piece.byte_length;
+    size_t end = limit - (next.piece ? 1 : 0);
+    if (next.piece && piece.has_crlf && end && data[end] == '\n' && data[end - 1] == '\r') --end;
+    const size_t begin = start - piece_start;
+    // Bound local scans independently of the length of the document or the piece.
+    constexpr size_t kMaxLocalBytes = 4096;
+    if (begin <= end && end - begin <= kMaxLocalBytes) {
+      const std::string_view text(data + begin, end - begin);
+      size_t columns = text.size();
+      if (!piece.is_ascii) {
+        // At a piece boundary the total is known. Count the shorter side of the line start.
+        if (limit == piece.byte_length && begin < text.size()) {
+          columns = piece.utf16_length - logicalUtf16InPieceRange(piece, 0, begin) - (next.piece ? 1 : 0);
+        } else {
+          columns = StrUtil::utf16Length(text.data(), text.size());
+        }
+      }
+      return {start, 0, static_cast<uint32_t>(columns), piece.valid_utf8, text};
+    }
+  }
+
+  const size_t first = prev.piece ? logicalOffsetAfterBreak(prev) : 0;
+  const size_t limit = next.piece ? logicalOffsetAfterBreak(next) - 1 : root->utf16_len;
+  return {start, first, static_cast<uint32_t>(limit > first ? limit - first : 0)};
 }
 
 bool verifyNodeRec(const PieceTreeNode* node, bool is_root, uint8_t expected_height, uint64_t& out_bytes,
@@ -323,20 +410,7 @@ size_t PieceTreeSnapshot::getLineByteLength(size_t line) const {
 }
 
 uint32_t PieceTreeSnapshot::getLineColumns(size_t line) const {
-  const size_t total_lines = getLineCount();
-  if (line >= total_lines) {
-    throw std::out_of_range("PieceTreeSnapshot::getLineColumns line index out of range");
-  }
-  if (!m_root_) {
-    return 0;
-  }
-  const size_t start_u16 = lineStartLogicalUtf16(line);
-  if (line + 1 == total_lines) {
-    return static_cast<uint32_t>(getLogicalUtf16Length() - start_u16);
-  }
-  const size_t next_u16 = lineStartLogicalUtf16(line + 1);
-  // next_u16 includes the 1 logical UTF-16 code unit for the line ending.
-  return static_cast<uint32_t>((next_u16 > start_u16) ? (next_u16 - start_u16 - 1) : 0);
+  return lookupLine(m_root_.get(), line).columns;
 }
 
 U8String PieceTreeSnapshot::getLineU8Text(size_t line) const {
@@ -355,14 +429,16 @@ U8String PieceTreeSnapshot::getLineSliceU8(size_t line, size_t start_column, siz
   if (max_columns == 0 || !m_root_) {
     return {};
   }
-  const size_t line_cols = getLineColumns(line);
-  if (start_column >= line_cols) {
-    return {};
+  const auto loc = lookupLine(m_root_.get(), line);
+  if (start_column >= loc.columns) return {};
+  const size_t end_col = start_column + std::min(max_columns, loc.columns - start_column);
+  if (!loc.local.empty()) {
+    const auto from = loc.localOffset(start_column);
+    const auto to = loc.localOffset(end_col, false, from);
+    return U8String(loc.local.substr(from.byte, to.byte - from.byte));
   }
-  const size_t end_col = start_column + std::min(max_columns, line_cols - start_column);
-  const size_t line_start_u16 = lineStartLogicalUtf16(line);
-  const size_t byte_from = byteOffsetFromLogicalUtf16(line_start_u16 + start_column);
-  const size_t byte_to = byteOffsetFromLogicalUtf16(line_start_u16 + end_col);
+  const size_t byte_from = byteOffsetFromLogicalUtf16(loc.start_utf16 + start_column);
+  const size_t byte_to = byteOffsetFromLogicalUtf16(loc.start_utf16 + end_col);
   return getU8Text(byte_from, byte_to - byte_from);
 }
 
@@ -370,23 +446,26 @@ U16String PieceTreeSnapshot::getLineSliceU16(size_t line, size_t start_column, s
   if (max_columns == 0 || !m_root_) {
     return {};
   }
-  const size_t line_cols = getLineColumns(line);
-  if (start_column >= line_cols) {
-    return {};
-  }
-  const size_t end_col = start_column + std::min(max_columns, line_cols - start_column);
-  const size_t line_start_u16 = lineStartLogicalUtf16(line);
+  const auto loc = lookupLine(m_root_.get(), line);
+  if (start_column >= loc.columns) return {};
+  const size_t end_col = start_column + std::min(max_columns, loc.columns - start_column);
   // Bracket the requested UTF-16 range with whole UTF-8 codepoints (`round_up=false` at start,
   // `round_up=true` at end), decode to UTF-16, then trim `lead_skip` / trailing units if either
   // boundary landed on the trailing half of a surrogate pair (e.g. IME boundary checks).
-  const size_t byte_from = byteOffsetFromLogicalUtf16(line_start_u16 + start_column, false);
-  const size_t byte_to = byteOffsetFromLogicalUtf16(line_start_u16 + end_col, true);
-  const size_t actual_start_u16 = logicalUtf16FromByteOffset(byte_from);
-  const U8String u8 = getU8Text(byte_from, byte_to > byte_from ? (byte_to - byte_from) : 0);
   U16String out;
-  StrUtil::convertUTF8ToUTF16(u8, out);
-  const size_t lead_skip =
-      (line_start_u16 + start_column > actual_start_u16) ? (line_start_u16 + start_column - actual_start_u16) : 0;
+  size_t lead_skip = 0;
+  if (!loc.local.empty()) {
+    const auto from = loc.localOffset(start_column);
+    const auto to = loc.localOffset(end_col, true, from);
+    lead_skip = start_column - from.column;
+    StrUtil::convertUTF8ToUTF16(loc.local.substr(from.byte, to.byte - from.byte), out);
+  } else {
+    const size_t byte_from = byteOffsetFromLogicalUtf16(loc.start_utf16 + start_column);
+    const size_t byte_to = byteOffsetFromLogicalUtf16(loc.start_utf16 + end_col, true);
+    const size_t actual_start = logicalUtf16FromByteOffset(byte_from);
+    if (actual_start < loc.start_utf16 + start_column) lead_skip = loc.start_utf16 + start_column - actual_start;
+    StrUtil::convertUTF8ToUTF16(getU8Text(byte_from, byte_to > byte_from ? byte_to - byte_from : 0), out);
+  }
   const size_t want = end_col - start_column;
   if (lead_skip > 0 || out.size() > want) {
     if (lead_skip >= out.size()) {
@@ -505,13 +584,11 @@ size_t PieceTreeSnapshot::getByteOffsetFromPosition(const TextPosition& position
   if (!m_root_) {
     return 0;
   }
-  const size_t total_lines = getLineCount();
-  const size_t line = std::min(position.line, total_lines - 1);
-  const size_t col = std::min(position.column, static_cast<size_t>(getLineColumns(line)));
-  if (col == 0) {
-    return getLineByteSpan(line).start_byte;
-  }
-  return byteOffsetFromLogicalUtf16(lineStartLogicalUtf16(line) + col);
+  const auto loc = lookupLine(m_root_.get(), std::min(position.line, getLineCount() - 1));
+  const size_t col = std::min<size_t>(position.column, loc.columns);
+  if (col == 0) return loc.start_byte;
+  if (!loc.local.empty()) return loc.start_byte + loc.localOffset(col).byte;
+  return byteOffsetFromLogicalUtf16(loc.start_utf16 + col);
 }
 
 uint8_t PieceTreeSnapshot::byteAt(size_t byte_offset) const {
@@ -555,8 +632,7 @@ size_t PieceTreeSnapshot::lineStartLogicalUtf16(size_t line) const {
   if (line >= getLineCount()) {
     return getLogicalUtf16Length();
   }
-  const LineBreakLocation prev_break = findLineBreak(m_root_.get(), line - 1);
-  return prev_break.piece_start_utf16 + logicalUtf16InPieceRange(*prev_break.piece, 0, prev_break.rel_after_break);
+  return logicalOffsetAfterBreak(findLineBreak(m_root_.get(), line - 1));
 }
 
 size_t PieceTreeSnapshot::byteOffsetFromLogicalUtf16(size_t target_utf16, bool round_up) const {
@@ -734,7 +810,7 @@ PieceTreeSpan PieceTree::makePiece(const TextBufferPage& page, size_t byte_offse
   if (piece.is_ascii) {
     piece.utf16_length = byte_length - crlf_count;
   } else {
-    piece.utf16_length = static_cast<uint32_t>(StrUtil::utf16Length(data, byte_length) - crlf_count);
+    piece.utf16_length = static_cast<uint32_t>(StrUtil::utf16Length(data, byte_length, &piece.valid_utf8) - crlf_count);
   }
   return piece;
 }

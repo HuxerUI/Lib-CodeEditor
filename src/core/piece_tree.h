@@ -62,6 +62,8 @@ struct PieceTreeSpan {
   uint32_t line_breaks{0};
   bool is_ascii{true};
   bool has_crlf{false};
+  /// Only validated spans can skip a UTF-8 character using its leading byte alone.
+  bool valid_utf8{true};
   /// Relative byte offsets (from byte_offset) immediately following each line break in this piece.
   std::shared_ptr<const std::vector<uint32_t>> line_starts;
 

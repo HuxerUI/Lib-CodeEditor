@@ -27,7 +27,7 @@ class StrUtil {
   static U8String vFormatString(const char* format, va_list args);
 
   static size_t utf16Length(const U8String& utf8_str);
-  static size_t utf16Length(const char* utf8_data, size_t utf8_length);
+  static size_t utf16Length(const char* utf8_data, size_t utf8_length, bool* valid_utf8 = nullptr);
 
   static void convertUTF8ToUTF16(const U8String& utf8_str, U16String& result);
   static void convertUTF8ToUTF16(std::string_view utf8_str, U16String& result);
