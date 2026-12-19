@@ -109,23 +109,48 @@ TEST_CASE("Horizontal long-line windows never cache half a surrogate pair", "[co
   const auto& probe = layout.layoutLine(0);
   const auto left = probe.window_start_col;
   const auto right = probe.window_end_col;
-  REQUIRE(left > 1);
+  REQUIRE(left > 4);
   REQUIRE(right > left + 1);
   REQUIRE(right < 8192);
   std::string text(8192, 'x');
+  text.replace(2010, 4, "link");
   text.replace(right - 1, 2, "\xF0\x9F\x99\x82");
   text.replace(left - 1, 2, "\xF0\x9F\x99\x82");
-  layout.loadDocument(std::make_shared<ce::CoreDocument>(text));
+  const auto doc = std::make_shared<ce::CoreDocument>(text);
+  doc->getDecorations().setLineLinks(0, {{2010, 4, "https://example.com"}});
+  layout.loadDocument(doc);
   const auto& window = layout.layoutLine(0);
+  CHECK(window.window_start_col == left + 1);
+  CHECK(window.window_end_col == right - 1);
+  CHECK(window.window_base_x == Catch::Approx((left + 1) * 8.0));
   REQUIRE(window.visual_lines.size() == 1);
   const auto& runs = window.visual_lines.front().runs;
-  REQUIRE_FALSE(runs.empty());
+  REQUIRE(runs.size() == 3);
   REQUIRE_FALSE(runs.front().text.empty());
   REQUIRE_FALSE(runs.back().text.empty());
   CHECK_FALSE(ce::UnicodeUtil::isTrailSurrogate(runs.front().text.front()));
   CHECK_FALSE(ce::UnicodeUtil::isLeadSurrogate(runs.back().text.back()));
+  CHECK(runs.front().column == left + 1);
+  CHECK(runs.back().column + runs.back().length == right - 1);
+  CHECK(runs[1].type == ce::VisualRunType::LINK);
+  CHECK(runs[1].column == 2010);
+  CHECK(runs[1].text == CHAR16("link"));
   CHECK(window.window_start_col < 2000);
   CHECK(window.window_end_col > 2080);
+
+  // Scroll each excluded pair into view and verify both sides of the glyph after the cache rebuild.
+  for (const auto col : {left - 1, right - 1}) {
+    CAPTURE(col);
+    layout.setViewState({.scroll_x = (col - 4) * 8.0});
+    const auto start = layout.getPositionScreenCoord({0, col});
+    const auto end = layout.getPositionScreenCoord({0, col + 2});
+    CHECK(start.x == Catch::Approx(layout.getLayoutMetrics().textAreaX() + 32.0F));
+    CHECK(end.x == Catch::Approx(start.x + 16.0F));
+    const float middle = (start.x + end.x) * 0.5F;
+    const float y = layout.getLineHeight() * 0.5F;
+    CHECK(layout.hitTestPointer({middle - 1.0F, y}).position == ce::TextPosition{0, col});
+    CHECK(layout.hitTestPointer({middle + 1.0F, y}).position == ce::TextPosition{0, col + 2});
+  }
 }
 
 TEST_CASE("Edits across the long-line threshold keep the final row and caret reachable", "[core][wrap][long_line]") {

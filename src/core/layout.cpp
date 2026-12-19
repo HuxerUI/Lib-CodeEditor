@@ -375,11 +375,21 @@ namespace huxerui::codeeditor {
     if (m_wrap_mode_ == WrapMode::NONE) {
       out_cached.is_virtual_wrap = false;
       const double vis_start_f = std::max(0.0, (m_view_state_.scroll_x / char_adv) - 256.0);
-      const size_t req_start = std::min(total_cols, static_cast<size_t>(std::floor(vis_start_f)));
+      size_t req_start = std::min(total_cols, static_cast<size_t>(std::floor(vis_start_f)));
       const size_t req_span = static_cast<size_t>(std::ceil(std::max(1.0f, m_viewport_.width) / char_adv)) + 512;
-      const size_t req_end = std::min(total_cols, req_start + req_span);
+      size_t req_end = std::min(total_cols, req_start + req_span);
 
-      const U16String slice_text = m_document_->getLineSliceU16(index, req_start, req_end - req_start);
+      U16String slice_text = m_document_->getLineSliceU16(index, req_start, req_end - req_start);
+      // Trim partial surrogate pairs from the overscan before mapping decorations and run positions.
+      if (!slice_text.empty() && UnicodeUtil::isTrailSurrogate(slice_text.front())) {
+        slice_text.erase(0, 1);
+        ++req_start;
+      }
+      if (!slice_text.empty() && UnicodeUtil::isLeadSurrogate(slice_text.back())) {
+        slice_text.pop_back();
+        --req_end;
+      }
+
       LineLayoutDecorations slice_deco = m_document_->getDecorations().getLineLayoutDecorationsInRange(
           index, req_start, req_end, req_end == total_cols);
       const uint32_t shift = static_cast<uint32_t>(req_start);
