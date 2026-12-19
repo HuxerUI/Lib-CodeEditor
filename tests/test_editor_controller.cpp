@@ -310,11 +310,20 @@ TEST_CASE("Conflicting batch edits preserve selection, redo history and event co
   REQUIRE(editor.SetSelection(selection));
   ui.Pump();
   REQUIRE(events == 2);
-  REQUIRE_FALSE(editor.ApplyTextEdits({
-      {{{0, 8}, {0, 13}}, "valid"},
-      {{{0, 0}, {0, 5}}, "first"},
-      {{{0, 3}, {0, 7}}, "second"},
-  }));
+  SECTION("Overlapping replacements") {
+    REQUIRE_FALSE(editor.ApplyTextEdits({
+        {{{0, 8}, {0, 13}}, "valid"},
+        {{{0, 0}, {0, 5}}, "first"},
+        {{{0, 3}, {0, 7}}, "second"},
+    }));
+  }
+  SECTION("Two insertions at the same position") {
+    REQUIRE_FALSE(editor.ApplyTextEdits({
+        {{{0, 8}, {0, 13}}, "valid"},
+        {{{0, 4}, {0, 4}}, "first"},
+        {{{0, 4}, {0, 4}}, "second"},
+    }));
+  }
   ui.Pump();
   CHECK(events == 2);
   CHECK(editor.GetDocument()->GetText() == "one two three");
@@ -790,6 +799,67 @@ TEST_CASE("Late completion callbacks cannot overwrite a newer result", "[ui][com
   REQUIRE(editor.GetDocument()->GetText() == "abfresh");
 }
 
+TEST_CASE("A completion reply for the previous file cannot replace candidates in a new file", "[ui][completion]") {
+  const ce::EditorController editor;
+  const auto source = std::make_shared<PendingCompletionSource>();
+  const TestApplication app([&] {
+    return ce::CodeEditor(editor, {.document = "a.", .completion_providers = {source}});
+  });
+  UiTest ui(app.app);
+  ui.TapAt({80, 12});
+  REQUIRE(editor.SetCursorPosition({0, 2}));
+  REQUIRE(editor.TriggerCompletion());
+  ui.PumpUntil([&] { return source->requests.size() == 1; });
+  REQUIRE(editor.LoadDocument(ce::Document("b.")));
+  REQUIRE(editor.SetCursorPosition({0, 2}));
+  REQUIRE(editor.TriggerCompletion());
+  ui.PumpUntil([&] { return source->requests.size() == 2; });
+  CHECK(source->requests[0].context.line_text == "a.");
+  CHECK(source->requests[1].context.line_text == "b.");
+  source->requests[1].reply.Complete({.items = {{.label = "current"}}});
+  ui.PumpUntil([&] { return ui.Find(UiSelector::Text("current")).Exists(); });
+  source->requests[0].reply.Complete({.items = {{.label = "obsolete"}}});
+  ui.Pump();
+  CHECK_FALSE(ui.Find(UiSelector::Text("obsolete")).Exists());
+  REQUIRE(ui.Find(UiSelector::Text("current")).Exists());
+  ui.PressKey(Key::Enter);
+  CHECK(editor.GetDocument()->GetText() == "b.current");
+  REQUIRE(editor.Undo());
+  CHECK(editor.GetDocument()->GetText() == "b.");
+  CHECK_FALSE(editor.CanUndo());
+}
+
+TEST_CASE("A failing completion provider does not suppress another provider's results", "[ui][completion]") {
+  class FailingSource final : public ce::CompletionProvider {
+   public:
+    bool attempted = false;
+    bool IsTriggerCharacter(std::string_view) const override { return false; }
+
+    Task<ce::CompletionResult> ProvideCompletions(ce::CompletionContext) override {
+      attempted = true;
+      throw std::runtime_error("completion unavailable");
+    }
+  };
+
+  const ce::EditorController editor;
+  const auto failing = std::make_shared<FailingSource>();
+  const auto working = std::make_shared<PendingCompletionSource>();
+  const TestApplication app([&] {
+    return ce::CodeEditor(editor, {.document = "obj.", .completion_providers = {failing, working}});
+  });
+  UiTest ui(app.app);
+  ui.TapAt({80, 12});
+  REQUIRE(editor.SetCursorPosition({0, 4}));
+  REQUIRE(editor.TriggerCompletion());
+  ui.PumpUntil([&] { return failing->attempted && working->requests.size() == 1; });
+  working->requests.front().reply.Complete({.items = {{.label = "size"}}});
+  ui.PumpUntil([&] { return ui.Find(UiSelector::Text("size")).Exists(); });
+  ui.PressKey(Key::Enter);
+  CHECK(editor.GetDocument()->GetText() == "obj.size");
+  REQUIRE(editor.Undo());
+  CHECK(editor.GetDocument()->GetText() == "obj.");
+}
+
 TEST_CASE("Escape and provider removal dismiss pending completions before their callback", "[ui][completion]") {
   const ce::EditorController editor;
   const auto source = std::make_shared<PendingCompletionSource>();
@@ -917,6 +987,31 @@ TEST_CASE("Snippet completion shifts UTF-16 tab stops after an import and preser
   REQUIRE(editor.GetCursorPosition() == ce::TextPosition{2, 19});
   REQUIRE_FALSE(editor.GetSelection());
   REQUIRE(editor.GetDocument()->GetText() == expanded);
+}
+
+TEST_CASE("Undoing a snippet completion restores both the typed prefix and the imports", "[ui][completion][undo]") {
+  const ce::EditorController editor;
+  const std::string original = "head\npr;";
+  const TestApplication app([&] { return ce::CodeEditor(editor, {.document = original}); });
+  UiTest ui(app.app);
+  ui.TapAt({80, 12});
+  REQUIRE(editor.SetCursorPosition({1, 2}));
+  REQUIRE(editor.ShowCompletionItems({{
+      .label = "print",
+      .insert_text_format = ce::InsertTextFormat::Snippet,
+      .text_edit = ce::TextEdit{{{1, 0}, {1, 2}}, "print(${1:value})$0"},
+      .additional_text_edits = {{{{0, 0}, {0, 0}}, "import print\n"}},
+  }}));
+  ui.PressKey(Key::Enter);
+  REQUIRE(editor.GetDocument()->GetText() == "import print\nhead\nprint(value);");
+  REQUIRE(editor.GetSelectedText() == "value");
+  REQUIRE(editor.Undo());
+  CHECK_FALSE(editor.IsInLinkedEditing());
+  CHECK(editor.GetDocument()->GetText() == original);
+  CHECK(editor.GetCursorPosition() == ce::TextPosition{1, 2});
+  CHECK_FALSE(editor.CanUndo());
+  REQUIRE(editor.Redo());
+  CHECK(editor.GetDocument()->GetText() == "import print\nhead\nprint(value);");
 }
 
 TEST_CASE("Snippet insertion at an empty range follows the caret past an added import", "[ui][completion][snippet]") {
@@ -1521,6 +1616,67 @@ TEST_CASE("CodeEditor delivers string IDs for CodeLens clicks and updates inline
   REQUIRE(ui.CaptureSnapshot() == without_diff);
 }
 
+TEST_CASE("A line slice from a nonzero column can request the rest of the line", "[document][slice]") {
+  const ce::Document doc("skip \xf0\x9f\x99\x82 text\r\nnext");
+  const auto snapshot = doc.CreateSnapshot();
+  const auto check = [](const auto& source) {
+    const std::string suffix = "\xf0\x9f\x99\x82 text";
+    CHECK(source.GetLineSlice(0, 5, 0).empty());
+    CHECK(source.GetLineSlice(0, 5, 100) == suffix);
+    CHECK(source.GetLineSlice(0, 5, std::string::npos) == suffix);
+    CHECK(source.GetLineSlice(0, source.GetLineColumns(0), std::string::npos).empty());
+  };
+  SECTION("live document") { check(doc); }
+  SECTION("immutable snapshot") { check(snapshot); }
+}
+
+TEST_CASE("A mapped UTF-8 file with an embedded NUL preserves text beyond the NUL", "[document][file][unicode]") {
+  const TemporaryDocumentFile source;
+  const std::string prefix("a\0b", 3);
+  const std::string suffix = "\xe4\xb8\xad\xf0\x9f\x99\x82";
+  const auto text = prefix + suffix + "\r\nnext\rlast\n";
+  REQUIRE(source.file.WriteString(text));
+  const auto doc = ce::Document::FromFile(source.file);
+  const auto snapshot = doc.CreateSnapshot();
+  REQUIRE(doc.GetByteLength() == text.size());
+  REQUIRE(doc.GetLineCount() == 4);
+  CHECK(doc.GetLineColumns(0) == 6);
+  CHECK(doc.GetLineText(0) == prefix + suffix);
+  CHECK(doc.GetLineSlice(0, 3, 3) == suffix);
+  CHECK(snapshot.GetRangeText({{0, 0}, {1, 0}}) == prefix + suffix + "\r\n");
+  CHECK(snapshot.GetText() == text);
+}
+
+TEST_CASE("Snapshots of successive revisions outlive undo, redo and the mounted document", "[document][snapshot]") {
+  const std::string original = "old\r\ntail";
+  const std::string renamed = "new\r\ntail";
+  const std::string inserted = "new\r\nprefix tail";
+  ce::DocumentSnapshot first, second, third;
+  {
+    const ce::EditorController editor;
+    const TestApplication app([&] { return ce::CodeEditor(editor, {.document = original}); });
+    UiTest ui(app.app);
+    ui.Pump();
+    const auto doc = editor.GetDocument();
+    REQUIRE(doc);
+    first = doc->CreateSnapshot();
+    REQUIRE(editor.ReplaceText({{0, 0}, {0, 3}}, "new"));
+    second = doc->CreateSnapshot();
+    REQUIRE(editor.InsertTextAt({1, 0}, "prefix "));
+    third = doc->CreateSnapshot();
+    REQUIRE(editor.Undo());
+    REQUIRE(doc->GetText() == renamed);
+    REQUIRE(editor.Redo());
+    REQUIRE(doc->GetText() == inserted);
+    REQUIRE(editor.LoadDocument(ce::Document("other")));
+  }
+  CHECK(first.GetText() == original);
+  CHECK(second.GetText() == renamed);
+  CHECK(third.GetText() == inserted);
+  CHECK(second.GetRangeText({{0, 1}, {1, 2}}) == "ew\r\nta");
+  CHECK(third.GetRangeText({{0, 1}, {1, 2}}) == "ew\r\npr");
+}
+
 TEST_CASE("Document from a local file preserves empty and mixed-ending lines", "[document][file]") {
   const TemporaryDocumentFile source;
   SECTION("empty file") {
@@ -1643,6 +1799,43 @@ TEST_CASE("A mapped snapshot retains its text after the document is destroyed", 
   REQUIRE(snapshot.GetLineSlice(0, prefix.size(), 2) == emoji);
   REQUIRE(snapshot.GetRangeText({{0, 65'534}, {1, 2}}) == "a" + emoji + "\r\nen");
   REQUIRE(snapshot.GetText() == text);
+}
+
+TEST_CASE("Editing across the semantics size limit switches between full text and a window",
+          "[ui][semantics]") {
+  const ce::EditorController editor;
+  const std::string original(16 * 1024, 'a');
+  const TestApplication app([&] { return ce::CodeEditor(editor, {.document = original}); });
+  UiTest ui(app.app);
+  const auto read = [&] {
+    ui.Pump();
+    return ui.FindSemantics(UiSemanticSelector::Role(SemanticRole::TextField)).One().value;
+  };
+  REQUIRE(read() == original);
+  REQUIRE(editor.InsertText("b"));
+  const auto window = read();
+  REQUIRE_FALSE(window.empty());
+  CHECK(window.size() <= 8 * 1024);
+  CHECK(window == ("b" + original).substr(0, window.size()));
+  REQUIRE(editor.Undo());
+  CHECK(read() == original);
+}
+
+TEST_CASE("A semantics window ending inside a UTF-8 character keeps the complete prefix", "[ui][semantics]") {
+  const ce::EditorController editor;
+  std::string row;
+  for (int i = 0; i < 500; ++i) row += "\xe4\xb8\xad";
+  std::string prefix;
+  for (int i = 0; i < 5; ++i) prefix += row + "\n";
+  prefix += row.substr(0, 228 * 3) + "a";
+  REQUIRE(prefix.size() == 8 * 1024 - 2);
+  const std::string text = prefix + "\xf0\x9f\x99\x82\n" + std::string(10'000, 'x');
+  const TestApplication app([&] { return ce::CodeEditor(editor, {.document = text}); });
+  UiTest ui(app.app, {.viewport = {640, 480}});
+  ui.Pump();
+  REQUIRE(editor.GetVisibleLineRange().contains(5));
+  const auto value = ui.FindSemantics(UiSemanticSelector::Role(SemanticRole::TextField)).One().value;
+  CHECK(value == prefix);
 }
 
 TEST_CASE("DocumentSnapshot provides O(1) immutable views and large documents bound semantics") {

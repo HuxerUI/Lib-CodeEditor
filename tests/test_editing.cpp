@@ -256,6 +256,63 @@ TEST_CASE("CJK, tab and emoji agree on long-line click, selection and deletion p
   REQUIRE(h.doc->getU8Text() == prefix + mixed + suffix);
 }
 
+TEST_CASE("Visiting a wrapped long line near EOF keeps the last line reachable after resize",
+          "[core][long_line][wrap][scroll]") {
+  const std::size_t lines = GENERATE(4095, 4096, 4097);
+  CAPTURE(lines);
+  const std::string long_line(16'384, 'x');
+  EditHarness h(std::string(lines - 2, '\n') + long_line + "\ntail", {640.0F, 240.0F});
+  h.editor.setWrapMode(ce::WrapMode::CHAR_BREAK);
+  REQUIRE(h.doc->getLineCount() == lines);
+  const auto visit = [&](std::size_t line, std::size_t column) {
+    h.editor.gotoPosition(line, column);
+    h.editor.buildRenderModel(h.model);
+    CHECK(h.editor.getCursorPosition() == ce::TextPosition{line, column});
+    CHECK(h.editor.getVisibleLineRange().contains(line));
+    const auto caret = h.editor.getCursorScreenRect();
+    CHECK(caret.y >= 0);
+    CHECK(caret.y < 240.0F);
+  };
+  visit(lines - 2, long_line.size() - 1);
+  visit(lines - 1, 4);
+  const auto wide = h.editor.getScrollMetrics();
+  h.editor.setViewport({360.0F, 240.0F});
+  visit(lines - 1, 4);
+  CHECK(h.editor.getScrollMetrics().content_height > wide.content_height);
+  h.editor.setViewport({640.0F, 240.0F});
+  visit(lines - 1, 4);
+  CHECK(h.editor.getScrollMetrics().max_scroll_y == Catch::Approx(wide.max_scroll_y));
+}
+
+TEST_CASE("A narrow split view can reopen at the same position in a wrapped long line",
+          "[core][long_line][wrap][scroll]") {
+  EditHarness h(std::string(32'768, 'x'), {720.0F, 240.0F});
+  h.editor.setWrapMode(ce::WrapMode::CHAR_BREAK);
+  const ce::TextPosition target{0, 30'001};
+  h.editor.gotoPosition(target.line, target.column);
+  h.editor.buildRenderModel(h.model);
+  const auto initial = h.editor.getScrollMetrics();
+  REQUIRE(initial.scroll_y > 0);
+  for (const float width : {96.0F, 720.0F, 96.0F, 720.0F}) {
+    CAPTURE(width);
+    h.editor.setViewport({width, 240.0F});
+    h.editor.gotoPosition(target.line, target.column);
+    h.editor.buildRenderModel(h.model);
+    const auto metrics = h.editor.getScrollMetrics();
+    CHECK(metrics.scroll_y > 0);
+    CHECK(metrics.scroll_y <= metrics.max_scroll_y);
+    CHECK(h.editor.getCursorPosition() == target);
+    const auto caret = h.editor.getCursorScreenRect();
+    CHECK(caret.y >= 0);
+    CHECK(caret.y < 240.0F);
+    if (width == 720.0F) CHECK(metrics.content_height == Catch::Approx(initial.content_height));
+  }
+  REQUIRE(h.editor.insertText("!").handled);
+  CHECK(h.doc->getLineSliceU8(0, target.column - 1, 3) == "x!x");
+  REQUIRE(h.editor.undo().handled);
+  CHECK(h.doc->getU8Text() == std::string(32'768, 'x'));
+}
+
 TEST_CASE("Unordered multiline edits keep the caret at the end of the primary replacement", "[core][edit][undo]") {
   const std::string original = "head\n  old\nend tail";
   const std::string edited = "import\nhead\n  new\nresult X";
@@ -307,6 +364,52 @@ TEST_CASE("Insertions at both primary range boundaries keep the caret inside the
   REQUIRE(h.editor.redo().handled);
   REQUIRE(h.doc->getU8Text() == "(value);");
   CHECK(h.editor.getCursorPosition() == ce::TextPosition{0, 6});
+}
+
+TEST_CASE("An empty primary edit keeps the caret inside a call after imports change", "[core][edit][undo]") {
+  const bool remove_import = GENERATE(false, true);
+  CAPTURE(remove_import);
+  const std::string header = "import api;\r\nimport types;\r\n";
+  const std::string original = (remove_import ? header : "") + "call();";
+  EditHarness h(original);
+  const std::size_t line = remove_import ? 2 : 0;
+  const ce::TextPosition caret{line, 5};
+  REQUIRE(h.editor.setCursorPosition(caret).handled);
+  REQUIRE(h.editor.applyTextEdits({
+      {{caret, caret}, ""},
+      {{{0, 0}, {line, 0}}, remove_import ? "" : header},
+      {{{line, 0}, {line, 4}}, "service.call"},
+  }).handled);
+  const std::string expected = (remove_import ? "" : header) + "service.call();";
+  const ce::TextPosition target{2 - line, 13};
+  CHECK(h.doc->getU8Text() == expected);
+  CHECK(h.editor.getCursorPosition() == target);
+  REQUIRE(h.editor.undo().handled);
+  CHECK(h.doc->getU8Text() == original);
+  CHECK(h.editor.getCursorPosition() == caret);
+  REQUIRE(h.editor.redo().handled);
+  CHECK(h.doc->getU8Text() == expected);
+  CHECK(h.editor.getCursorPosition() == target);
+}
+
+TEST_CASE("Pasting a large block across the edit page limit preserves Unicode and history", "[core][edit][piece_tree]") {
+  const std::size_t bytes = GENERATE(65'535, 65'536, 65'537, 131'073);
+  CAPTURE(bytes);
+  const std::string suffix = std::string(kSmile.cluster) + "\r\n";
+  const auto block = std::string(bytes - suffix.size(), 'x') + suffix;
+  EditHarness h("head|tail");
+  REQUIRE(h.editor.setCursorPosition({0, 4}).handled);
+  REQUIRE(h.editor.insertText(block).handled);
+  const auto expected = "head" + block + "|tail";
+  REQUIRE(h.doc->verifyInvariants());
+  REQUIRE(h.doc->getU8Text() == expected);
+  CHECK(h.editor.getCursorPosition() == ce::TextPosition{1, 0});
+  REQUIRE(h.editor.undo().handled);
+  CHECK(h.doc->getU8Text() == "head|tail");
+  CHECK_FALSE(h.editor.canUndo());
+  REQUIRE(h.editor.redo().handled);
+  REQUIRE(h.doc->verifyInvariants());
+  CHECK(h.doc->getU8Text() == expected);
 }
 
 TEST_CASE("Backspace and Delete remove a CRLF as one line break", "[core][edit][undo]") {
@@ -555,6 +658,111 @@ TEST_CASE("Read-only search allows navigation but rejects replacements without c
   REQUIRE_FALSE(h.editor.canRedo());
   REQUIRE(h.editor.findPreviousSearchMatch().handled);
   REQUIRE(h.editor.getSelection() == ce::TextRange{{0, 0}, {0, 3}});
+}
+
+TEST_CASE("Repeated regex searches preserve anchors and word boundaries", "[core][search][regex]") {
+  EditHarness h("foofoo foo");
+  SECTION("start of text") {
+    REQUIRE(h.editor.search({.pattern = "^foo", .options = {.use_regex = true}}).handled);
+    CHECK(h.editor.getSearchState().match_count == 1);
+    REQUIRE(h.editor.replaceAllSearchMatches("X").handled);
+    CHECK(h.doc->getU8Text() == "Xfoo foo");
+  }
+  SECTION("start of word") {
+    REQUIRE(h.editor.search({.pattern = R"(\bfoo)", .options = {.use_regex = true}}).handled);
+    CHECK(h.editor.getSearchState().match_count == 2);
+    REQUIRE(h.editor.replaceAllSearchMatches("X").handled);
+    CHECK(h.doc->getU8Text() == "Xfoo X");
+  }
+  REQUIRE(h.editor.undo().handled);
+  CHECK(h.doc->getU8Text() == "foofoo foo");
+}
+
+TEST_CASE("Zero-width regex matches do not create replacements or history", "[core][search][regex]") {
+  const auto pattern = GENERATE("^", "$", "(?=a)");
+  CAPTURE(pattern);
+  EditHarness h("aaa");
+  REQUIRE(h.editor.search({.pattern = pattern, .options = {.use_regex = true}}).handled);
+  const auto state = h.editor.getSearchState();
+  REQUIRE(state.status == ce::SearchStatus::READY);
+  CHECK(state.match_count == 0);
+  CHECK_FALSE(state.has_current_match);
+  CHECK_FALSE(h.editor.replaceCurrentSearchMatch("X").handled);
+  CHECK_FALSE(h.editor.replaceAllSearchMatches("X").handled);
+  CHECK(h.doc->getU8Text() == "aaa");
+  CHECK_FALSE(h.editor.canUndo());
+}
+
+TEST_CASE("Search limits bound both navigation and replacement", "[core][search]") {
+  const std::uint32_t limit = GENERATE(0u, 1u, 3u, 4u, 5u);
+  const bool regex = GENERATE(false, true);
+  CAPTURE(limit, regex);
+  EditHarness h("a a a a");
+  REQUIRE(h.editor.search({.pattern = "a", .options = {.use_regex = regex, .wrap_around = false,
+                                                       .max_matches = limit}}).handled);
+  const auto count = limit == 0 || limit > 4 ? 4u : limit;
+  REQUIRE(h.editor.getSearchState().match_count == count);
+  std::string expected = "a a a a";
+  for (std::size_t i = 0; i < count; ++i) {
+    if (i > 0) REQUIRE(h.editor.findNextSearchMatch().handled);
+    CHECK(h.editor.getSearchState().current_range == ce::TextRange{{0, 2 * i}, {0, 2 * i + 1}});
+    expected[2 * i] = 'x';
+  }
+  CHECK_FALSE(h.editor.findNextSearchMatch().handled);
+  REQUIRE(h.editor.replaceAllSearchMatches("x").handled);
+  CHECK(h.doc->getU8Text() == expected);
+  REQUIRE(h.editor.undo().handled);
+  CHECK(h.doc->getU8Text() == "a a a a");
+  CHECK_FALSE(h.editor.canUndo());
+}
+
+TEST_CASE("Regex replacement expands optional captures, literal dollars and two-digit references",
+          "[core][search][regex]") {
+  SECTION("optional currency prefix and the entire match") {
+    EditHarness h("USD12 34");
+    REQUIRE(h.editor.search({.pattern = R"((USD)?(\d+))", .options = {.use_regex = true}}).handled);
+    REQUIRE(h.editor.getSearchState().match_count == 2);
+    REQUIRE(h.editor.replaceAllSearchMatches("$1$$$2 ($&)").handled);
+    CHECK(h.doc->getU8Text() == "USD$12 (USD12) $34 (34)");
+  }
+  SECTION("mask a ten-digit number") {
+    EditHarness h("0123456789");
+    REQUIRE(h.editor.search({.pattern = R"((\d)(\d)(\d)(\d)(\d)(\d)(\d)(\d)(\d)(\d))",
+                             .options = {.use_regex = true}}).handled);
+    REQUIRE(h.editor.replaceCurrentSearchMatch("$1********$10").handled);
+    CHECK(h.doc->getU8Text() == "0********9");
+  }
+}
+
+TEST_CASE("Correcting a broken regex clears the error without reviving obsolete matches", "[core][search][regex]") {
+  EditHarness h("one two");
+  REQUIRE(h.editor.search({.pattern = "one"}).handled);
+  REQUIRE(h.editor.search({.pattern = "[", .options = {.use_regex = true}}).handled);
+  const auto failed = h.editor.getSearchState();
+  REQUIRE(failed.status == ce::SearchStatus::FAILED);
+  CHECK_FALSE(failed.error_message.empty());
+  CHECK_FALSE(h.editor.replaceCurrentSearchMatch("bad").handled);
+  CHECK_FALSE(h.editor.canUndo());
+  REQUIRE(h.editor.search({.pattern = "[t]wo", .options = {.use_regex = true}}).handled);
+  const auto ready = h.editor.getSearchState();
+  REQUIRE(ready.status == ce::SearchStatus::READY);
+  CHECK(ready.error_message.empty());
+  CHECK(ready.current_range == ce::TextRange{{0, 4}, {0, 7}});
+  REQUIRE(h.editor.replaceCurrentSearchMatch("three").handled);
+  CHECK(h.doc->getU8Text() == "one three");
+}
+
+TEST_CASE("A multiline search spans mixed line endings and undo restores the original bytes", "[core][search]") {
+  const std::string original = "head\r\nleft\r\nright\nleft\rright\r\ntail";
+  EditHarness h(original);
+  REQUIRE(h.editor.search({.pattern = "left\nright"}).handled);
+  REQUIRE(h.editor.getSearchState().match_count == 2);
+  CHECK(h.editor.getSearchState().current_range == ce::TextRange{{1, 0}, {2, 5}});
+  REQUIRE(h.editor.replaceAllSearchMatches("joined").handled);
+  CHECK(h.doc->getU8Text() == "head\r\njoined\njoined\r\ntail");
+  REQUIRE(h.editor.undo().handled);
+  CHECK(h.doc->getU8Text() == original);
+  CHECK_FALSE(h.editor.canUndo());
 }
 
 TEST_CASE("EditorCore auto-closing pairs handle insert, skip-over, context guard, selection wrap, and pair backspace",

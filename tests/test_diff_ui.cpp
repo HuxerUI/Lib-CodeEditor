@@ -143,6 +143,45 @@ TEST_CASE("Reverting during debounce never overwrites a line shifted into a stal
   }
 }
 
+TEST_CASE("Applying all changes during debounce uses live text and preserves pending edits on undo",
+          "[ui][diff][async][undo]") {
+  const bool reverse = GENERATE(false, true);
+  CAPTURE(reverse);
+  LiveDiff live;
+  REQUIRE(live.diff.SetReadOnly(ce::DiffSide::Original, false));
+  const auto left = live.diff.GetOriginalEditor();
+  const auto right = live.diff.GetModifiedEditor();
+  const auto before = live.diff.GetDiffResult();
+  REQUIRE(before);
+  REQUIRE(left.InsertTextAt({0, 0}, "left edit\n"));
+  REQUIRE(right.InsertTextAt({0, 0}, "right edit\n"));
+  const auto source = reverse ? right : left;
+  const auto target = reverse ? left : right;
+  const auto source_text = source.GetDocument()->GetText();
+  const auto target_text = target.GetDocument()->GetText();
+  const auto pending = ce::ComputeDiff(left.GetDocument()->GetText(), right.GetDocument()->GetText());
+  REQUIRE(before != pending);
+  REQUIRE(live.diff.GetDiffResult() == before);
+
+  const auto apply = [&] {
+    return reverse ? live.diff.ApplyAllHunks(ce::DiffActionDirection::ModifiedToOriginal)
+                   : live.diff.RevertAllHunks();
+  };
+  if (!apply()) {
+    REQUIRE(target.GetDocument()->GetText() == target_text);
+    live.ui.PumpUntil([&] { return live.diff.GetDiffResult() == pending; }, {.timeout = 5s, .step = 1ms});
+    REQUIRE(apply());
+  }
+  live.ui.Pump(200ms);
+  REQUIRE(live.diff.GetDiffResult());
+  REQUIRE(live.diff.GetDiffResult()->IsEmpty());
+  CHECK(target.GetDocument()->GetText() == source_text);
+  REQUIRE(target.Undo());
+  CHECK(target.GetDocument()->GetText() == target_text);
+  CHECK(source.GetDocument()->GetText() == source_text);
+  live.ui.PumpUntil([&] { return live.diff.GetDiffResult() == pending; }, {.timeout = 5s, .step = 1ms});
+}
+
 TEST_CASE("Side-by-side hunk navigation moves both cursors and respects wrap", "[ui][diff][navigation]") {
   LiveDiff live;
   REQUIRE(live.diff.LoadDocuments(ce::Document("head\nmiddle\nstable\nold\ntail"),
@@ -243,6 +282,92 @@ TEST_CASE("Only currently collapsed unchanged regions can be expanded", "[ui][di
     check(live.ui, live.diff.GetModifiedEditor(), *result,
           [&](auto id) { return live.diff.ExpandUnchangedRegion(id); });
   }
+}
+
+TEST_CASE("Expanding and collapsing all regions resets individual expansion on both panes", "[ui][diff][collapse]") {
+  LiveDiff live;
+  const auto original = MakeNumberedDoc(100);
+  auto modified = original;
+  modified.replace(modified.find("item_50"), 7, "changed");
+  REQUIRE(live.diff.LoadDocuments(ce::Document(original), ce::Document(modified)));
+  live.ui.Pump();
+  const auto left = live.diff.GetOriginalEditor();
+  const auto right = live.diff.GetModifiedEditor();
+  const auto settings = *live.diff.GetDiffSettings();
+  const auto result = live.diff.GetDiffResult();
+  REQUIRE(result);
+  const auto regions = result->ComputeUnchangedRegions(settings.unchanged_context_lines, settings.min_collapse_lines);
+  REQUIRE(regions.size() == 2);
+  REQUIRE(live.diff.CollapseAllUnchangedRegions());
+  live.ui.Pump();
+  const auto collapsed = right.GetScrollMetrics()->content_height;
+  REQUIRE(live.diff.ExpandUnchangedRegion(regions.front().id));
+  live.ui.Pump();
+  const auto partial = right.GetScrollMetrics()->content_height;
+  REQUIRE(partial > collapsed);
+  CHECK(left.GetScrollMetrics()->content_height == Catch::Approx(partial));
+  REQUIRE(live.diff.ExpandAllUnchangedRegions());
+  live.ui.Pump();
+  CHECK_FALSE(live.diff.ExpandUnchangedRegion(regions.back().id));
+  CHECK(right.GetScrollMetrics()->content_height > partial);
+  REQUIRE(live.diff.CollapseAllUnchangedRegions());
+  live.ui.Pump();
+  CHECK(left.GetScrollMetrics()->content_height == Catch::Approx(collapsed));
+  CHECK(right.GetScrollMetrics()->content_height == Catch::Approx(collapsed));
+  REQUIRE(live.diff.ExpandUnchangedRegion(regions.front().id));
+  live.ui.Pump();
+  CHECK(right.GetScrollMetrics()->content_height == Catch::Approx(partial));
+}
+
+TEST_CASE("New diff documents do not inherit expanded regions with reused IDs", "[ui][diff][collapse][document]") {
+  const bool declarative = GENERATE(false, true);
+  CAPTURE(declarative);
+  const auto original = MakeNumberedDoc(100);
+  auto modified = original;
+  modified.replace(modified.find("item_25"), 7, "changed");
+  const auto next_original = MakeNumberedDoc(100, "next_");
+  auto next_modified = next_original;
+  next_modified.replace(next_modified.find("next_75"), 7, "updated");
+  const ce::DiffController diff;
+  std::function<void()> switch_files;
+  const DiffUiTestApp app([&] {
+    const auto next = UseState(false);
+    switch_files = [next] { next = true; };
+    ce::DiffOptions options;
+    options.original.document = next.Get() ? next_original : original;
+    options.modified.document = next.Get() ? next_modified : modified;
+    options.diff_settings.collapse_unchanged_regions = true;
+    options.diff_settings.unchanged_context_lines = 2;
+    options.diff_settings.min_collapse_lines = 4;
+    return ce::DiffEditor(diff, std::move(options));
+  });
+  UiTest ui(app.app, {.viewport = {800, 320}});
+  ui.Pump();
+  const auto initial = diff.GetDiffResult();
+  REQUIRE(initial);
+  const auto first = initial->ComputeUnchangedRegions(2, 4);
+  REQUIRE(first.size() == 2);
+  const auto initial_height = diff.GetModifiedEditor().GetScrollMetrics()->content_height;
+  REQUIRE(diff.ExpandUnchangedRegion(first.front().id));
+  ui.Pump();
+  REQUIRE(diff.GetModifiedEditor().GetScrollMetrics()->content_height > initial_height);
+  if (declarative) {
+    switch_files();
+  } else {
+    REQUIRE(diff.LoadDocuments(ce::Document(next_original), ce::Document(next_modified)));
+  }
+  ui.Pump();
+  REQUIRE(diff.GetDiffResult() == ce::ComputeDiff(next_original, next_modified));
+  const auto second = diff.GetDiffResult()->ComputeUnchangedRegions(2, 4);
+  REQUIRE(second.size() == 2);
+  REQUIRE(second.front().id == first.front().id);
+  REQUIRE(second.front().modified_range != first.front().modified_range);
+  const auto pane = diff.GetModifiedEditor();
+  const auto collapsed = pane.GetScrollMetrics()->content_height;
+  CHECK(collapsed == Catch::Approx(initial_height));
+  REQUIRE(diff.ExpandUnchangedRegion(second.front().id));
+  ui.Pump();
+  CHECK(pane.GetScrollMetrics()->content_height > collapsed);
 }
 
 TEST_CASE("Reloading one diff pane preserves the other document and its undo history", "[ui][diff][document]") {

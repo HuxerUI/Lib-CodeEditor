@@ -185,6 +185,58 @@ TEST_CASE("ComputeDiff produces accurate UTF-16 word and character inline spans"
   }
 }
 
+TEST_CASE("Inline diff counts UTF-16 columns before falling back to a line highlight", "[core][diff][inline]") {
+  const std::size_t columns = GENERATE(4095, 4096, 4097);
+  CAPTURE(columns);
+  const std::string prefix = "\xf0\x9f\x99\x82" + std::string(columns - 4, 'x') + " ";
+  const auto diff = ce::ComputeDiff(prefix + "a", prefix + "b");
+  REQUIRE(diff.hunks.size() == 1);
+  const auto& hunk = diff.hunks.front();
+  REQUIRE(hunk.type == ce::DiffChangeType::Modify);
+  CHECK(hunk.original_range == ce::DiffLineRange{0, 1});
+  CHECK(hunk.modified_range == ce::DiffLineRange{0, 1});
+  std::vector<ce::DiffInlineSpan> expected;
+  if (columns <= 4096) expected.push_back({0, columns - 1, 1});
+  CHECK(hunk.original_inline_spans == expected);
+  CHECK(hunk.modified_inline_spans == expected);
+}
+
+TEST_CASE("Character diff limits token work without dropping a change in a minified line", "[core][diff][inline]") {
+  const std::size_t tokens = GENERATE(2048, 2049);
+  CAPTURE(tokens);
+  const std::string prefix(tokens - 1, 'a');
+  const auto diff = ce::ComputeDiff(prefix + "1", prefix + "2",
+                                    {.inline_granularity = ce::DiffInlineGranularity::Character});
+  REQUIRE(diff.hunks.size() == 1);
+  const auto& hunk = diff.hunks.front();
+  REQUIRE(hunk.type == ce::DiffChangeType::Modify);
+  CHECK(hunk.original_range == ce::DiffLineRange{0, 1});
+  CHECK(hunk.modified_range == ce::DiffLineRange{0, 1});
+  std::vector<ce::DiffInlineSpan> expected;
+  if (tokens <= 2048) expected.push_back({0, tokens - 1, 1});
+  CHECK(hunk.original_inline_spans == expected);
+  CHECK(hunk.modified_inline_spans == expected);
+}
+
+TEST_CASE("Large modified hunks keep their full ranges when inline highlighting is skipped", "[core][diff][inline]") {
+  const std::size_t lines = GENERATE(255, 256, 257);
+  CAPTURE(lines);
+  const auto diff = ce::ComputeDiff(MakeNumberedLines(lines, "config.old = "),
+                                    MakeNumberedLines(lines, "config.new = "));
+  REQUIRE(diff.hunks.size() == 1);
+  const auto& hunk = diff.hunks.front();
+  REQUIRE(hunk.type == ce::DiffChangeType::Modify);
+  CHECK(hunk.original_range == ce::DiffLineRange{0, lines});
+  CHECK(hunk.modified_range == ce::DiffLineRange{0, lines});
+  const std::size_t highlighted = lines <= 256 ? lines : 0;
+  REQUIRE(hunk.original_inline_spans.size() == highlighted);
+  REQUIRE(hunk.modified_inline_spans.size() == highlighted);
+  for (std::size_t line = 0; line < highlighted; ++line) {
+    CHECK(hunk.original_inline_spans[line] == ce::DiffInlineSpan{line, 7, 3});
+    CHECK(hunk.modified_inline_spans[line] == ce::DiffInlineSpan{line, 7, 3});
+  }
+}
+
 TEST_CASE("ComputeDiff respects whitespace, EOL, Histogram, and Myers options", "[core][diff][options]") {
   SECTION("whitespace normalization modes") {
     const std::string a = "  int x = 1;\n";
@@ -285,6 +337,22 @@ TEST_CASE("DiffResult navigation queries and unchanged-region collapse computati
   REQUIRE(collapsed.size() == 1);
   REQUIRE(collapsed[0].original_range == ce::DiffLineRange{6, 16});
   REQUIRE(collapsed[0].modified_range == ce::DiffLineRange{6, 16});
+}
+
+TEST_CASE("Diff context on both sides is excluded from the minimum fold size", "[core][diff][collapse]") {
+  const std::size_t gap = GENERATE(7, 8, 9);
+  CAPTURE(gap);
+  const auto common = "\n" + MakeNumberedLines(gap) + "\n";
+  const auto diff = ce::ComputeDiff("before" + common + "after", "first" + common + "last");
+  REQUIRE(diff.hunks.size() == 2);
+  const auto regions = diff.ComputeUnchangedRegions(2, 4);
+  if (gap < 8) {
+    CHECK(regions.empty());
+  } else {
+    REQUIRE(regions.size() == 1);
+    CHECK(regions.front().original_range == ce::DiffLineRange{3, gap - 4});
+    CHECK(regions.front().modified_range == ce::DiffLineRange{3, gap - 4});
+  }
 }
 
 TEST_CASE("EditorCore layout renders EOF removals, collapsed banners, spacers, and exact line bands",
