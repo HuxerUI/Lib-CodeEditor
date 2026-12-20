@@ -2,6 +2,8 @@
 
 #ifdef CODEEDITOR_PREVIEW_LSP
 
+#include <algorithm>
+#include <cctype>
 #include <filesystem>
 
 namespace demo {
@@ -313,6 +315,10 @@ bool LspDemo::HandleKey(const KeyEvent& event) {
     else return false;
     return true;
   }
+  if (keys == KeyModifiers{.shift = true} && event.key == Key::F12) {
+    FindReferences();
+    return true;
+  }
   if ((keys.control || keys.meta) && !keys.alt && !keys.shift && event.key == Key::Period) {
     QuickFix();
     return true;
@@ -402,6 +408,72 @@ View RenameDialog(DialogContext dialog, std::string original, std::function<void
   });
 }
 
+struct LocationRow {
+  ce::TextRange range;
+  std::string text;
+};
+
+[[huxerui::composable]]
+View LocationDialog(DialogContext dialog, std::string title, const std::vector<LocationRow>& rows,
+                    std::function<void(ce::TextRange)> navigate) {
+  const auto query = UseState(TextEditingValue{});
+  const auto selected = UseState(std::size_t{0});
+  const auto scroll = UseScrollController();
+  const auto tasks = UseTaskScope();
+  const auto focus = UseViewHandle();
+  Lifecycle([focus] { focus.RequestFocus(); });
+
+  std::vector<LocationRow> matches;
+  const auto& filter = query->text;
+  for (const auto& row : rows) {
+    const auto found = std::search(row.text.begin(), row.text.end(), filter.begin(), filter.end(),
+                                   [](unsigned char a, unsigned char b) { return std::tolower(a) == std::tolower(b); });
+    if (filter.empty() || found != row.text.end()) matches.push_back(row);
+  }
+
+  const auto count = matches.size();
+  const auto pick = [dialog, navigate](ce::TextRange range) {
+    if (dialog.Dismiss()) navigate(range);
+  };
+  View search = TextField(query).Label("Filter results").OnChanged([query, selected, scroll](const TextEditingValue& value) {
+    if (query->text != value.text) {
+      selected = 0;
+      scroll.ScrollTo(0);
+    }
+    query = value;
+  }).On<ViewEvents::KeyIntercept>([query, selected, count, scroll](const KeyEvent& event) {
+    if (event.type != KeyEventType::Down || event.modifiers != KeyModifiers{} || query->composition || !count) return false;
+    if (event.key == Key::ArrowDown) selected = (selected.Get() + 1) % count;
+    else if (event.key == Key::ArrowUp) selected = (selected.Get() + count - 1) % count;
+    else return false;
+    scroll.ScrollToItem(selected, ScrollAlignment::Center);
+    return true;
+  }).OnSubmitted([tasks, pick, count, range = count ? matches[selected.Get()].range : ce::TextRange{}] {
+    if (count) tasks.Post([pick, range] { pick(range); });
+  }).With(focus).Key("location-filter");
+
+  const auto& colors = UseTheme().colors;
+  View results = Text("No matches");
+  if (count) {
+    results = VirtualList(count, [matches = std::move(matches), index = selected.Get(), pick, colors](std::size_t i) {
+      const auto& [range, text] = matches[i];
+      const auto line = "Ln " + std::to_string(range.start.line + 1) + ", Col " + std::to_string(range.start.column + 1);
+      return Row {
+        Text(text).Style({Font::Monospace(12.0F), colors.on_surface}).LineLimit(1)
+            .Overflow(TextOverflow::Ellipsis).With(Grow()),
+        Text(line).Style({Font::System(11.0F), colors.on_surface_variant}),
+      }.OnClick([pick, range] { pick(range); })
+       .With(Padding(EdgeInsets::Symmetric(8.0F, 4.0F)), Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center),
+             Background(i == index ? colors.surface_container_highest : Color::Transparent()), CornerRadius(4.0F),
+             Semantics{.role = SemanticRole::ListItem, .label = text, .value = line, .selected = i == index})
+       .Key(i);
+    }).ItemExtent(32.0F).Controller(scroll)
+      .With(Frame{.height = 32.0F * std::min<std::size_t>(count, 7)}, ScrollBar());
+  }
+  return DialogPanel(title, {std::move(search), std::move(results),
+                             Button("Close").OnClick([dialog] { dialog.Dismiss(); })});
+}
+
 [[huxerui::composable]]
 View PathDialog(DialogContext dialog, std::shared_ptr<LspDemo> server) {
   const auto path = UseState(TextEditingValue::FromText(server->Path()));
@@ -447,6 +519,45 @@ View PathDialog(DialogContext dialog, std::shared_ptr<LspDemo> server) {
 }
 
 }  // namespace
+
+void LspDemo::FindReferences() {
+  const auto caret = editor_.GetCursorPosition();
+  if (!caret || !IsReady()) return;
+  HideTip();
+  editor_.DismissCompletion();
+  command_.Cancel();
+  command_ = tasks_.Launch([self = shared_from_this(), position = *caret]() -> Task<void> {
+    try {
+      const auto version = self->binding_->GetVersion();
+      const auto references = co_await self->binding_->ReferencesAsync(position, false);
+      if (!self->IsCurrent(version, position)) co_return;
+      const auto document = self->editor_.GetDocument();
+      if (!document) co_return;
+      std::vector<LocationRow> rows;
+      for (const auto& reference : references) {
+        const auto start = reference.range.start;
+        if (!self->IsSample(reference.uri) || start.line >= document->GetLineCount()) continue;
+        // Keep the match in view without copying an entire long line for each occurrence.
+        const auto column = start.column > 24 ? start.column - 24 : 0;
+        rows.push_back({reference.range, document->GetLineSlice(start.line, column, 96)});
+      }
+      if (rows.empty()) {
+        self->status_ = "No references in this file";
+        co_return;
+      }
+      std::ranges::sort(rows, [](const auto& a, const auto& b) { return a.range.start < b.range.start; });
+      self->ui.dialogs.Show([self, version, position, rows = std::move(rows)](DialogContext dialog) {
+        return LocationDialog(dialog, "Find references", rows, [self, version, position](ce::TextRange range) {
+          if (!self->IsCurrent(version, position)) return;
+          self->editor_.SetSelection(range);
+          self->editor_.ScrollToLine(range.start.line);
+        });
+      });
+    } catch (const std::exception& error) {
+      self->status_ = error.what();
+    }
+  });
+}
 
 void LspDemo::Rename() {
   const auto caret = editor_.GetCursorPosition();
@@ -524,6 +635,7 @@ View LanguageServerStatus(std::shared_ptr<LspDemo> server) {
         menu.Show(anchor, {
           MenuItem("Parameter hints (Ctrl+Shift+Space)", [server] { server->SignatureHelp(); }).Enabled(server->IsReady()),
           MenuItem("Go to definition (F12)", [server] { server->GoToDefinition(); }).Enabled(server->IsReady()),
+          MenuItem("Find references (Shift+F12)", [server] { server->FindReferences(); }).Enabled(server->IsReady()),
           MenuItem("Next diagnostic (F8)", [server] { server->NextDiagnostic(); }).Enabled(server->IsReady()),
           MenuItem("Quick fix (Ctrl+.)", [server] { server->QuickFix(); }).Enabled(server->IsReady()),
           MenuItem("Rename symbol (F2)", [server] { server->Rename(); }).Enabled(server->IsReady()),

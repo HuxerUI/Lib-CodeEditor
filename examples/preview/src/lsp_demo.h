@@ -27,6 +27,7 @@ class LspDemo : public std::enable_shared_from_this<LspDemo> {
   void Rename();
   bool IsReady() const { return binding_ && binding_->IsOpen(); }
   void GoToDefinition();
+  void FindReferences();
   bool HasSelection() const { return editor_.GetSelection().has_value(); }
   void Format(bool selection_only);
   bool HandleKey(const huxerui::KeyEvent& event);

@@ -169,10 +169,44 @@ void CheckRename(UiTest& ui) {
   if (!ui.FindSemantics(UiSemanticSelector::Value(code)).Exists()) throw std::runtime_error("Rename undo was partial");
 }
 
+void WaitForSelection(UiTest& ui, TextOffset start, TextOffset length) {
+  WaitUntil(ui, [&] {
+    const auto input = ui.ActiveTextInput();
+    return input && input->selection.anchor == start && input->selection.active == start + length &&
+           !ui.Find(UiSelector::Key("location-filter")).Exists();
+  }, "Navigation did not select the requested range");
+}
+
+void CheckReferences(UiTest& ui) {
+  const std::string code = "int source = 42;\nint first = source;\nint second = source;";
+  ReplaceDocument(ui, code, 5);
+  ui.PressKey(Key::F12, {.shift = true});
+  Wait(ui, "Find references");
+  ui.Pump(300ms);
+  const auto filter = ui.Find(UiSelector::Key("location-filter"));
+  Wait(ui, "int first = source;");
+  Wait(ui, "int second = source;");
+  if (HasText(ui, "int source = 42;")) throw std::runtime_error("Declaration listed as a reference");
+  filter.ReplaceText("missing");
+  Wait(ui, "No matches");
+  filter.ReplaceText("SOURCE");
+  Wait(ui, "int first = source;");
+  ui.PressKey(Key::ArrowDown);
+  ui.Pump();
+  ui.PressKey(Key::Enter);
+  WaitForSelection(ui, static_cast<TextOffset>(code.rfind("source")), 6);
+
+  ui.PressKey(Key::F12, {.shift = true});
+  Wait(ui, "Find references");
+  Click(ui, "int first = source;");
+  WaitForSelection(ui, static_cast<TextOffset>(code.find("source;")), 6);
+}
+
 void CheckLanguageTools(UiTest& ui) {
   CheckSignatureHelp(ui);
   CheckQuickFix(ui);
   CheckRename(ui);
+  CheckReferences(ui);
 }
 
 }  // namespace
