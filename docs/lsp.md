@@ -4,13 +4,14 @@ The optional [LSP API](../include/huxerui/codeeditor/lsp.h) connects CodeEditor 
 
 ## Build
 
-Enable LSP before the first use of Lib-CodeEditor in the application's CMake project. The target links `HuxerUI::CodeEditor` publicly. The default build keeps LSP disabled and does not need a JSON dependency.
+Set `LIB_CODEEDITOR_COMMIT` in your application's CMake cache to the full 40-character SHA of a Lib-CodeEditor revision that includes LSP. Enable LSP before importing the library. The target links `HuxerUI::CodeEditor` publicly. The default build keeps LSP disabled and does not need a JSON dependency.
 
 ```cmake
 set(HUXERUI_CODEEDITOR_BUILD_LSP ON)
 huxerui_use_library(your_app
-        TARGET HuxerUI::CodeEditorLSP
-        PATH "/path/to/Lib-CodeEditor"
+    TARGET HuxerUI::CodeEditorLSP
+    URL "https://github.com/HuxerUI/Lib-CodeEditor.git"
+    COMMIT "${LIB_CODEEDITOR_COMMIT}"
 )
 ```
 
