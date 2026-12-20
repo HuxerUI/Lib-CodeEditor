@@ -21,6 +21,7 @@ Point translate(Point point, Point offset) {
 
 int main() {
   Point origin{3, 4};
+  // Look for inferred types and parameter names from clangd.
   auto target = translate(origin, 2, 1);
   // Press F8, type "squ", then use Ctrl+Space to complete squaredLength.
   auto distance = target.squaredLenght();
