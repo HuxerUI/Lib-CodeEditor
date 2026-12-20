@@ -828,6 +828,62 @@ TEST_CASE("UI touch selection menu does not intercept editor touches and dismiss
   REQUIRE_FALSE(ui.Find(UiSelector::Text("CustomCopy")).Exists());
 }
 
+TEST_CASE("CodeLens range refresh with an indent guide settles on the partially visible wrapped line",
+          "[ui][wrap][scroll][decoration][codelens]") {
+  struct Provider final : ce::DecorationProvider {
+    int requests = 0;
+
+    std::set<ce::DecorationType> GetCapabilities() const override {
+      return {ce::DecorationType::IndentGuide, ce::DecorationType::CodeLens};
+    }
+
+    Task<void> ProvideDecorations(ce::DecorationContext context, ce::DecorationReceiver receiver) override {
+      ++requests;
+      const auto first = static_cast<std::size_t>(context.visible_line_range.start);
+      ce::DecorationResult result;
+      result.indent_guides.mode = ce::ApplyMode::ReplaceAll;
+      result.indent_guides.values.push_back({{first, 0}, {4, 0}});
+      result.code_lens_items.mode = ce::ApplyMode::ReplaceRange;
+      result.code_lens_items.values[3] = {{0, "run", "Run"}};
+      receiver.Accept(std::move(result));
+      co_return;
+    }
+  };
+
+  const ce::EditorController editor;
+  const UiTestApp app([&] {
+    return ce::CodeEditor(editor, {.document = "header\nA long sentence that wraps across several visual rows "
+                                              "in the editor when the viewport is narrow.\nnext\nmain()\nend",
+                                   .settings = {.wrap_mode = ce::WrapMode::WORD_BREAK}});
+  });
+  UiTest ui(app.app, {.viewport = {240, 180}});
+  ui.Pump();
+  const auto next = editor.GetPositionRect({2, 0});
+  REQUIRE(next);
+  // Leave only the bottom half of the last wrapped row above "next".
+  REQUIRE(editor.SetScroll(0, next->y - next->height * 0.5));
+  ui.Pump();
+  const auto visible = editor.GetVisibleLineRange();
+  REQUIRE(visible.start == 1);
+  REQUIRE(visible.end == 4);
+  const auto scroll = editor.GetScrollMetrics()->scroll_y;
+  const auto end = editor.GetPositionRect({4, 0});
+  REQUIRE(end);
+
+  const auto provider = std::make_shared<Provider>();
+  REQUIRE(editor.AddDecorationProvider(provider));
+  ui.PumpUntil([&] { return provider->requests > 0; });
+  for (int frame = 0; frame < 8; ++frame) {
+    CAPTURE(frame);
+    ui.Pump();
+    CHECK(editor.GetVisibleLineRange() == visible);
+    CHECK(editor.GetScrollMetrics()->scroll_y == Catch::Approx(scroll));
+  }
+  CHECK(provider->requests == 1);
+  CHECK(editor.GetPositionRect({2, 0})->y == Catch::Approx(next->height * 0.5).margin(0.01));
+  CHECK(editor.GetPositionRect({4, 0})->y == Catch::Approx(end->y + end->height).margin(0.01));
+}
+
 TEST_CASE("UI ultra-long wrapped line click and scrollbar drag do not jump back on decoration refresh",
           "[ui][wrap][scroll][decorations]") {
   class WrapFoldDecorationProvider final : public ce::DecorationProvider {

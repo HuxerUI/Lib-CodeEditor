@@ -1958,6 +1958,99 @@ struct WrappedDecorationHarness : EditHarness {
 
 }  // namespace
 
+TEST_CASE("Repeated CodeLens updates preserve measured wraps without requesting a redraw",
+          "[core][decoration][codelens][wrap]") {
+  const bool batch = GENERATE(false, true);
+  const bool populated = GENERATE(false, true);
+  CAPTURE(batch, populated);
+  WrappedDecorationHarness h;
+  ce::Vector<ce::CodeLensItem> items;
+  if (populated) {
+    items.push_back({0, "run", "Run"});
+    h.editor.setLineCodeLens(0, {{0, "run", "Run"}});
+    h.editor.buildRenderModel(h.model);
+  }
+  const auto before = h.editor.getScrollMetrics();
+  const auto result = batch ? h.editor.setBatchLineCodeLens({{0, std::move(items)}})
+                            : h.editor.setLineCodeLens(0, std::move(items));
+  CHECK(result.handled);
+  CHECK_FALSE(result.decoration_changed);
+  CHECK_FALSE(result.needs_redraw);
+  CHECK(h.editor.getScrollMetrics().content_height == Catch::Approx(before.content_height));
+}
+
+TEST_CASE("Replacing CodeLens commands refreshes the label and hit target without losing measured wraps",
+          "[core][decoration][codelens][wrap]") {
+  WrappedDecorationHarness h;
+  h.editor.setLineCodeLens(0, {{0, "run", "Run"}});
+  h.editor.buildRenderModel(h.model);
+  const auto height = h.editor.getScrollMetrics().content_height;
+
+  const auto changed = h.editor.setBatchLineCodeLens({{0, {{0, "test", "Test"}, {4, "debug", "Debug"}}}});
+  CHECK(changed.decoration_changed);
+  CHECK(changed.needs_redraw);
+  CHECK(h.editor.getScrollMetrics().content_height == Catch::Approx(height));
+  h.editor.buildRenderModel(h.model);
+  REQUIRE_FALSE(h.model.lines.empty());
+  const auto& lens = h.model.lines.front();
+  REQUIRE(lens.kind == ce::VisualLineKind::CODELENS);
+  REQUIRE_FALSE(lens.runs.empty());
+  CHECK(lens.runs.front().utf8_text == "Test");
+  CHECK(lens.runs.back().utf8_text == "Debug");
+  CHECK(h.editor.getScrollMetrics().content_height == Catch::Approx(height));
+
+  ce::GestureEvent click;
+  click.type = ce::EventType::MOUSE_DOWN;
+  click.points.push_back({lens.runs.front().x + 4, lens.runs.front().y - 4});
+  const auto hit = h.editor.handleGestureEvent(click).hit_target;
+  CHECK(hit.type == ce::HitTargetType::CODELENS);
+  CHECK(hit.command_id == "test");
+}
+
+TEST_CASE("Mixed CodeLens batches apply every addition and removal and keep unaffected row heights",
+          "[core][decoration][codelens][wrap]") {
+  WrappedDecorationHarness h;
+  const auto row = h.editor.getPositionScreenRect({0, 0}).height;
+  const auto baseline = h.editor.getScrollMetrics();
+  REQUIRE(h.editor.getVisibleLineRange().end < 10);
+  h.editor.setLineCodeLens(10, {{0, "old", "Old"}});
+  CHECK(h.editor.getScrollMetrics().content_height == Catch::Approx(baseline.content_height + row));
+
+  const auto batch = h.editor.setBatchLineCodeLens(
+      {{10, {}}, {0, {}}, {20, {{0, "run", "Run"}}}, {30, {{0, "test", "Test"}}}});
+  CHECK(batch.decoration_changed);
+  CHECK(batch.needs_redraw);
+  const auto& decorations = h.doc->getDecorations();
+  CHECK(decorations.getLineCodeLens(10).empty());
+  CHECK(decorations.getLineCodeLens(20) == ce::Vector<ce::CodeLensItem>{{0, "run", "Run"}});
+  CHECK(decorations.getLineCodeLens(30) == ce::Vector<ce::CodeLensItem>{{0, "test", "Test"}});
+  const auto after = h.editor.getScrollMetrics();
+  CHECK(after.content_height == Catch::Approx(baseline.content_height + 2 * row));
+  CHECK(after.max_scroll_y == Catch::Approx(baseline.max_scroll_y + 2 * row));
+  h.editor.setLineCodeLens(20, {});
+  h.editor.setLineCodeLens(30, {});
+  CHECK(h.editor.getScrollMetrics().content_height == Catch::Approx(baseline.content_height));
+}
+
+TEST_CASE("Empty CodeLens refresh keeps the current virtual wrap chunk in view",
+          "[core][decoration][codelens][wrap][long_line]") {
+  EditHarness h(std::string(65'536, 'x'), {480.0F, 140.0F});
+  h.editor.setWrapMode(ce::WrapMode::WORD_BREAK);
+  REQUIRE(h.editor.gotoPosition(0, 60'000).handled);
+  h.editor.buildRenderModel(h.model);
+  const auto before = h.editor.getScrollMetrics();
+  const auto caret = h.editor.getCursorScreenRect();
+  REQUIRE(before.scroll_y > 1000);
+  REQUIRE(caret.y >= 0);
+  REQUIRE(caret.y < before.viewport_size.height);
+  const auto update = h.editor.setBatchLineCodeLens({{0, {}}});
+  CHECK_FALSE(update.needs_redraw);
+  h.editor.buildRenderModel(h.model);
+  CHECK(h.editor.getScrollMetrics().content_height == Catch::Approx(before.content_height));
+  CHECK(h.model.scroll_y == Catch::Approx(before.scroll_y));
+  CHECK(h.editor.getCursorScreenRect().y == Catch::Approx(caret.y));
+}
+
 TEST_CASE("Clearing all decorations preserves scroll position after removing a fold gutter",
           "[core][decoration][wrap][fold]") {
   WrappedDecorationHarness h;

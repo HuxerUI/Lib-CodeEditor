@@ -1953,19 +1953,17 @@ namespace huxerui::codeeditor {
 
   EditorActionResult EditorCore::setLineCodeLens(size_t line, Vector<CodeLensItem>&& items) {
     const ActionSnapshot before = captureActionSnapshot();
-    m_document_->getDecorations().setLineCodeLens(line, std::move(items));
-    m_text_layout_->invalidateLine(line, true);
-    return finishAction(before, EditorActionSource::DECORATION, true, {}, true, true);
+    const bool changed = setLineCodeLensInternal(line, std::move(items));
+    return finishAction(before, EditorActionSource::DECORATION, true, {}, changed, changed);
   }
 
   EditorActionResult EditorCore::setBatchLineCodeLens(Vector<std::pair<size_t, Vector<CodeLensItem>>>&& entries) {
     const ActionSnapshot before = captureActionSnapshot();
-    if (entries.empty()) return finishAction(before, EditorActionSource::DECORATION, true);
+    bool changed = false;
     for (auto& [line, items] : entries) {
-      m_document_->getDecorations().setLineCodeLens(line, std::move(items));
-      m_text_layout_->invalidateLine(line, true);
+      if (setLineCodeLensInternal(line, std::move(items))) changed = true;
     }
-    return finishAction(before, EditorActionSource::DECORATION, true, {}, true, true);
+    return finishAction(before, EditorActionSource::DECORATION, true, {}, changed, changed);
   }
 
   EditorActionResult EditorCore::clearCodeLens() {
@@ -3680,6 +3678,18 @@ namespace huxerui::codeeditor {
 #pragma endregion
 
 #pragma region[Navigation & Decorations Internals]
+
+  bool EditorCore::setLineCodeLensInternal(size_t line, Vector<CodeLensItem>&& items) {
+    auto& decorations = m_document_->getDecorations();
+    const auto& current = decorations.getLineCodeLens(line);
+    if (current == items) return false;
+
+    // All lenses on a line share one row. Keep measured wraps when only the commands change.
+    const bool height_changed = current.empty() != items.empty();
+    decorations.setLineCodeLens(line, std::move(items));
+    m_text_layout_->invalidateLine(line, height_changed);
+    return true;
+  }
 
   bool EditorCore::foldAtInternal(size_t line) {
     bool result = m_document_->getDecorations().foldAt(line);

@@ -879,6 +879,7 @@ namespace huxerui::codeeditor {
 
 #pragma region[Navigation & Decorations Internals]
 
+    bool setLineCodeLensInternal(size_t line, Vector<CodeLensItem>&& items);
     bool foldAtInternal(size_t line);
     bool unfoldAtInternal(size_t line);
     bool toggleFoldAtInternal(size_t line);
