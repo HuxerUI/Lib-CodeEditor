@@ -16,6 +16,7 @@ LspDemo::LspDemo(ce::EditorController editor, TaskScope tasks, File directory, S
 void LspDemo::Start(std::optional<std::string> new_path) {
   Stop();
   label = "clangd starting";
+  status_ = "Starting C++ language server";
   startup_ = tasks_.Launch([self = shared_from_this(), new_path = std::move(new_path)]() -> Task<void> {
     try {
       const File settings = self->directory_.Child("clangd-path.txt");
@@ -57,6 +58,7 @@ void LspDemo::Start(std::optional<std::string> new_path) {
 void LspDemo::Stop() {
   // Cancelling startup also prevents a late initialize reply from binding the next sample.
   startup_.Cancel();
+  command_.Cancel();
   HideHover();
   binding_.reset();
   if (client_) {
@@ -69,6 +71,32 @@ void LspDemo::Stop() {
     });
   }
   label = "clangd stopped";
+  status_ = "C++ language server stopped";
+}
+
+void LspDemo::GoToDefinition() {
+  const auto caret = editor_.GetCursorPosition();
+  if (!caret || !IsReady()) return;
+  command_.Cancel();
+  command_ = tasks_.Launch([self = shared_from_this(), position = *caret]() -> Task<void> {
+    const auto version = self->binding_->GetVersion();
+    try {
+      const auto targets = co_await self->binding_->DefinitionAsync(position);
+      if (!self->IsReady() || version != self->binding_->GetVersion() ||
+          self->editor_.GetCursorPosition() != position) co_return;
+      const auto file = self->directory_.Child("language_server.cpp");
+      for (const auto& target : targets) {
+        if (target.uri.Scheme() != "file" || File(target.uri) != file) continue;
+        self->editor_.SetSelection(target.range);
+        self->editor_.ScrollToLine(target.range.start.line);
+        self->status_ = "Definition in language_server.cpp";
+        co_return;
+      }
+      self->status_ = targets.empty() ? "No definition found" : "Definition outside the sample";
+    } catch (const std::exception& error) {
+      self->status_ = error.what();
+    }
+  });
 }
 
 void LspDemo::NextDiagnostic() {
@@ -207,7 +235,8 @@ View LanguageServerStatus(std::shared_ptr<LspDemo> server) {
       .With(anchor, Padding(EdgeInsets::Symmetric(5.0F, 2.0F)), PointerCursor(PointerCursorKind::Hand))
       .OnClick([server, menu, anchor, dialogs] {
         menu.Show(anchor, {
-          MenuItem("Next diagnostic (F8)", [server] { server->NextDiagnostic(); }),
+          MenuItem("Go to definition (F12)", [server] { server->GoToDefinition(); }).Enabled(server->IsReady()),
+          MenuItem("Next diagnostic (F8)", [server] { server->NextDiagnostic(); }).Enabled(server->IsReady()),
           MenuSection{},
           MenuItem("Configure clangd path...", [dialogs, server] {
             dialogs.Show([server](DialogContext dialog) { return PathDialog(dialog, server); });

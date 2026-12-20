@@ -15,6 +15,8 @@ class LspDemo : public std::enable_shared_from_this<LspDemo> {
   void Start(std::optional<std::string> new_path = std::nullopt);
   void Stop();
   void NextDiagnostic();
+  bool IsReady() const { return binding_ && binding_->IsOpen(); }
+  void GoToDefinition();
   void Hover(const huxerui::HoverEvent& event, huxerui::ViewHandle anchor);
   void HideHover();
   void OnTextChanged(const huxerui::codeeditor::TextChangedEvent& event);
@@ -32,6 +34,7 @@ class LspDemo : public std::enable_shared_from_this<LspDemo> {
   huxerui::TaskHandle hover_;
   std::optional<huxerui::LayerId> hover_layer_;
   huxerui::TaskHandle startup_;
+  huxerui::TaskHandle command_;
   std::shared_ptr<huxerui::codeeditor::LspClient> client_;
   std::optional<huxerui::codeeditor::LspEditorBinding> binding_;
 };

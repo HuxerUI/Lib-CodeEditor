@@ -43,6 +43,14 @@ bool HasText(UiTest& ui, std::string_view part) {
   return false;
 }
 
+void Input(UiTest& ui, TextInputCommand command) {
+  const auto active = ui.ActiveTextInput();
+  if (!active || ui.SendTextInput({active->session_id, {command}}).result_code != TextInputResultCode::Ok) {
+    throw std::runtime_error("Editor rejected text input");
+  }
+  ui.Pump();
+}
+
 void Click(UiTest& ui, const std::string& text) {
   Wait(ui, text);
   ui.Pump(250ms);
@@ -100,11 +108,7 @@ int main() try {
   }, "Missing clangd diagnostic");
   const auto input = ui.ActiveTextInput();
   if (!input || input->selection.anchor == input->selection.active) throw std::runtime_error("No diagnostic selection");
-  TextInputCommand prefix{.kind = TextInputCommandKind::CommitText, .text = "squ"};
-  if (ui.SendTextInput({input->session_id, {prefix}}).result_code != TextInputResultCode::Ok) {
-    throw std::runtime_error("Unable to type completion prefix");
-  }
-  ui.Pump();
+  Input(ui, {.kind = TextInputCommandKind::CommitText, .text = "squ"});
   ui.PressKey(Key::Space, {.control = true});
   WaitUntil(ui, [&] { return HasText(ui, "squaredLength"); }, "Missing member completion");
   ui.PressKey(Key::Enter);
@@ -112,6 +116,15 @@ int main() try {
     const auto after = ui.ActiveTextInput();
     return after && after->selection.active >= input->selection.anchor + std::string_view("squaredLength").size();
   }, "Completion not applied");
+  const auto member = input->selection.anchor + 2;
+  Input(ui, {.selection_after = TextSelection{member, member}});
+  ui.PressKey(Key::F12);
+  Wait(ui, "Definition in language_server.cpp");
+  const auto definition = ui.ActiveTextInput();
+  if (!definition || definition->selection.anchor >= member ||
+      definition->selection.active - definition->selection.anchor != 13) {
+    throw std::runtime_error("Definition did not select squaredLength");
+  }
   return 0;
 } catch (const std::exception& error) {
   std::cerr << error.what() << '\n';

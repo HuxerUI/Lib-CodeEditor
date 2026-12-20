@@ -1586,10 +1586,16 @@ View EditorWorkbench(State<DemoSettings> settings, DemoSearch search, State<bool
         if (event.type != KeyEventType::Down) return false;
         const auto& keys = event.modifiers;
 #ifdef CODEEDITOR_PREVIEW_LSP
-        if (language_server.Get() && !goto_visible && !search_open &&
-            !keys.control && !keys.meta && !keys.shift && !keys.alt && event.key == Key::F8) {
-          language_server.Get()->NextDiagnostic();
-          return true;
+        if (const auto server = language_server.Get(); server && server->IsReady() &&
+            !goto_visible && !search_open && keys == KeyModifiers{}) {
+          if (event.key == Key::F8) {
+            server->NextDiagnostic();
+            return true;
+          }
+          if (event.key == Key::F12) {
+            server->GoToDefinition();
+            return true;
+          }
         }
 #endif
         if ((keys.control || keys.meta) && !keys.shift && !keys.alt && event.key == Key::O) {
