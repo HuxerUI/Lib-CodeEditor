@@ -5,19 +5,22 @@
 
 #include <huxerui/codeeditor/controller.h>
 #include <huxerui/data.h>
+#include <huxerui/stream.h>
 #include <huxerui/task.h>
 
 #include <chrono>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <variant>
 #include <vector>
 
 namespace huxerui::codeeditor {
 
-/// @brief Configuration of one trusted desktop language server.
+/// @brief Session settings. Only the stdio overload uses executable and arguments.
 struct LspClientOptions {
   /// Program to launch directly, without a shell.
   std::string executable;
@@ -40,18 +43,57 @@ struct CodeActionState;
 
 struct LspWorkspaceSymbol;
 
+/// @brief Exclusive, move-only endpoints for one LSP session. Supply fresh streams for each start.
+/// Readers and writers must support concurrent directions and cooperate with Task cancellation.
+class LspStreams {
+ public:
+  /// Takes ownership of independent SDK streams. Writes must reach the peer before CloseAsync().
+  LspStreams(AsyncInputStream input, AsyncOutputStream output);
+
+  /// Takes an idle connection by value and keeps it at a stable address while either stream is in use.
+  /// Input() and Output() must return borrowed SDK stream references. Close() must be immediate and idempotent.
+  template<class Connection>
+  static LspStreams FromConnection(Connection connection) {
+    return LspStreams(std::make_shared<Connection>(std::move(connection)));
+  }
+
+  LspStreams(LspStreams&&) noexcept = default;
+  LspStreams& operator=(LspStreams&&) noexcept = default;
+  LspStreams(const LspStreams&) = delete;
+  LspStreams& operator=(const LspStreams&) = delete;
+
+ private:
+  friend class detail::LspSession;
+
+  // Aliasing pointers retain the whole connection even while a cancelled task is unwinding.
+  template<class Connection>
+  explicit LspStreams(std::shared_ptr<Connection> connection)
+      : input_(connection, &connection->Input()), output_(connection, &connection->Output()),
+        close_([connection] { connection->Close(); }) {
+    static_assert(noexcept(connection->Close()), "Connection::Close must not throw");
+  }
+
+  std::shared_ptr<AsyncInputStream> input_;
+  std::shared_ptr<AsyncOutputStream> output_;
+  std::function<void()> close_;
+};
+
 /// @brief One workspace connection. Use on the HuxerUI application thread.
 /// Await StopAsync before releasing the client for graceful shutdown.
 /// Launch, transport and protocol errors propagate as exceptions at co_await.
 class LspClient {
  public:
-  explicit LspClient(LspClientOptions options);
+  explicit LspClient(LspClientOptions options = {});
   ~LspClient();
   LspClient(const LspClient&) = delete;
   LspClient& operator=(const LspClient&) = delete;
 
-  /// Starts the server and negotiates capabilities. Only one start may be pending.
+  /// Launches the configured executable with stdio. Only one start may be pending.
   Task<void> StartAsync();
+
+  /// Negotiates LSP on an already connected byte stream. Leave executable and arguments empty.
+  /// The session owns both directions through shutdown, disconnect or cancellation.
+  Task<void> StartAsync(LspStreams streams);
 
   /// Search the workspace even when no document is open. An empty query asks for all symbols.
   Task<std::vector<LspWorkspaceSymbol>> WorkspaceSymbolsAsync(std::string query) const;
@@ -64,6 +106,8 @@ class LspClient {
 
  private:
   friend class LspEditorBinding;
+  Task<void> Start(std::optional<LspStreams> streams);
+
   LspClientOptions options_;
   std::shared_ptr<detail::LspSession> session_;
 };

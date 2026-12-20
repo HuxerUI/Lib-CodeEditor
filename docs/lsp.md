@@ -1,6 +1,6 @@
 # Desktop language servers
 
-The optional [LSP API](../include/huxerui/codeeditor/lsp.h) connects CodeEditor to a trusted language server over standard input and output. The host supplies the executable and workspace. This target supports Windows, Linux and macOS.
+The optional [LSP API](../include/huxerui/codeeditor/lsp.h) connects CodeEditor to a trusted language server. Launch a local executable over stdio or supply an already connected pair of SDK asynchronous byte streams.
 
 ## Build
 
@@ -15,6 +15,20 @@ huxerui_use_library(your_app
 ```
 
 CMake uses an existing `nlohmann_json::nlohmann_json` target, looks for nlohmann_json 3.12, or downloads the pinned 3.12.0 release. The JSON types stay private to the implementation.
+
+## Start with asynchronous streams
+
+For a host-managed transport, leave `executable` and `arguments` empty. Pass two independent SDK handles by value, or move a whole connection into `FromConnection` when it owns the streams. The application opens the connection and retains the client.
+
+```cpp
+Task<void> StartWithStreams(ce::LspClient& client, AsyncInputStream input, AsyncOutputStream output) {
+  co_await client.StartAsync(ce::LspStreams(std::move(input), std::move(output)));
+}
+```
+
+Use a dedicated channel carrying LSP messages with `Content-Length` framing. One read and one write may overlap. Custom `FromReader` and `FromWriter` callbacks must yield during waits, honor cancellation and deliver each write without waiting for the final close. A successful empty read signals EOF.
+
+The session owns both directions. Await `StopAsync()` for the shutdown handshake, final exit message and output close. Starting again requires fresh streams. Constructing a client without a program is valid. Calling the no-argument `StartAsync()` still requires an executable.
 
 ## Connect an editor
 

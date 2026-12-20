@@ -1,12 +1,6 @@
-#include <catch2/catch_amalgamated.hpp>
-
-#include <huxerui/codeeditor.h>
-#include <huxerui/codeeditor/lsp.h>
-#include <huxerui/huxerui.h>
-#include <huxerui/testing/ui_test.h>
+#include "lsp_test.h"
 
 #include <filesystem>
-#include <thread>
 
 #include "lsp/session.h"
 
@@ -14,61 +8,9 @@ namespace {
 
 using namespace huxerui;
 using namespace std::chrono_literals;
+using lsp_test::Editor;
+using lsp_test::Run;
 namespace ce = huxerui::codeeditor;
-
-struct Editor {
-  ce::EditorController controller;
-  std::optional<ce::LspEditorBinding> binding;
-  std::function<void(testing::UiTest&)> input;
-
-  View Build() {
-    return ce::CodeEditor(controller).On<ce::EditorEvents::TextChanged>([this](const auto& event) {
-      if (binding) binding->OnTextChanged(event);
-    });
-  }
-
-  Task<void> ExpectDiagnostic(std::string message) {
-    for (int i = 0; i < 500; ++i) {
-      const auto& diagnostics = binding->GetDiagnostics();
-      if (!diagnostics.empty() && diagnostics.front().message == message) break;
-      co_await Delay(5ms);
-    }
-    REQUIRE(binding->GetDiagnostics().size() == 1);
-    CHECK(binding->GetDiagnostics().front().message == message);
-    CHECK(binding->GetDiagnostics().front().severity == ce::DiagnosticSeverity::DIAG_WARNING);
-  }
-};
-
-thread_local Editor* mounted = nullptr;
-
-void Run(std::function<Task<void>()> scenario, Editor* editor = nullptr) {
-  bool done = false;
-  std::exception_ptr failure;
-  mounted = editor;
-  Application app{[]() -> View {
-    if (mounted) return mounted->Build();
-    return Text("LSP");
-  }, {.application_hooks = {[&](ApplicationContext&) {
-    UseApplicationTaskScope().Launch([&]() -> Task<void> {
-      try {
-        co_await scenario();
-      } catch (...) {
-        failure = std::current_exception();
-      }
-      done = true;
-    });
-  }}}};
-  testing::UiTest ui(app);
-  const auto deadline = std::chrono::steady_clock::now() + 20s;
-  while (!done && std::chrono::steady_clock::now() < deadline) {
-    ui.Pump(2ms);
-    if (editor && editor->input) std::exchange(editor->input, {})(ui);
-    std::this_thread::sleep_for(2ms);
-  }
-  mounted = nullptr;
-  REQUIRE(done);
-  if (failure) std::rethrow_exception(failure);
-}
 
 TEST_CASE("LSP frames use byte lengths and survive fragmented and adjacent reads", "[lsp]") {
   const auto chunk = GENERATE(1u, 19u, 8192u);

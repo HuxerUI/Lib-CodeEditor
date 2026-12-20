@@ -19,7 +19,7 @@ class LspSession : public std::enable_shared_from_this<LspSession> {
  public:
   explicit LspSession(LspClientOptions options);
 
-  Task<void> Start();
+  Task<void> Start(std::optional<LspStreams> streams);
   Task<void> Stop();
   void Close(std::exception_ptr error = {});
   bool Running() const { return phase_ == Phase::Ready; }
@@ -55,6 +55,10 @@ class LspSession : public std::enable_shared_from_this<LspSession> {
   TaskScope tasks_;
   WorkerExecutor io_ = WorkerExecutor::ThreadPool(2);
   std::shared_ptr<ServerProcess> process_;
+  std::optional<LspStreams> streams_;
+  TaskHandle reader_;
+  TaskHandle writer_;
+  std::optional<CallbackCompletion<void>> exit_;
   Json capabilities_;
   int next_id_ = 1;
   std::unordered_map<int, Pending> pending_;

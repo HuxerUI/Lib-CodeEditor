@@ -154,7 +154,7 @@ if (HUXERUI_CODEEDITOR_BUILD_TESTS)
     add_test(NAME codeeditor_ui_tests COMMAND codeeditor_ui_tests)
 
     if (HUXERUI_CODEEDITOR_BUILD_LSP)
-        add_executable(codeeditor_lsp_tests tests/test_main.cpp tests/test_lsp.cpp)
+        add_executable(codeeditor_lsp_tests tests/test_main.cpp tests/test_lsp.cpp tests/test_lsp_streams.cpp)
         target_include_directories(codeeditor_lsp_tests PRIVATE src)
         target_link_libraries(codeeditor_lsp_tests PRIVATE HuxerUI::CodeEditorLSP HuxerUI::testing
                 Catch2::Catch2 nlohmann_json::nlohmann_json)
