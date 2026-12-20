@@ -83,7 +83,17 @@ int main() try {
   if (ui.Find(UiSelector::Text("clangd ready")).Exists()) throw std::runtime_error("Stale server");
   Click(ui, "language_server.cpp");
   Wait(ui, "clangd ready");
-  ui.Find(UiSelector::Key("preview-editor-0")).Tap();
+  const auto editor = ui.Find(UiSelector::Key("preview-editor-0"));
+  const auto bounds = editor.One().bounds;
+  // The type name in "struct Point" on the fourth line of the sample.
+  const Point point{bounds.x + 148, bounds.y + 70};
+  ui.SendPointer({.type = PointerEventType::Move, .position = point, .device_kind = PointerDeviceKind::Mouse});
+  ui.Pump(400ms);
+  WaitUntil(ui, [&] { return HasText(ui, "Point"); }, "Missing type hover");
+  ui.SendPointer({.type = PointerEventType::Move, .position = {5, 5}, .device_kind = PointerDeviceKind::Mouse});
+  ui.Pump(300ms);
+  if (HasText(ui, "Point")) throw std::runtime_error("Hover was not dismissed");
+  editor.Tap();
   WaitUntil(ui, [&] {
     ui.PressKey(Key::F8);
     return HasText(ui, "squaredLenght");

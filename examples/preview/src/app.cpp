@@ -1149,6 +1149,8 @@ View EditorWorkbench(State<DemoSettings> settings, DemoSearch search, State<bool
   const std::shared_ptr<DemoCompletionProvider> completion = UseState(std::make_shared<DemoCompletionProvider>());
 #ifdef CODEEDITOR_PREVIEW_LSP
   const auto language_server = UseState(std::shared_ptr<demo::LspDemo>{});
+  const auto editor_stage_anchor = UseViewHandle();
+  const auto popup = UsePopup();
 #endif
   const auto diff_controller_state = UseState(ce::DiffController{});
   const auto diff_mount_id = UseState<std::size_t>(0);
@@ -1418,7 +1420,7 @@ View EditorWorkbench(State<DemoSettings> settings, DemoSearch search, State<bool
 #else
             const File directory = app_handle.Directories().data_directory;
 #endif
-            auto server = std::make_shared<demo::LspDemo>(editor, tasks, directory, search.status);
+            auto server = std::make_shared<demo::LspDemo>(editor, tasks, directory, search.status, popup);
             language_server = server;
             server->Start();
           }
@@ -1461,7 +1463,18 @@ View EditorWorkbench(State<DemoSettings> settings, DemoSearch search, State<bool
         .On<ce::EditorEvents::InlayHintClicked>([status = search.status](const ce::InlayHintClickEvent& event) {
           status = "Inlay: Ln " + std::to_string(event.line + 1) + ", Col " + std::to_string(event.column + 1);
         })
-        .On<ce::EditorEvents::CursorChanged>([cursor](const ce::CursorChangedEvent& event) {
+#ifdef CODEEDITOR_PREVIEW_LSP
+        .On<ViewEvents::Hover>([language_server, editor_stage_anchor](const HoverEvent& event) {
+          if (auto server = language_server.Get()) server->Hover(event, editor_stage_anchor);
+        })
+        .On<ce::EditorEvents::ScrollChanged>([language_server](const ce::ScrollChangedEvent&) {
+          if (auto server = language_server.Get()) server->HideHover();
+        })
+#endif
+        .On<ce::EditorEvents::CursorChanged>([=](const ce::CursorChangedEvent& event) {
+#ifdef CODEEDITOR_PREVIEW_LSP
+          if (auto server = language_server.Get()) server->HideHover();
+#endif
           cursor = event.cursor_position;
         })
         .On<ce::EditorEvents::SelectionChanged>([selection](const ce::SelectionChangedEvent& event) {
@@ -1535,6 +1548,10 @@ View EditorWorkbench(State<DemoSettings> settings, DemoSearch search, State<bool
         file_drop_hover = false;
         status = "Drop failed: " + err.message;
       });
+
+#ifdef CODEEDITOR_PREVIEW_LSP
+  editor_stage = std::move(editor_stage).With(editor_stage_anchor);
+#endif
 
   View workspace_body = DrawerLayout(
       std::move(editor_stage),

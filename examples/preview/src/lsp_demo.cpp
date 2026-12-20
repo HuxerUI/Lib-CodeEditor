@@ -8,8 +8,10 @@ namespace demo {
 using namespace huxerui;
 namespace ce = huxerui::codeeditor;
 
-LspDemo::LspDemo(ce::EditorController editor, TaskScope tasks, File directory, State<std::string> status)
-    : editor_(std::move(editor)), tasks_(std::move(tasks)), directory_(std::move(directory)), status_(status) {}
+LspDemo::LspDemo(ce::EditorController editor, TaskScope tasks, File directory, State<std::string> status,
+                 PopupHandle popup)
+    : editor_(std::move(editor)), tasks_(std::move(tasks)), directory_(std::move(directory)),
+      status_(status), popup_(std::move(popup)) {}
 
 void LspDemo::Start(std::optional<std::string> new_path) {
   Stop();
@@ -55,6 +57,7 @@ void LspDemo::Start(std::optional<std::string> new_path) {
 void LspDemo::Stop() {
   // Cancelling startup also prevents a late initialize reply from binding the next sample.
   startup_.Cancel();
+  HideHover();
   binding_.reset();
   if (client_) {
     tasks_.Launch([client = std::exchange(client_, {})]() -> Task<void> {
@@ -90,7 +93,55 @@ void LspDemo::NextDiagnostic() {
   status_ = next->message;
 }
 
+namespace {
+
+[[huxerui::composable]]
+View HoverCard(std::string text) {
+  const auto& colors = UseTheme().colors;
+  return Text(text).Style({Font::Monospace(12.0F), colors.on_surface}).LineLimit(9)
+      .Overflow(TextOverflow::Ellipsis)
+      .With(Frame{.max_width = 440.0F}, Padding(10.0F), Background(colors.surface_container_high),
+            Border{.color = colors.outline, .width = 1.0F}, CornerRadius(6.0F));
+}
+
+}  // namespace
+
+void LspDemo::HideHover() {
+  hover_.Cancel();
+  if (auto layer = std::exchange(hover_layer_, std::nullopt)) popup_.Dismiss(*layer);
+}
+
+void LspDemo::Hover(const HoverEvent& event, ViewHandle anchor) {
+  HideHover();
+  if (event.type == HoverEventType::Leave || !binding_ || !binding_->IsOpen()) return;
+  hover_ = tasks_.Launch([self = shared_from_this(), point = event.position, anchor]() -> Task<void> {
+    // Delay both hit testing and the server request until the pointer settles.
+    co_await Delay(std::chrono::milliseconds(350));
+    const auto position = self->editor_.GetTextPositionAt(point);
+    if (!position || !self->binding_) co_return;
+    std::string text;
+    for (const auto& diagnostic : self->binding_->GetDiagnostics()) {
+      if (diagnostic.range.contains(*position)) {
+        text = diagnostic.message;
+        break;
+      }
+    }
+    if (text.empty()) {
+      try {
+        text = co_await self->binding_->HoverAsync(*position);
+      } catch (const std::exception&) {
+        co_return;
+      }
+    }
+    if (text.empty() || self->editor_.GetTextPositionAt(point) != position) co_return;
+    self->hover_layer_ = self->popup_.ShowAtAnchor(anchor, {point.x, point.y, 1, 1}, [text = std::move(text)] {
+      return HoverCard(text);
+    }, {.placement = {.side = AnchorSide::Above}, .gap = 12.0F, .retain_anchor_focus = true});
+  });
+}
+
 void LspDemo::OnTextChanged(const ce::TextChangedEvent& event) {
+  HideHover();
   if (!binding_) return;
   for (const auto& diagnostic : binding_->GetDiagnostics()) {
     if (status_.Get() == diagnostic.message) status_ = "C++ language server connected";

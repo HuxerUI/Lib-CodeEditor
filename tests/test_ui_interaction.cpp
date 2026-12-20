@@ -26,6 +26,30 @@ class UiTestApp {
 
 }  // namespace
 
+TEST_CASE("Character hits exclude gutter and trailing space without moving the caret", "[ui][pointer][hover]") {
+  const ce::EditorController editor;
+  CHECK_FALSE(editor.GetTextPositionAt({0, 0}));
+  const UiTestApp app([&] {
+    return ce::CodeEditor(editor, {.document = "A\xF0\x9F\x99\x82Z\nnext"});
+  });
+  UiTest ui(app.app, {.viewport = {480, 260}});
+  ui.Pump();
+  const auto a = editor.GetPositionRect({0, 0});
+  const auto emoji = editor.GetPositionRect({0, 1});
+  const auto z = editor.GetPositionRect({0, 3});
+  REQUIRE(a);
+  REQUIRE(emoji);
+  REQUIRE(z);
+  const auto y = a->y + a->height * 0.5F;
+  CHECK_FALSE(editor.GetTextPositionAt({0, y}));
+  CHECK_FALSE(editor.GetTextPositionAt({465, y}));
+  CHECK_FALSE(editor.GetTextPositionAt({a->x, -1}));
+  CHECK(editor.GetTextPositionAt({emoji->x - 1, y}) == ce::TextPosition{0, 0});
+  CHECK(editor.GetTextPositionAt({z->x - 1, y}) == ce::TextPosition{0, 1});
+  CHECK(editor.GetTextPositionAt({z->x + 1, y}) == ce::TextPosition{0, 3});
+  CHECK(editor.GetCursorPosition() == ce::TextPosition{0, 0});
+}
+
 TEST_CASE("UI pointer interactions place caret, double-tap selects words, and drag selects ranges", "[ui][pointer]") {
   const ce::EditorController editor;
   std::vector<ce::CursorChangedEvent> cursor_events;
@@ -393,6 +417,7 @@ TEST_CASE("UI interactive decorations deliver string IDs for GutterIcon, InlayHi
   // Click inlay icon on line 0 right after column 9.
   const auto inlay_anchor = editor.GetPositionRect({0, 9});
   REQUIRE(inlay_anchor);
+  CHECK_FALSE(editor.GetTextPositionAt({inlay_anchor->x + 6.0F, inlay_anchor->y + inlay_anchor->height * 0.5F}));
   ui.TapAt({inlay_anchor->x + 6.0F, inlay_anchor->y + inlay_anchor->height * 0.5F},
            {.device_kind = PointerDeviceKind::Mouse});
   ui.Pump();

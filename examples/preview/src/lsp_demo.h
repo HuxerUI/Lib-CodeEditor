@@ -10,11 +10,13 @@ namespace demo {
 class LspDemo : public std::enable_shared_from_this<LspDemo> {
  public:
   LspDemo(huxerui::codeeditor::EditorController editor, huxerui::TaskScope tasks,
-          huxerui::File directory, huxerui::State<std::string> status);
+          huxerui::File directory, huxerui::State<std::string> status, huxerui::PopupHandle popup);
 
   void Start(std::optional<std::string> new_path = std::nullopt);
   void Stop();
   void NextDiagnostic();
+  void Hover(const huxerui::HoverEvent& event, huxerui::ViewHandle anchor);
+  void HideHover();
   void OnTextChanged(const huxerui::codeeditor::TextChangedEvent& event);
 
   const std::string& Path() const { return path_; }
@@ -26,6 +28,9 @@ class LspDemo : public std::enable_shared_from_this<LspDemo> {
   huxerui::File directory_;
   huxerui::State<std::string> status_;
   std::string path_;
+  huxerui::PopupHandle popup_;
+  huxerui::TaskHandle hover_;
+  std::optional<huxerui::LayerId> hover_layer_;
   huxerui::TaskHandle startup_;
   std::shared_ptr<huxerui::codeeditor::LspClient> client_;
   std::optional<huxerui::codeeditor::LspEditorBinding> binding_;

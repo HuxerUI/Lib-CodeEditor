@@ -1372,6 +1372,13 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     return Rect{rect.x, rect.y, theme_.caret_width, rect.height};
   }
 
+  std::optional<TextPosition> TextPositionAt(Point point) {
+    if (model_dirty_ || point.x < cached_model_.split_x || point.x >= viewport_.width ||
+        point.y < 0 || point.y >= viewport_.height) return std::nullopt;
+    const auto hit = HitTextPosition(point, true);
+    return hit ? std::optional(hit->first) : std::nullopt;
+  }
+
   Rect CursorRect() {
     const auto rect = core_->getCursorScreenRect();
     return {rect.x, rect.y, theme_.caret_width, rect.height};
@@ -1744,6 +1751,11 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
   }
 
   float RunBoundaryX(const VisualRun& run, std::size_t line, std::size_t column) {
+    // Binary search can probe between the two UTF-16 units of one character.
+    // Measure its leading boundary so the text measurer never receives a split pair.
+    if (run.text.size() == run.length) {
+      column = run.column + UnicodeUtil::clampColumnToCodePointBoundaryLeft(run.text, column - run.column);
+    }
     if (column == run.column) return run.x;
     if (column >= run.column + run.length) return run.x + run.width;
     return core_->getPositionScreenRect({line, column}).x;
@@ -1776,18 +1788,22 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     return rects;
   }
 
-  std::optional<std::pair<TextPosition, CaretAffinity>> HitTextPosition(Point point) {
+  // Text input snaps to the nearest caret. Hover needs the character containing the point.
+  std::optional<std::pair<TextPosition, CaretAffinity>> HitTextPosition(Point point, bool character = false) {
     const float height = LineHeight(cached_model_);
     const auto row = std::ranges::find_if(cached_model_.lines, [&](const VisualLine& line) {
       const float y = line.line_number_position.y - font_metrics_.ascent;
       return point.y >= y && point.y < y + height;
     });
     if (row == cached_model_.lines.end()) return std::nullopt;
+    if (character && row->kind != VisualLineKind::CONTENT) return std::nullopt;
     if (row->kind != VisualLineKind::CONTENT) return {{row->interaction_position, CaretAffinity::DOWNSTREAM}};
     auto last = TextPosition{row->logical_line, 0};
     for (const auto& run : row->runs) {
       if (run.length == 0 || run.source_line == kVisualRunNoDocumentLine) continue;
       const auto line = run.source_line == kVisualRunOwnerLine ? row->logical_line : run.source_line;
+      if (character && (point.x < run.x || point.x >= run.x + run.width ||
+                        run.type == VisualRunType::FOLD_PLACEHOLDER)) continue;
       if (point.x < run.x) return {{TextPosition{line, run.column}, CaretAffinity::DOWNSTREAM}};
       if (point.x <= run.x + run.width) {
         const std::size_t line_cols = document_->getLineColumns(line);
@@ -1795,10 +1811,13 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
         std::size_t end = std::min(line_cols, run.column + run.length);
         while (start < end) {
           const auto mid = start + (end - start) / 2;
-          if (RunBoundaryX(run, line, mid) < point.x) start = mid + 1;
+          const auto boundary = RunBoundaryX(run, line, mid);
+          if (character ? boundary <= point.x : boundary < point.x) start = mid + 1;
           else end = mid;
         }
-        if (start > run.column && start <= line_cols) {
+        if (character && start > run.column) {
+          --start;
+        } else if (start > run.column && start <= line_cols) {
           const auto before = RunBoundaryX(run, line, start - 1);
           const auto after = RunBoundaryX(run, line, start);
           if (point.x - before < after - point.x) --start;
@@ -1813,6 +1832,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
       }
       last = {line, run.column + run.length};
     }
+    if (character) return std::nullopt;
     return {{last, CaretAffinity::UPSTREAM}};
   }
 
@@ -3557,6 +3577,10 @@ std::optional<ScrollMetrics> EditorController::GetScrollMetrics() const {
 
 std::optional<Rect> EditorController::GetPositionRect(TextPosition position) const {
   return state_->Invoke([&](EditorSession& editor) { return editor.PositionRect(position); });
+}
+
+std::optional<TextPosition> EditorController::GetTextPositionAt(Point point) const {
+  return state_->Invoke([&](EditorSession& editor) { return editor.TextPositionAt(point); });
 }
 
 std::optional<Rect> EditorController::GetCursorRect() const {
