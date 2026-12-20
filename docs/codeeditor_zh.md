@@ -10,6 +10,8 @@ Controller 和文档句柄在 UI 线程使用。行列从 0 开始，列和平�
 
 按 F8 定位示例中故意写错的方法名，输入 `squ`，按 Ctrl+Space 触发补全并回车确认。鼠标悬停可查看诊断或符号信息，按 F12 可跳转到当前示例中的定义。状态栏菜单提供选区和全文格式化。语义高亮、内联提示和引用高亮随服务端能力自动启用。
 
+再次按 F8 可定位缺失的分号，用 Ctrl+. 选择快速修复。按 F2 重命名符号，Shift+F12 查找引用，Ctrl+Shift+O 搜索文档符号。在函数调用中输入左括号或逗号可触发参数提示，也可以按 Ctrl+Shift+Space 手动打开，按 Alt+↑ 或 Alt+↓ 切换重载。将光标放在 `target` 上，从 clangd 菜单选择 **Go to type definition** 可跳到 `Point`。跳转和编辑都限定在当前示例中。
+
 首次引入 Lib-CodeEditor 前设置 `HUXERUI_CODEEDITOR_BUILD_LSP=ON`，应用链接 `HuxerUI::CodeEditorLSP` 并包含 `<huxerui/codeeditor/lsp.h>`。该目标默认关闭。Windows、Linux 和 macOS 通过标准输入输出与应用指定的语言服务器通信。详见[接入示例](lsp.md)和[公开接口](../include/huxerui/codeeditor/lsp.h)。
 
 工作区共用一个 `LspClient`。等待 `StartAsync()` 完成后，为每个已挂载的编辑器创建 `LspEditorBinding`，通过 `OpenDocument(uri, language_id)` 打开文档。同一会话的每个 URI 只绑定一次。将每个 `TextChanged` 事件按顺序转发给 `OnTextChanged`，切换文件时在 `DocumentLoaded` 中重新打开，退出前等待 `StopAsync()` 完成。超过默认 8 MiB 限制的文档仍可本地编辑。

@@ -225,12 +225,30 @@ void CheckDocumentSymbols(UiTest& ui) {
   WaitForSelection(ui, static_cast<TextOffset>(code.find("sum()")), 3);
 }
 
+void CheckTypeDefinition(UiTest& ui) {
+  const std::string code = "struct Point { int x; };\nauto target = Point{42};\nint size = 0;";
+  ReplaceDocument(ui, code, static_cast<TextOffset>(code.find("target") + 1));
+  Click(ui, "clangd ready");
+  Click(ui, "Go to type definition");
+  Wait(ui, "Type definition in language_server.cpp");
+  WaitForSelection(ui, static_cast<TextOffset>(code.find("Point")), 5);
+
+  const auto number = static_cast<TextOffset>(code.find("size") + 1);
+  Input(ui, {.selection_after = TextSelection{number, number}});
+  Click(ui, "clangd ready");
+  Click(ui, "Go to type definition");
+  Wait(ui, "No type definition found");
+  WaitForSelection(ui, number, 0);
+  if (!ui.FindSemantics(UiSemanticSelector::Value(code)).Exists()) throw std::runtime_error("Type navigation edited text");
+}
+
 void CheckLanguageTools(UiTest& ui) {
   CheckSignatureHelp(ui);
   CheckQuickFix(ui);
   CheckRename(ui);
   CheckReferences(ui);
   CheckDocumentSymbols(ui);
+  CheckTypeDefinition(ui);
 }
 
 }  // namespace

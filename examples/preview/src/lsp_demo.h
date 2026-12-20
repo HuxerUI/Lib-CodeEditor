@@ -28,7 +28,7 @@ class LspDemo : public std::enable_shared_from_this<LspDemo> {
   void QuickFix();
   void Rename();
   bool IsReady() const { return binding_ && binding_->IsOpen(); }
-  void GoToDefinition();
+  void GoToDefinition(bool type_definition = false);
   void ShowLocations(LocationList list);
   bool HasSelection() const { return editor_.GetSelection().has_value(); }
   void Format(bool selection_only);

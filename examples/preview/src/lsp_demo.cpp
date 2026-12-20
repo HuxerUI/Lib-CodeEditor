@@ -84,23 +84,27 @@ bool LspDemo::IsSample(const Uri& uri) const {
   return uri.Scheme() == "file" && File(uri) == directory_.Child("language_server.cpp");
 }
 
-void LspDemo::GoToDefinition() {
+void LspDemo::GoToDefinition(bool type_definition) {
   const auto caret = editor_.GetCursorPosition();
   if (!caret || !IsReady()) return;
+  HideTip();
+  editor_.DismissCompletion();
   command_.Cancel();
-  command_ = tasks_.Launch([self = shared_from_this(), position = *caret]() -> Task<void> {
+  command_ = tasks_.Launch([self = shared_from_this(), position = *caret, type_definition]() -> Task<void> {
     const auto version = self->binding_->GetVersion();
     try {
-      const auto targets = co_await self->binding_->DefinitionAsync(position);
+      const auto targets = type_definition ? co_await self->binding_->TypeDefinitionAsync(position)
+                                           : co_await self->binding_->DefinitionAsync(position);
       if (!self->IsCurrent(version, position)) co_return;
       for (const auto& target : targets) {
         if (!self->IsSample(target.uri)) continue;
         self->editor_.SetSelection(target.range);
         self->editor_.ScrollToLine(target.range.start.line);
-        self->status_ = "Definition in language_server.cpp";
+        self->status_ = type_definition ? "Type definition in language_server.cpp" : "Definition in language_server.cpp";
         co_return;
       }
-      self->status_ = targets.empty() ? "No definition found" : "Definition outside the sample";
+      if (targets.empty()) self->status_ = type_definition ? "No type definition found" : "No definition found";
+      else self->status_ = type_definition ? "Type definition outside the sample" : "Definition outside the sample";
     } catch (const std::exception& error) {
       self->status_ = error.what();
     }
@@ -659,6 +663,7 @@ View LanguageServerStatus(std::shared_ptr<LspDemo> server) {
         menu.Show(anchor, {
           MenuItem("Parameter hints (Ctrl+Shift+Space)", [server] { server->SignatureHelp(); }).Enabled(server->IsReady()),
           MenuItem("Go to definition (F12)", [server] { server->GoToDefinition(); }).Enabled(server->IsReady()),
+          MenuItem("Go to type definition", [server] { server->GoToDefinition(true); }).Enabled(server->IsReady()),
           MenuItem("Find references (Shift+F12)", [server] { server->ShowLocations(LocationList::References); })
               .Enabled(server->IsReady()),
           MenuItem("Document symbols (Ctrl+Shift+O)", [server] { server->ShowLocations(LocationList::Symbols); })
