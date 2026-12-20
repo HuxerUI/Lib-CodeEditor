@@ -14,7 +14,7 @@ namespace {
 
 namespace ce = huxerui::codeeditor;
 
-class EditingTestMeasurer final : public ce::CoreTextMeasurer {
+class EditingTestMeasurer : public ce::CoreTextMeasurer {
  public:
   float measureWidth(std::string_view utf8_text, int32_t) override {
     return static_cast<float>(ce::StrUtil::utf16Length(utf8_text.data(), utf8_text.size())) * 8.0F;
@@ -60,12 +60,16 @@ constexpr WrapSample kAccent{"e\xCC\x81", ce::WrapMode::WORD_BREAK};
 constexpr WrapSample kFamily{"\xF0\x9F\x91\xA8\xE2\x80\x8D\xF0\x9F\x91\xA9\xE2\x80\x8D\xF0\x9F\x91\xA7",
                              ce::WrapMode::WORD_BREAK};
 
-ce::TextPosition InsertAtWrapBoundary(EditHarness& h, const WrapSample& sample) {
-  h.editor.setWrapMode(sample.mode);
+std::size_t FirstWrapColumn(EditHarness& h, ce::WrapMode mode) {
+  h.editor.setWrapMode(mode);
   h.editor.buildRenderModel(h.model);
   REQUIRE(h.model.lines.size() >= 2);
   REQUIRE_FALSE(h.model.lines[1].runs.empty());
-  const auto boundary = h.model.lines[1].runs.front().column;
+  return h.model.lines[1].runs.front().column;
+}
+
+ce::TextPosition InsertAtWrapBoundary(EditHarness& h, const WrapSample& sample) {
+  const auto boundary = FirstWrapColumn(h, sample.mode);
   REQUIRE(boundary > 1);
 
   // Straddle the measured boundary so this also exercises different viewport widths and gutters.
@@ -94,6 +98,21 @@ void RequireWrappedCluster(const WrapSample& sample) {
   }
   CHECK(whole_rows == 1);
   CHECK(visible.find(sample.cluster) == start.column);
+}
+
+void CheckFirstWrappedRowFits(ce::EditorCore& editor, ce::VisualRunType expected = ce::VisualRunType::TEXT) {
+  ce::EditorRenderModel model;
+  editor.buildRenderModel(model);
+  REQUIRE_FALSE(editor.getScrollMetrics().can_scroll_x);
+  REQUIRE(model.lines.size() >= 2);
+  const auto& runs = model.lines.front().runs;
+  REQUIRE(std::any_of(runs.begin(), runs.end(), [&](const auto& run) { return run.type == expected; }));
+  REQUIRE_FALSE(model.lines[1].runs.empty());
+  const auto& last = runs.back();
+  REQUIRE(last.type == ce::VisualRunType::TEXT);
+  // Clipping the trailing text instead of wrapping it would leave a gap in the source columns.
+  REQUIRE(last.column + last.length == model.lines[1].runs.front().column);
+  CHECK(last.x + last.width <= model.viewport_size.width + 0.1F);
 }
 
 }  // namespace
@@ -142,6 +161,218 @@ TEST_CASE("Virtual wrap keeps extended graphemes on one row", "[core][wrap][unic
   }
   SECTION("family joined with ZWJ") {
     RequireWrappedCluster(kFamily);
+  }
+}
+
+TEST_CASE("Virtual wrap refreshes visible text after an equal-length edit, undo and redo",
+          "[core][wrap][unicode][long_line][undo]") {
+  EditHarness h(std::string(8192, 'x'));
+  const auto column = FirstWrapColumn(h, ce::WrapMode::CHAR_BREAK);
+  const auto height = h.editor.getScrollMetrics().content_height;
+  const auto check = [&](ce::U16Char expected) {
+    h.editor.buildRenderModel(h.model);
+    ce::U16String visible;
+    for (const auto& row : h.model.lines) {
+      for (const auto& run : row.runs) visible += run.text;
+    }
+    REQUIRE(visible.size() > column);
+    CHECK(visible[column] == expected);
+    CHECK(visible == h.doc->getLineSliceU16(0, 0, visible.size()));
+  };
+
+  REQUIRE(h.editor.replaceText({{0, column}, {0, column + 1}}, "\xE4\xB8\xAD").handled);
+  check(CHAR16('\u4E2D'));
+  REQUIRE(h.editor.undo().handled);
+  check('x');
+  CHECK(h.editor.getScrollMetrics().content_height == Catch::Approx(height));
+  REQUIRE(h.editor.redo().handled);
+  check(CHAR16('\u4E2D'));
+}
+
+TEST_CASE("Virtual wrap keeps hits and selection aligned across a row boundary",
+          "[core][wrap][long_line][interaction]") {
+  ce::TextStyleRegistry styles;
+  ce::TextLayout layout(std::make_shared<EditingTestMeasurer>(), styles);
+  layout.setViewport({640.0F, 160.0F});
+  layout.setWrapMode(ce::WrapMode::CHAR_BREAK);
+  layout.loadDocument(std::make_shared<ce::CoreDocument>(std::string(8192, 'x')));
+  const auto& rows = layout.layoutLine(0).visual_lines;
+  REQUIRE(rows.size() >= 2);
+  REQUIRE_FALSE(rows[0].runs.empty());
+  REQUIRE_FALSE(rows[1].runs.empty());
+  const auto cut = rows[1].runs.front().column;
+  REQUIRE(cut > 0);
+  const float left = layout.getLayoutMetrics().textAreaX();
+  const float right = left + rows[0].runs.back().x + rows[0].runs.back().width;
+  const float height = layout.getLineHeight();
+  const auto up = layout.hitTestPointer({right - 1.0F, height * 0.5F});
+  const auto down = layout.hitTestPointer({left + 1.0F, height * 1.5F});
+  CHECK(up.position == ce::TextPosition{0, cut});
+  CHECK(up.affinity == ce::CaretAffinity::UPSTREAM);
+  CHECK(down.position == ce::TextPosition{0, cut});
+  CHECK(down.affinity == ce::CaretAffinity::DOWNSTREAM);
+
+  ce::Vector<huxerui::Rect> rects;
+  layout.getColumnSelectionRects(0, cut - 1, cut + 1, height, rects);
+  REQUIRE(rects.size() == 2);
+  CHECK(rects[0].x == Catch::Approx(right - 8.0F));
+  CHECK(rects[0].y == Catch::Approx(0.0F));
+  CHECK(rects[0].width == Catch::Approx(8.0F));
+  CHECK(rects[1].x == Catch::Approx(left));
+  CHECK(rects[1].y == Catch::Approx(height));
+  CHECK(rects[1].width == Catch::Approx(8.0F));
+}
+
+// The hit is upstream, but the virtual row lookup currently draws the caret on the next row.
+TEST_CASE("Virtual wrap keeps the caret at the clicked end of a visual row",
+          "[core][wrap][long_line][affinity][!shouldfail]") {
+  EditHarness h(std::string(8192, 'x'));
+  // The vertical scrollbar would intercept the click near the right edge.
+  h.editor.setScrollbarConfig({.mode = ce::ScrollbarMode::NEVER});
+  const auto cut = FirstWrapColumn(h, ce::WrapMode::CHAR_BREAK);
+  REQUIRE_FALSE(h.model.lines.front().runs.empty());
+  const auto& last = h.model.lines.front().runs.back();
+  const float right = last.x + last.width;
+  ce::GestureEvent click;
+  click.points.push_back({right - 1.0F, h.model.cursor.height * 0.5F});
+  click.type = ce::EventType::MOUSE_DOWN;
+  h.editor.handleGestureEvent(click);
+  click.type = ce::EventType::MOUSE_UP;
+  h.editor.handleGestureEvent(click);
+  REQUIRE(h.editor.getCursorPosition() == ce::TextPosition{0, cut});
+  REQUIRE(h.editor.getCaretAffinity() == ce::CaretAffinity::UPSTREAM);
+  const auto rect = h.editor.getCursorScreenRect();
+  CHECK(rect.y == Catch::Approx(0.0F));
+  CHECK(rect.x == Catch::Approx(right));
+}
+
+TEST_CASE("Virtual wrap reveals an uncached grapheme on the first frame after gotoPosition",
+          "[core][wrap][long_line][unicode][navigation]") {
+  const auto sample = GENERATE(kSmile, kAccent, kFamily);
+  const auto row = GENERATE(64u, 448u);
+  const bool after = GENERATE(false, true);
+  CAPTURE(sample.cluster, row, after);
+
+  // Goto centers the logical line first. Put the target well outside that window in either direction.
+  const huxerui::Size viewport{636.0F, 160.0F};
+  EditHarness probe(std::string(8192, 'x') + sample.cluster, viewport);
+  const auto cols = FirstWrapColumn(probe, sample.mode);
+  const auto length = ce::StrUtil::utf16Length(sample.cluster);
+  REQUIRE(cols > length);
+  const auto start = row * cols - (length - 1);
+  EditHarness h(std::string(start, 'x') + sample.cluster + std::string((512 - row) * cols, 'x'), viewport);
+  h.editor.setWrapMode(sample.mode);
+  const ce::TextPosition target{0, after ? start + length : start};
+  REQUIRE(h.editor.gotoPosition(target.line, target.column).handled);
+  h.editor.buildRenderModel(h.model);
+
+  REQUIRE(h.editor.getCursorPosition() == target);
+  REQUIRE(h.model.cursor.text_position == target);
+  const auto& caret = h.model.cursor;
+  const float left = h.editor.getScrollMetrics().text_area_x;
+  CAPTURE(caret.position.y, caret.height);
+  CHECK(caret.position.x >= left - 0.1F);
+  CHECK(caret.position.x <= viewport.width + 0.1F);
+  CHECK(caret.position.y >= -0.1F);
+  CHECK(caret.position.y + caret.height <= viewport.height + 0.1F);
+}
+
+TEST_CASE("Virtual wrap keeps plain text inside the viewport", "[core][wrap][long_line][width]") {
+  EditHarness h(std::string(8192, 'x'), {636.0F, 160.0F});
+  h.editor.setWrapMode(ce::WrapMode::CHAR_BREAK);
+  CheckFirstWrappedRowFits(h.editor);
+}
+
+// Fixed-column wrapping does not account for extra pixel width. Keep each failure independent.
+TEST_CASE("Virtual wrap fits the text following a tab", "[core][wrap][long_line][width][!shouldfail]") {
+  EditHarness h("\t" + std::string(8192, 'x'), {636.0F, 160.0F});
+  h.editor.setWrapMode(ce::WrapMode::CHAR_BREAK);
+  h.editor.setTabSize(4);
+  CheckFirstWrappedRowFits(h.editor, ce::VisualRunType::TAB);
+}
+
+TEST_CASE("Virtual wrap fits the text following an inlay hint", "[core][wrap][long_line][width][!shouldfail]") {
+  EditHarness h(std::string(8192, 'x'), {636.0F, 160.0F});
+  h.editor.setWrapMode(ce::WrapMode::CHAR_BREAK);
+  REQUIRE(h.editor.setLineInlayHints(0, {ce::InlayHint::Text(8, "count:")}).handled);
+  CheckFirstWrappedRowFits(h.editor, ce::VisualRunType::INLAY_HINT);
+}
+
+TEST_CASE("Virtual wrap fits the text following an inline completion", "[core][wrap][long_line][width][!shouldfail]") {
+  EditHarness h(std::string(8192, 'x'), {636.0F, 160.0F});
+  h.editor.setWrapMode(ce::WrapMode::CHAR_BREAK);
+  REQUIRE(h.editor.setLinePhantomTexts(0, {{8, "value"}}).handled);
+  CheckFirstWrappedRowFits(h.editor, ce::VisualRunType::PHANTOM_TEXT);
+}
+
+TEST_CASE("Virtual wrap keeps double-width CJK text inside the viewport",
+          "[core][wrap][long_line][width][unicode][!shouldfail]") {
+  // Use a deterministic double-width glyph regardless of the installed fonts.
+  class CjkMeasurer final : public EditingTestMeasurer {
+    float measureWidth(std::string_view text, int32_t) override {
+      ce::U16String units;
+      ce::StrUtil::convertUTF8ToUTF16(text, units);
+      return 8.0F * (units.size() + std::count(units.begin(), units.end(), CHAR16('\u4E2D')));
+    }
+  };
+
+  std::string text;
+  for (int i = 0; i < 8192; ++i) text += "\xE4\xB8\xAD";
+  ce::EditorCore editor(std::make_shared<CjkMeasurer>(), ce::CoreOptions{});
+  editor.setViewport({636.0F, 160.0F});
+  editor.setWrapMode(ce::WrapMode::CHAR_BREAK);
+  editor.loadDocument(std::make_shared<ce::CoreDocument>(std::move(text)));
+  CheckFirstWrappedRowFits(editor);
+}
+
+// The minimum virtual row length can exceed the available width in a split editor.
+TEST_CASE("Virtual wrap fits the text area after resizing to a narrow split",
+          "[core][wrap][long_line][width][!shouldfail]") {
+  EditHarness h(std::string(8192, 'x'));
+  h.editor.setWrapMode(ce::WrapMode::WORD_BREAK);
+  h.editor.buildRenderModel(h.model);
+  const float left = h.editor.getScrollMetrics().text_area_x;
+  h.editor.setViewport({left + 24 * 8.0F, 160.0F});
+  CheckFirstWrappedRowFits(h.editor);
+}
+
+TEST_CASE("Virtual wrap keeps text and links aligned when scrolling in both directions",
+          "[core][wrap][unicode][long_line]") {
+  std::string text;
+  ce::Vector<ce::LinkSpan> links;
+  // Each link consists of a CJK character and a unique four-digit number.
+  constexpr uint32_t gap = 75;
+  constexpr uint32_t stride = gap + 5;
+  for (uint32_t i = 0; i < 256; ++i) {
+    text.append(gap, 'x');
+    text += "\xE4\xB8\xAD" + std::to_string(1000 + i);
+    links.push_back({i * stride + gap, 5, "https://example.com"});
+  }
+  EditHarness h(text, {640.0F, 160.0F});
+  h.editor.setWrapMode(ce::WrapMode::CHAR_BREAK);
+  REQUIRE(h.editor.setLineLinks(0, std::move(links)).handled);
+  const auto height = h.editor.getCursorScreenRect().height;
+  for (const auto row : {0, 20, 40, 20, 180, 160, 0}) {
+    CAPTURE(row);
+    h.editor.setScroll(0, row * height);
+    h.editor.buildRenderModel(h.model);
+    REQUIRE_FALSE(h.model.lines.empty());
+    REQUIRE_FALSE(h.model.lines.front().runs.empty());
+    auto column = h.model.lines.front().runs.front().column;
+    bool saw_link = false;
+    for (const auto& line : h.model.lines) {
+      for (const auto& run : line.runs) {
+        REQUIRE(run.column == column);
+        CHECK(run.text == h.doc->getLineSliceU16(0, column, run.length));
+        const auto offset = column % stride;
+        const bool linked = offset >= gap;
+        CHECK(offset + run.length <= (linked ? stride : gap));
+        CHECK(run.type == (linked ? ce::VisualRunType::LINK : ce::VisualRunType::TEXT));
+        saw_link |= linked;
+        column += run.length;
+      }
+    }
+    CHECK(saw_link);
   }
 }
 
