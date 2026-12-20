@@ -83,6 +83,8 @@ struct LspFileEdits {
 struct LspEditorOptions {
   /// Use the editor's semantic layer and standard theme styles. Syntax spans remain independent.
   bool semantic_highlighting = false;
+  /// Display text labels such as inferred types and parameter names on visible lines.
+  bool inlay_hints = false;
   /// Limit the fallback for servers that only support full semantic tokens. Zero disables that fallback.
   std::size_t max_full_semantic_bytes = 1024 * 1024;
 };

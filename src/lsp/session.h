@@ -98,6 +98,7 @@ struct DocumentRequest {
 
 Json SemanticTokenCapabilities();
 LineDecorations<StyleSpan> DecodeSemanticTokens(const DocumentSnapshot& snapshot, const Json& types, const Json& reply);
+LineDecorations<InlayHint> DecodeInlayHints(const DocumentSnapshot& snapshot, const Json& reply);
 
 Json Position(TextPosition pos);
 Json Range(TextRange range);

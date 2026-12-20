@@ -36,7 +36,8 @@ struct CppPane {
 
   Task<void> Start(Uri uri) {
     co_await client.StartAsync();
-    binding.emplace(client, editor);
+    binding.emplace(client, editor, ce::LspEditorOptions{
+        .semantic_highlighting = true, .inlay_hints = true});
     if (!binding->OpenDocument(uri, "cpp")) binding.reset();
   }
 
@@ -60,7 +61,9 @@ When a pane changes files, call `OpenDocument(new_uri, language_id)` on the curr
 
 ## Editor behavior
 
-Optional editor decorations are disabled by default. Pass `ce::LspEditorOptions{.semantic_highlighting = true}` as the third binding argument to enable the semantic layer. Keep syntax highlighting in its own layer. The provider maps the server's token legend to the current theme's standard `EditorStyle` IDs.
+Semantic highlighting and inlay hints are disabled by default. Enable either with `LspEditorOptions` as shown above. The binding owns the enabled decoration families while open. Keep syntax highlighting in its own layer. The semantic provider maps the server's token legend to the current theme's standard `EditorStyle` IDs.
+
+Inlay hints show text labels, including composite labels and padding. They affect layout without changing the text or undo history. The binding does not execute label commands or apply hint edits.
 
 Range requests cover the viewport and its overscan. The binding reuses the last window while it covers the viewport and the document version is unchanged. For servers that only support full semantic tokens, the binding caches one revision and limits requests to 1 MiB by default. Set `max_full_semantic_bytes` to zero to disable the fallback.
 

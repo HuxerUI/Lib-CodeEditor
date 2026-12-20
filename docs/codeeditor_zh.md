@@ -16,6 +16,8 @@ Controller 和文档句柄在 UI 线程使用。行列从 0 开始，列和平�
 
 在 `LspEditorBinding` 的第三个参数中设置 `LspEditorOptions{.semantic_highlighting = true}` 可启用语义高亮。它使用独立的语义层，沿用主题的 `EditorStyle` 样式。优先按可视区域和预加载范围请求，服务器仅支持全文时按版本缓存结果。全文回退默认限 1 MiB，将 `max_full_semantic_bytes` 设为 0 可禁用回退。
 
+设置 `LspEditorOptions::inlay_hints` 可显示参数名和推断类型等行内文本。组合标签按服务器给出的顺序显示，不改变文档或撤销记录。语义高亮和内联提示默认都关闭。启用后，对应装饰由绑定维护，关闭文档时清除。
+
 ## 挂载和文档
 
 在 composition 中调用 `UseCodeEditor()` 创建稳定句柄，并传给 `CodeEditor(controller, options)`。Controller 和它的副本共享一次绑定。从首次 `DocumentLoaded` 事件起可以发送命令。首次事件前和卸载后，写入返回 `false`，查询返回空值。再次挂载时创建新的 Controller。

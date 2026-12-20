@@ -40,6 +40,9 @@ if mode == "disconnect":
 sync = 1 if mode == "full" else 2
 capabilities = {"positionEncoding": "utf-8" if mode == "encoding" else "utf-16",
                 "textDocumentSync": sync if sync == 1 else {"openClose": True, "change": sync}}
+if mode == "hints":
+    assert "inlayHint" in init["params"]["capabilities"]["textDocument"]
+    capabilities["inlayHintProvider"] = {"resolveProvider": True}
 if mode.startswith("tokens-"):
     semantic = init["params"]["capabilities"]["textDocument"]["semanticTokens"]
     assert "keyword" in semantic["tokenTypes"] and semantic["formats"] == ["relative"]
@@ -104,6 +107,15 @@ while True:
             line = 0
         send(id=message["id"], result={"data": [line, 0, 3, 0, 0]})
         publish(uri, version, f"tokens {token_requests}")
+    if method == "textDocument/inlayHint":
+        version, text = documents[uri]
+        assert params["range"] == {"start": origin, "end": {"line": 0, "character": len(text)}}
+        hints = [{"position": {"line": 0, "character": 5},
+                  "label": [{"value": "arg"}, {"value": ":"}], "paddingRight": True}]
+        if text.endswith(";"):
+            hints = []
+        send(id=message["id"], result=hints)
+        publish(uri, version, "hints " + text)
     if method == "textDocument/didSave":
         assert mode in ("save-uri", "save-text")
         assert file == {"uri": uri}

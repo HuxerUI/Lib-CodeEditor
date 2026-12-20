@@ -127,6 +127,23 @@ TEST_CASE("Semantic tokens use the server legend and document-relative UTF-16 of
   CHECK_THROWS_AS(DecodeSemanticTokens(document, types, {{"data", {0, -1, 1, 0, 0}}}), std::runtime_error);
 }
 
+TEST_CASE("Inlay hints preserve same-column order, composite labels and padding", "[lsp][inlay]") {
+  using ce::detail::Json;
+  const auto document = ce::Document("\xF0\x9F\x99\x82x\r\n").CreateSnapshot();
+  const auto at = ce::detail::Position({0, 2});
+  const Json hints = {
+      {{"position", at}, {"label", {{{"value", ":"}}, {{"value", "int"}}}}, {"paddingLeft", true}},
+      {{"position", ce::detail::Position({0, 0})}, {"label", "first"}, {"paddingRight", true}},
+      {{"position", at}, {"label", "second"}},
+      {{"position", ce::detail::Position({0, 4})}, {"label", "past end"}},
+      {{"position", ce::detail::Position({2, 0})}, {"label", "missing line"}}};
+  const auto lines = ce::detail::DecodeInlayHints(document, hints);
+  REQUIRE(lines.size() == 1);
+  CHECK(lines.at(0) == std::vector<ce::InlayHint>{ce::InlayHint::Text(0, "first "),
+        ce::InlayHint::Text(2, " :int"), ce::InlayHint::Text(2, "second")});
+  CHECK(ce::detail::DecodeInlayHints(document, nullptr).empty());
+}
+
 TEST_CASE("A failed language server launch leaves the client stopped", "[lsp]") {
   Run([]() -> Task<void> {
     ce::LspClient client({.executable = "nonexistent-codeeditor-test-server-4ec1d"});
@@ -236,6 +253,36 @@ TEST_CASE("Semantic requests follow viewport coverage and edit versions", "[lsp]
       co_await view.ExpectDiagnostic("tokens 3");
     }
     CHECK(binding.IsOpen());
+    co_await client.StopAsync();
+  }, &view);
+}
+
+TEST_CASE("Inlay hints move layout without changing text and clear on empty results or close", "[lsp][inlay]") {
+  Editor view;
+  Run([&]() -> Task<void> {
+    ce::LspClient client({.executable = CODEEDITOR_PYTHON, .arguments = {CODEEDITOR_LSP_SERVER, "hints"}});
+    co_await client.StartAsync();
+    REQUIRE(view.controller.LoadDocument(ce::Document("func(x)")));
+    const auto position = [&] { return view.controller.GetPositionRect({0, 6}).value().x; };
+    const auto before = position();
+    auto& binding = view.binding.emplace(client, view.controller, ce::LspEditorOptions{.inlay_hints = true});
+    REQUIRE(binding.OpenDocument(Uri("file:///hints.cpp"), "cpp"));
+    co_await view.ExpectDiagnostic("hints func(x)");
+    for (int i = 0; i < 500 && position() <= before; ++i) co_await Delay(5ms);
+    REQUIRE(position() > before);
+    CHECK(view.controller.GetDocument()->GetText() == "func(x)");
+    CHECK_FALSE(view.controller.CanUndo());
+    REQUIRE(view.controller.InsertTextAt({0, 7}, ";"));
+    co_await view.ExpectDiagnostic("hints func(x);");
+    for (int i = 0; i < 500 && position() > before; ++i) co_await Delay(5ms);
+    CHECK(position() == Catch::Approx(before));
+    REQUIRE(view.controller.Undo());
+    co_await view.ExpectDiagnostic("hints func(x)");
+    for (int i = 0; i < 500 && position() <= before; ++i) co_await Delay(5ms);
+    REQUIRE(position() > before);
+    binding.CloseDocument();
+    CHECK(position() == Catch::Approx(before));
+    CHECK(view.controller.GetDocument()->GetText() == "func(x)");
     co_await client.StopAsync();
   }, &view);
 }
@@ -474,7 +521,7 @@ TEST_CASE("clangd diagnoses and resolves symbols in an unsaved buffer", "[lsp][c
     co_await client.StartAsync();
     REQUIRE(view.controller.LoadDocument(ce::Document("int x = missing_symbol;\nint foo = 1;\nint bar = foo;\n")));
     const auto uri = File((std::filesystem::temp_directory_path() / "codeeditor_lsp_test.cpp").u8string()).ToUri();
-    view.binding.emplace(client, view.controller, ce::LspEditorOptions{.semantic_highlighting = true});
+    view.binding.emplace(client, view.controller, ce::LspEditorOptions{.semantic_highlighting = true, .inlay_hints = true});
     REQUIRE(view.binding->OpenDocument(uri, "cpp"));
     for (int i = 0; i < 1000 && view.binding->GetDiagnostics().empty(); ++i) co_await Delay(5ms);
     CAPTURE(uri.ToString(), client.IsRunning());

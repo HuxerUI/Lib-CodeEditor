@@ -32,12 +32,14 @@ TextRange LineRange(const DocumentSnapshot& document, IntRange lines) {
   return {{static_cast<std::size_t>(lines.start), 0}, {last, document.GetLineColumns(last)}};
 }
 
-class SemanticTokens final : public DecorationProvider {
+// Independent provider instances let the editor cancel both tasks on a viewport
+// change without making one family wait for the other family's response.
+class ViewportDecorations final : public DecorationProvider {
  public:
-  SemanticTokens(std::weak_ptr<LspDocument> doc, bool full, Json types)
-      : document_(std::move(doc)), full_(full), types_(std::move(types)) {}
+  ViewportDecorations(std::weak_ptr<LspDocument> doc, DecorationType type, bool full = false, Json types = {})
+      : document_(std::move(doc)), type_(type), full_(full), types_(std::move(types)) {}
 
-  std::set<DecorationType> GetCapabilities() const override { return {DecorationType::SemanticHighlight}; }
+  std::set<DecorationType> GetCapabilities() const override { return {type_}; }
 
   Task<void> ProvideDecorations(DecorationContext context, DecorationReceiver receiver) override {
     const auto doc = document_.lock();
@@ -59,31 +61,42 @@ class SemanticTokens final : public DecorationProvider {
       }
       Json params = Json::object();
       if (!full_) params["range"] = Range(LineRange(context.document, lines));
-      auto reply = co_await request.Send("semanticTokensProvider",
-          full_ ? "textDocument/semanticTokens/full" : "textDocument/semanticTokens/range", std::move(params));
-      if (!request.Current() || receiver.IsCancelled()) co_return;
-      auto spans = co_await RunWorker(DecodeSemanticTokens, context.document, types_, std::move(reply));
+      if (type_ == DecorationType::InlayHint) {
+        auto reply = co_await request.Send("inlayHintProvider", "textDocument/inlayHint", std::move(params));
+        if (!request.Current() || receiver.IsCancelled()) co_return;
+        hints_ = co_await RunWorker(DecodeInlayHints, context.document, std::move(reply));
+      } else {
+        auto reply = co_await request.Send("semanticTokensProvider",
+            full_ ? "textDocument/semanticTokens/full" : "textDocument/semanticTokens/range", std::move(params));
+        if (!request.Current() || receiver.IsCancelled()) co_return;
+        spans_ = co_await RunWorker(DecodeSemanticTokens, context.document, types_, std::move(reply));
+      }
       if (!request.Current() || receiver.IsCancelled()) co_return;
       version_ = request.version;
       covered_ = full_ ? IntRange{0, INT32_MAX} : lines;
-      spans_ = std::move(spans);
     }
 
     // Cache the requested window including overscan. Replace only visible lines,
-    // including lines which have lost all tokens since the preceding revision.
+    // including lines which have lost all decorations since the preceding revision.
     DecorationResult result;
-    result.semantic_spans.mode = ApplyMode::ReplaceRange;
-    result.semantic_spans.values.insert(spans_.lower_bound(visible.start), spans_.upper_bound(visible.end));
+    auto copy_visible = [visible](auto& update, const auto& cache) {
+      update.mode = ApplyMode::ReplaceRange;
+      update.values.insert(cache.lower_bound(visible.start), cache.upper_bound(visible.end));
+    };
+    if (type_ == DecorationType::InlayHint) copy_visible(result.inlay_hints, hints_);
+    else copy_visible(result.semantic_spans, spans_);
     receiver.Accept(std::move(result));
   }
 
  private:
   std::weak_ptr<LspDocument> document_;
+  DecorationType type_;
   bool full_;
   Json types_;
   int version_ = 0;
   IntRange covered_;
   LineDecorations<StyleSpan> spans_;
+  LineDecorations<InlayHint> hints_;
 };
 
 std::shared_ptr<DecorationProvider> CreateSemanticProvider(LspDocument& doc) {
@@ -95,7 +108,7 @@ std::shared_ptr<DecorationProvider> CreateSemanticProvider(LspDocument& doc) {
   if (legend == provider.end()) return {};
   const auto types = legend->find("tokenTypes");
   if (types == legend->end() || !types->is_array()) return {};
-  return std::make_shared<SemanticTokens>(doc.weak_from_this(), !range, *types);
+  return std::make_shared<ViewportDecorations>(doc.weak_from_this(), DecorationType::SemanticHighlight, !range, *types);
 }
 
 }  // namespace
@@ -150,8 +163,35 @@ LineDecorations<StyleSpan> DecodeSemanticTokens(const DocumentSnapshot& snapshot
   return spans;
 }
 
+LineDecorations<InlayHint> DecodeInlayHints(const DocumentSnapshot& snapshot, const Json& reply) {
+  LineDecorations<InlayHint> hints;
+  for (const auto& hint : reply) {
+    const auto position = ReadPosition(hint.at("position"));
+    if (position.line >= snapshot.GetLineCount() || position.column > snapshot.GetLineColumns(position.line)) continue;
+    const auto& label = hint.at("label");
+    std::string text;
+    if (label.is_array()) {
+      for (const auto& part : label) text += part.at("value").get_ref<const std::string&>();
+    } else {
+      text = label.get<std::string>();
+    }
+    if (text.empty()) continue;
+    if (hint.value("paddingLeft", false)) text.insert(text.begin(), ' ');
+    if (hint.value("paddingRight", false)) text += ' ';
+    hints[position.line].push_back(InlayHint::Text(static_cast<std::uint32_t>(position.column), std::move(text)));
+  }
+  for (auto& [line, items] : hints) {
+    // Hints at the same position must retain the order chosen by the server.
+    std::ranges::stable_sort(items, {}, &InlayHint::column);
+  }
+  return hints;
+}
+
 void LspDocument::InstallDecorations() {
   if (auto provider = CreateSemanticProvider(*this)) decorations.push_back(std::move(provider));
+  if (options.inlay_hints && session->Supports("inlayHintProvider")) {
+    decorations.push_back(std::make_shared<ViewportDecorations>(weak_from_this(), DecorationType::InlayHint));
+  }
   for (const auto& provider : decorations) editor.AddDecorationProvider(provider);
 }
 
