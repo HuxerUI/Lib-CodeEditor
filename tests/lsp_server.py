@@ -59,6 +59,9 @@ if mode.startswith("save-"):
     capabilities["textDocumentSync"]["save"] = {
         "save-uri": True, "save-text": {"includeText": True}, "save-off": False
     }[mode]
+if mode == "highlights":
+    assert "documentHighlight" in init["params"]["capabilities"]["textDocument"]
+    capabilities["documentHighlightProvider"] = True
 if mode == "features":
     assert init["params"]["capabilities"]["textDocument"]["completion"]["completionItem"]["snippetSupport"]
     capabilities.update(completionProvider={"triggerCharacters": ["."]}, hoverProvider=True,
@@ -71,6 +74,7 @@ documents = {}
 saved = []
 token_requests = 0
 hint_requests = 0
+highlight_requests = 0
 origin = {"line": 0, "character": 0}
 first = {"start": origin, "end": {"line": 0, "character": 1}}
 while True:
@@ -169,6 +173,19 @@ while True:
         assert params["id"] == request_id
         send(id=request_id, result={"contents": "too late"})
         publish(name, documents[name][0], "cancelled")
+    if method == "textDocument/documentHighlight":
+        highlight_requests += 1
+        at = params["position"]
+        version, text = documents[uri]
+        if at["character"] == 1:
+            pending = message["id"], uri
+            publish(uri, version, "pending")
+            continue
+        results = [{"range": first, "kind": 3},
+                   {"range": {"start": {"line": 0, "character": 3}, "end": {"line": 1, "character": 1}}, "kind": 2},
+                   {"range": {"start": {"line": 1, "character": 2}, "end": {"line": 1, "character": 3}}}]
+        send(id=message["id"], result=results if at["character"] else None)
+        publish(uri, version, f"highlights {highlight_requests} at {at['character']}")
     if method == "textDocument/definition":
         send(id=message["id"], result=[{"targetUri": "file:///header.h", "targetRange": first,
                                         "targetSelectionRange": {"start": origin, "end": origin}}])

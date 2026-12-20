@@ -50,6 +50,7 @@ Task<void> LspSession::Start() {
       {"synchronization", {{"didSave", true}}},
       {"semanticTokens", SemanticTokenCapabilities()},
       {"inlayHint", Json::object()},
+      {"documentHighlight", Json::object()},
       {"publishDiagnostics", {{"versionSupport", true}}},
       {"completion", {{"contextSupport", true}, {"completionItem", {{"snippetSupport", true}}}}},
       {"hover", {{"contentFormat", {"plaintext", "markdown"}}}},

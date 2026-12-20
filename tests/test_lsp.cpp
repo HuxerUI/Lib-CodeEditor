@@ -317,6 +317,51 @@ TEST_CASE("Server refresh invalidates only the requested family without editing 
   }, &view);
 }
 
+TEST_CASE("Occurrences split UTF-16 ranges at line endings and preserve read and write roles", "[lsp][highlight]") {
+  Editor view;
+  Run([&]() -> Task<void> {
+    ce::LspClient client({.executable = CODEEDITOR_PYTHON, .arguments = {CODEEDITOR_LSP_SERVER, "highlights"}});
+    co_await client.StartAsync();
+    REQUIRE(view.controller.LoadDocument(ce::Document("a\xF0\x9F\x99\x82z\r\nx y")));
+    auto& binding = view.binding.emplace(client, view.controller);
+    REQUIRE(binding.OpenDocument(Uri("file:///symbols.cpp"), "cpp"));
+    auto lines = co_await binding.DocumentHighlightsAsync({0, 3});
+    using Kind = ce::DocumentHighlightKind;
+    REQUIRE(lines.size() == 2);
+    CHECK(lines.at(0) == std::vector<ce::DocumentHighlight>{{0, 1, Kind::WRITE}, {3, 1, Kind::READ}});
+    CHECK(lines.at(1) == std::vector<ce::DocumentHighlight>{{0, 1, Kind::READ}, {2, 1, Kind::TEXT}});
+    auto empty = co_await binding.DocumentHighlightsAsync({0, 0});
+    CHECK(empty.empty());
+    CHECK(view.controller.GetCursorPosition() == ce::TextPosition{0, 0});
+    co_await client.StopAsync();
+  }, &view);
+}
+
+TEST_CASE("Automatic highlights cancel obsolete requests and reuse results for the same caret", "[lsp][highlight]") {
+  Editor view;
+  Run([&]() -> Task<void> {
+    ce::LspClient client({.executable = CODEEDITOR_PYTHON, .arguments = {CODEEDITOR_LSP_SERVER, "highlights"}});
+    co_await client.StartAsync();
+    REQUIRE(view.controller.LoadDocument(ce::Document("abcd\nx y")));
+    auto& binding = view.binding.emplace(client, view.controller, ce::LspEditorOptions{.document_highlights = true});
+    REQUIRE(binding.OpenDocument(Uri("file:///symbols.cpp"), "cpp"));
+    REQUIRE(view.controller.SetCursorPosition({0, 1}));
+    co_await view.ExpectDiagnostic("pending");
+    REQUIRE(view.controller.SetCursorPosition({0, 2}));
+    REQUIRE(view.controller.SetCursorPosition({0, 3}));
+    co_await view.ExpectDiagnostic("highlights 2 at 3");
+    co_await Delay(40ms);
+    REQUIRE(view.controller.RequestDecorationRefresh());
+    co_await Delay(200ms);
+    REQUIRE(view.controller.SetCursorPosition({0, 0}));
+    co_await view.ExpectDiagnostic("highlights 3 at 0");
+    REQUIRE(view.controller.InsertText("q"));
+    REQUIRE(view.controller.SetCursorPosition({0, 0}));
+    co_await view.ExpectDiagnostic("highlights 4 at 0");
+    co_await client.StopAsync();
+  }, &view);
+}
+
 TEST_CASE("An oversized document stays editable without language services", "[lsp][sync]") {
   Editor view;
   Run([&]() -> Task<void> {
@@ -560,6 +605,10 @@ TEST_CASE("clangd diagnoses and resolves symbols in an unsaved buffer", "[lsp][c
       return item.range.start == ce::TextPosition{0, 8} && item.message.find("missing_symbol") != std::string::npos;
     }));
     auto definitions = co_await view.binding->DefinitionAsync({2, 11});
+    auto highlights = co_await view.binding->DocumentHighlightsAsync({2, 11});
+    REQUIRE(highlights.contains(1));
+    REQUIRE(highlights.contains(2));
+    CHECK(highlights.at(2).front().column == 10);
     REQUIRE(definitions.size() == 1);
     CHECK(definitions.front().range == ce::TextRange{{1, 4}, {1, 7}});
     auto hover = co_await view.binding->HoverAsync({2, 11});

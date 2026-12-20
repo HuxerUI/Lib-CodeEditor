@@ -37,7 +37,7 @@ struct CppPane {
   Task<void> Start(Uri uri) {
     co_await client.StartAsync();
     binding.emplace(client, editor, ce::LspEditorOptions{
-        .semantic_highlighting = true, .inlay_hints = true});
+        .semantic_highlighting = true, .inlay_hints = true, .document_highlights = true});
     if (!binding->OpenDocument(uri, "cpp")) binding.reset();
   }
 
@@ -75,6 +75,7 @@ For servers that only support full semantic tokens, the binding caches one revis
 | Diagnostics | The binding owns the editor's diagnostic decorations while open. Read messages from `GetDiagnostics()`. Each publication replaces the previous one. |
 | Completion | The binding installs a provider if the server supports it. Use server trigger characters or `editor.TriggerCompletion()`. The editor handles snippets, additional edits and undo. |
 | Hover | Await `HoverAsync(position)` and display the returned text. Markdown remains source text. |
+| Document highlights | Enable `document_highlights` to highlight reads, writes and other occurrences after the caret settles for 150 ms. Use `DocumentHighlightsAsync(position)` for a query without changing decorations. |
 | Navigation | Await `DefinitionAsync(position)` or `ReferencesAsync(position, include_declaration)`. The host chooses a location, opens its URI and moves the caret. |
 | Formatting | Await `FormatAsync(tab_size, insert_spaces)` to apply the current result as one undoable edit. |
 | Rename | Await `RenameAsync(position, new_name)` to preview changes. Check each supplied version against the corresponding binding's `GetVersion()` in the same session. Review unversioned files and apply approved changes in the host. File operations are unsupported. |

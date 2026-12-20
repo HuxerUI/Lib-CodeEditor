@@ -32,6 +32,12 @@ TextRange LineRange(const DocumentSnapshot& document, IntRange lines) {
   return {{static_cast<std::size_t>(lines.start), 0}, {last, document.GetLineColumns(last)}};
 }
 
+template <typename T>
+void CopyVisible(DecorationUpdate<LineDecorations<T>>& update, const LineDecorations<T>& cache, IntRange visible) {
+  update.mode = ApplyMode::ReplaceRange;
+  update.values.insert(cache.lower_bound(visible.start), cache.upper_bound(visible.end));
+}
+
 }  // namespace
 
 // Independent provider instances let the editor cancel both tasks on a viewport
@@ -87,12 +93,8 @@ class ViewportDecorations final : public DecorationProvider {
     // Cache the requested window including overscan. Replace only visible lines,
     // including lines which have lost all decorations since the preceding revision.
     DecorationResult result;
-    auto copy_visible = [visible](auto& update, const auto& cache) {
-      update.mode = ApplyMode::ReplaceRange;
-      update.values.insert(cache.lower_bound(visible.start), cache.upper_bound(visible.end));
-    };
-    if (type_ == DecorationType::InlayHint) copy_visible(result.inlay_hints, hints_);
-    else copy_visible(result.semantic_spans, spans_);
+    if (type_ == DecorationType::InlayHint) CopyVisible(result.inlay_hints, hints_, visible);
+    else CopyVisible(result.semantic_spans, spans_, visible);
     receiver.Accept(std::move(result));
   }
 
@@ -120,6 +122,74 @@ std::shared_ptr<ViewportDecorations> CreateSemanticProvider(LspDocument& doc) {
   if (types == legend->end() || !types->is_array()) return {};
   return std::make_shared<ViewportDecorations>(doc.weak_from_this(), DecorationType::SemanticHighlight, !range, *types);
 }
+
+LineDecorations<DocumentHighlight> DecodeHighlights(const DocumentSnapshot& document, const Json& reply) {
+  LineDecorations<DocumentHighlight> highlights;
+  for (const auto& entry : reply) {
+    const auto range = ReadRange(entry.at("range"));
+    if (range.end.line >= document.GetLineCount()) continue;
+    const auto value = entry.value("kind", 1);
+    const auto kind = value == 2 ? DocumentHighlightKind::READ :
+                      value == 3 ? DocumentHighlightKind::WRITE : DocumentHighlightKind::TEXT;
+    for (auto line = range.start.line; line <= range.end.line; ++line) {
+      const auto width = document.GetLineColumns(line);
+      const auto start = line == range.start.line ? range.start.column : 0;
+      const auto end = line == range.end.line ? std::min(width, range.end.column) : width;
+      if (end > start) highlights[line].push_back({static_cast<std::uint32_t>(start),
+                                                  static_cast<std::uint32_t>(end - start), kind});
+    }
+  }
+  return highlights;
+}
+
+Task<LineDecorations<DocumentHighlight>> Highlights(DocumentRequest request, TextPosition position) {
+  Json params = {{"position", Position(position)}};
+  auto reply = co_await request.Send("documentHighlightProvider", "textDocument/documentHighlight", std::move(params));
+  if (!request.Current() || reply.empty()) co_return LineDecorations<DocumentHighlight>{};
+  auto result = co_await RunWorker(DecodeHighlights, request.doc->active->CreateSnapshot(), std::move(reply));
+  if (!request.Current()) co_return LineDecorations<DocumentHighlight>{};
+  co_return result;
+}
+
+class OccurrenceProvider final : public DecorationProvider {
+ public:
+  explicit OccurrenceProvider(std::weak_ptr<LspDocument> doc) : document_(std::move(doc)) {}
+
+  std::set<DecorationType> GetCapabilities() const override { return {DecorationType::DocumentHighlight}; }
+
+  Task<void> ProvideDecorations(DecorationContext context, DecorationReceiver receiver) override {
+    auto doc = document_.lock();
+    if (!doc || !doc->Current() || receiver.IsCancelled()) co_return;
+    const auto caret = context.cursor_position;
+    DocumentRequest request{doc};
+    if (version_ != request.version || caret != caret_) {
+      // Edits already clear this family in the core. A caret move also retires
+      // the old symbol while the new request waits for typing to settle.
+      if (version_ == request.version && !highlights_.empty()) {
+        DecorationResult clear;
+        clear.document_highlights.mode = ApplyMode::ReplaceAll;
+        receiver.Accept(std::move(clear));
+      }
+      if (!context.viewport_settled) co_return;
+      co_await Delay(std::chrono::milliseconds(150));
+      if (receiver.IsCancelled() || !request.Current() || doc->editor.GetCursorPosition() != caret) co_return;
+      auto highlights = co_await Highlights(request, caret);
+      if (receiver.IsCancelled() || !request.Current() || doc->editor.GetCursorPosition() != caret) co_return;
+      version_ = request.version;
+      caret_ = caret;
+      highlights_ = std::move(highlights);
+    }
+    DecorationResult result;
+    CopyVisible(result.document_highlights, highlights_, context.visible_line_range);
+    receiver.Accept(std::move(result));
+  }
+
+ private:
+  std::weak_ptr<LspDocument> document_;
+  int version_ = 0;
+  TextPosition caret_;
+  LineDecorations<DocumentHighlight> highlights_;
+};
 
 }  // namespace
 
@@ -203,6 +273,10 @@ void LspDocument::InstallDecorations() {
     decorations.push_back(std::make_shared<ViewportDecorations>(weak_from_this(), DecorationType::InlayHint));
   }
   for (const auto& provider : decorations) editor.AddDecorationProvider(provider);
+  if (options.document_highlights && session->Supports("documentHighlightProvider")) {
+    occurrences = std::make_shared<OccurrenceProvider>(weak_from_this());
+    editor.AddDecorationProvider(occurrences);
+  }
 }
 
 void LspDocument::RefreshDecorations(DecorationType type) {
@@ -214,8 +288,18 @@ void LspDocument::RefreshDecorations(DecorationType type) {
 }
 
 void LspDocument::RemoveDecorations() {
+  if (occurrences) editor.RemoveDecorationProvider(occurrences);
+  occurrences.reset();
   for (const auto& provider : decorations) editor.RemoveDecorationProvider(provider);
   decorations.clear();
 }
 
 }  // namespace huxerui::codeeditor::detail
+
+namespace huxerui::codeeditor {
+
+Task<LineDecorations<DocumentHighlight>> LspEditorBinding::DocumentHighlightsAsync(TextPosition position) const {
+  return detail::Highlights({document_}, position);
+}
+
+}  // namespace huxerui::codeeditor

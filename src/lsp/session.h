@@ -82,6 +82,7 @@ class LspDocument final : public CompletionProvider, public std::enable_shared_f
   EditorController editor;
   LspEditorOptions options;
   std::vector<std::shared_ptr<ViewportDecorations>> decorations;
+  std::shared_ptr<DecorationProvider> occurrences;
   std::optional<Document> active;
   std::string uri;
   int version = 0;

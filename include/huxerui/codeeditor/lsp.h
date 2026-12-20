@@ -87,6 +87,8 @@ struct LspEditorOptions {
   bool inlay_hints = false;
   /// Limit the fallback for servers that only support full semantic tokens. Zero disables that fallback.
   std::size_t max_full_semantic_bytes = 1024 * 1024;
+  /// Automatically highlight reads, writes and other occurrences at the settled caret.
+  bool document_highlights = false;
 };
 
 /// @brief Binds one mounted editor to an initialized client session on the application thread.
@@ -125,6 +127,9 @@ class LspEditorBinding {
 
   /// Returns the hover text for presentation by the host. Markdown is preserved as source.
   Task<std::string> HoverAsync(TextPosition position) const;
+
+  /// Queries occurrences without changing the editor. Also available when automatic highlighting is off.
+  Task<LineDecorations<DocumentHighlight>> DocumentHighlightsAsync(TextPosition position) const;
 
   /// Returns possible definitions without changing the selection or opening files.
   Task<std::vector<LspLocation>> DefinitionAsync(TextPosition position) const;
