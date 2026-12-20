@@ -61,7 +61,9 @@ Task<void> LspSession::Start() {
       {"codeAction", {{"codeActionLiteralSupport", {{"codeActionKind", {{"valueSet", std::move(action_kinds)}}}}},
                       {"isPreferredSupport", true}, {"disabledSupport", true}, {"dataSupport", true},
                       {"resolveSupport", {{"properties", {"edit"}}}}}},
-      {"completion", {{"contextSupport", true}, {"completionItem", {{"snippetSupport", true}}}}},
+      {"completion", {{"contextSupport", true}, {"completionItem", {
+                          {"snippetSupport", true}, {"documentationFormat", {"plaintext", "markdown"}},
+                          {"resolveSupport", {{"properties", {"detail", "documentation", "additionalTextEdits"}}}}}}}},
       {"signatureHelp", {{"contextSupport", true},
                          {"signatureInformation", {{"documentationFormat", {"plaintext", "markdown"}},
                                                    {"parameterInformation", {{"labelOffsetSupport", true}}},

@@ -78,6 +78,10 @@ if mode == "outline":
 if mode == "folds":
     assert init["params"]["capabilities"]["textDocument"]["foldingRange"]["lineFoldingOnly"]
     capabilities["foldingRangeProvider"] = True
+if mode == "resolve":
+    props = init["params"]["capabilities"]["textDocument"]["completion"]["completionItem"]["resolveSupport"]
+    assert set(props["properties"]) == {"detail", "documentation", "additionalTextEdits"}
+    capabilities.update(completionProvider={"resolveProvider": True}, hoverProvider=True)
 if mode == "features":
     assert init["params"]["capabilities"]["textDocument"]["completion"]["completionItem"]["snippetSupport"]
     capabilities.update(completionProvider={"triggerCharacters": ["."]}, hoverProvider=True,
@@ -168,7 +172,10 @@ while True:
     if method == "textDocument/completion":
         text = documents[uri][1]
         context = params["context"]
-        if text == "obj.":
+        if mode == "resolve":
+            candidates = [{"label": "print", "data": [1]}, {"label": "prompt", "data": {"key": 2}}]
+            send(id=message["id"], result=candidates)
+        elif text == "obj.":
             assert context == {"triggerKind": 2, "triggerCharacter": "."}
             assert params["position"] == {"line": 0, "character": 4}
             invalid = {"label": "bad", "textEdit": {"range": first, "newText": "wrong"}}
@@ -179,6 +186,8 @@ while True:
                     "additionalTextEdits": [{"range": {"start": origin, "end": origin}, "newText": "import\n"}]}
             send(id=message["id"], result={"isIncomplete": True, "items": [item]})
     if method == "textDocument/hover":
+        if mode == "resolve":
+            send(id=pending[0], result=item)
         if mode == "refresh":
             family = "inlayHint" if params["position"]["character"] == 1 else "semanticTokens"
             send(id=family, method=f"workspace/{family}/refresh")
@@ -270,6 +279,16 @@ while True:
                    {"startLine": 1, "endLine": 2}, {"startLine": 4, "endLine": 8},
                    {"startLine": 5, "endLine": 5}]
         send(id=message["id"], result=None if documents[uri][1].startswith("clear") else regions)
+    if method == "completionItem/resolve":
+        assert params == candidates.pop(0)
+        item = dict(params, detail="function", documentation={"kind": "markdown", "value": "**docs**"},
+                    insertText="unexpected",
+                    additionalTextEdits=[{"range": {"start": origin, "end": origin}, "newText": "import\n"}])
+        if params["label"] == "print":
+            send(id=message["id"], result=item)
+        else:
+            pending = message["id"], "file:///test.cpp"
+            publish(pending[1], documents[pending[1]][0], "pending")
     if method == "textDocument/definition":
         send(id=message["id"], result=[{"targetUri": "file:///header.h", "targetRange": first,
                                         "targetSelectionRange": {"start": origin, "end": origin}}])

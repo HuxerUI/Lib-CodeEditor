@@ -234,6 +234,49 @@ TEST_CASE("Unsupported folding leaves application folds alone", "[lsp][folds]") 
   });
 }
 
+TEST_CASE("Only selected completions resolve and pending acceptance can be dismissed", "[lsp][completion][resolve]") {
+  const bool cancel = GENERATE(false, true);
+  std::optional<ce::CompletionItem> shown;
+  Editor view;
+  Run([&]() -> Task<void> {
+    ce::LspClient client({.executable = CODEEDITOR_PYTHON, .arguments = {CODEEDITOR_LSP_SERVER, "resolve"}});
+    co_await client.StartAsync();
+    REQUIRE(view.controller.LoadDocument(ce::Document("header\npr")));
+    view.binding.emplace(client, view.controller);
+    REQUIRE(view.binding->OpenDocument(Uri("file:///test.cpp"), "cpp"));
+    REQUIRE(view.controller.SetCompletionItemRenderer([&](const ce::CompletionItem& item, bool selected) -> View {
+      if (selected) shown = item;
+      return Text(item.label);
+    }));
+    view.input = [&](testing::UiTest& ui) {
+      ui.TapAt({80, 12});
+      REQUIRE(view.controller.SetCursorPosition({1, 2}));
+      REQUIRE(view.controller.TriggerCompletion());
+    };
+    for (int i = 0; i < 500 && (!shown || shown->resolve); ++i) co_await Delay(5ms);
+    REQUIRE(shown);
+    CHECK(shown->label == "print");
+    CHECK(shown->detail == "function");
+    CHECK(shown->documentation == "**docs**");
+    view.input = [](testing::UiTest& ui) { ui.PressKey(Key::ArrowDown); };
+    co_await view.ExpectDiagnostic("pending");
+    view.input = [](testing::UiTest& ui) { ui.PressKey(Key::Enter); };
+    while (view.input) co_await Delay(5ms);
+    CHECK(view.controller.GetDocument()->GetText() == "header\npr");
+    if (cancel) {
+      view.input = [](testing::UiTest& ui) { ui.PressKey(Key::Escape); };
+      co_await view.ExpectDiagnostic("cancelled");
+    } else {
+      co_await view.binding->HoverAsync({1, 2});
+      for (int i = 0; i < 500 && view.controller.GetDocument()->GetLineCount() == 2; ++i) co_await Delay(5ms);
+      REQUIRE(view.controller.GetDocument()->GetText() == "import\nheader\nprompt");
+      REQUIRE(view.controller.Undo());
+    }
+    CHECK(view.controller.GetDocument()->GetText() == "header\npr");
+    co_await client.StopAsync();
+  }, &view);
+}
+
 TEST_CASE("Server text matches Unicode batch edits and history in both sync modes", "[lsp][sync]") {
   const std::string mode = GENERATE("incremental", "full");
   CAPTURE(mode);

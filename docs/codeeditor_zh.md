@@ -32,6 +32,8 @@ Controller 和文档句柄在 UI 线程使用。行列从 0 开始，列和平�
 
 `RefreshFoldingRangesAsync()` 按需更新折叠区域，编辑器保留匹配区域的折叠状态。服务器返回空结果时清空折叠，不支持此功能或文档已变化时保留原状态。
 
+补全列表按选中项加载详情。自定义渲染器可以读取 `detail`、`documentation`。确认补全时会等候附加编辑，自动导入和主编辑可一起撤销。按 Esc 可取消等待。
+
 ## 挂载和文档
 
 在 composition 中调用 `UseCodeEditor()` 创建稳定句柄，并传给 `CodeEditor(controller, options)`。Controller 和它的副本共享一次绑定。从首次 `DocumentLoaded` 事件起可以发送命令。首次事件前和卸载后，写入返回 `false`，查询返回空值。再次挂载时创建新的 Controller。

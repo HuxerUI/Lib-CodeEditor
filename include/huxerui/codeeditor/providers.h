@@ -224,6 +224,13 @@ enum class CompletionTriggerKind {
   Retrigger,
 };
 
+/// Optional fields loaded for a selected completion. The primary edit and sort order stay fixed.
+struct CompletionDetails {
+  std::string detail;
+  std::string documentation;
+  std::vector<TextEdit> additional_text_edits;
+};
+
 /// @brief One candidate and the document edits applied when it is accepted.
 ///
 /// text_edit supplies an explicit replacement range. Otherwise insert_text or
@@ -247,6 +254,10 @@ struct CompletionItem {
   std::string sort_key;
   /// Category used to choose a visual indicator.
   CompletionItemKind kind = CompletionItemKind::Text;
+  /// Plain text or Markdown source for a custom completion renderer.
+  std::string documentation;
+  /// Optional deferred details. Acceptance waits for this task so imports and insertion share one undo step.
+  std::function<Task<CompletionDetails>()> resolve;
 };
 
 /// @brief Caret, line, and application context for a completion request.

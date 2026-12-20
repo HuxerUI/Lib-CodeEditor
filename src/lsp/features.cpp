@@ -161,6 +161,25 @@ Task<bool> RefreshFolds(DocumentRequest request) {
   co_return request.Current() && request.doc->editor.SetFoldRegions(std::move(regions));
 }
 
+Task<CompletionDetails> ResolveCompletion(std::weak_ptr<LspDocument> source, int version,
+                                         std::shared_ptr<const Json> entry) {
+  const auto doc = source.lock();
+  if (!doc || !doc->Current() || version != doc->version) throw std::runtime_error("Stale LSP completion");
+  const auto reply = co_await doc->session->Request("completionItem/resolve", *entry);
+  if (!doc->Current() || version != doc->version) throw std::runtime_error("Stale LSP completion");
+  CompletionDetails details;
+  details.detail = reply.value("detail", "");
+  if (reply.contains("documentation")) details.documentation = MarkupText(reply.at("documentation"));
+  if (reply.contains("additionalTextEdits")) {
+    for (const auto& extra : reply.at("additionalTextEdits")) {
+      auto edit = ReadEdit(extra);
+      if (!FitsDocument(*doc->active, edit.range)) throw std::runtime_error("Invalid LSP completion edit");
+      details.additional_text_edits.push_back(std::move(edit));
+    }
+  }
+  co_return details;
+}
+
 Task<std::vector<LspLocation>> Locations(DocumentRequest request, const char* capability, const char* method, Json params) {
   const auto reply = co_await request.Send(capability, method, std::move(params));
   std::vector<LspLocation> targets;
@@ -192,17 +211,21 @@ Task<CompletionResult> LspDocument::ProvideCompletions(CompletionContext context
   }
   const auto caret = context.cursor_position;
   Json params = {{"position", Position(caret)}, {"context", std::move(trigger)}};
-  const auto reply = co_await request.Send("completionProvider", "textDocument/completion", std::move(params));
+  auto reply = co_await request.Send("completionProvider", "textDocument/completion", std::move(params));
   CompletionResult result;
   if (reply.is_null() || !request.Current()) co_return result;
   result.is_incomplete = reply.is_object() && reply.value("isIncomplete", false);
-  const auto& items = reply.is_array() ? reply : reply.at("items");
+  const bool resolve = session->Capabilities().at("completionProvider").value("resolveProvider", false);
+  // Share the wire list across candidates so sorting and merging never copy opaque server data.
+  auto list = std::make_shared<const Json>(reply.is_array() ? std::move(reply) : std::move(reply.at("items")));
+  const auto& items = *list;
   result.items.reserve(items.size());
   std::optional<std::string> prefix;
   for (const auto& entry : items) {
     CompletionItem item;
     item.label = entry.at("label").get<std::string>();
     item.detail = entry.value("detail", "");
+    if (entry.contains("documentation")) item.documentation = MarkupText(entry.at("documentation"));
     item.kind = CompletionKind(entry.value("kind", 1));
     item.filter_text = entry.value("filterText", "");
     item.sort_key = entry.value("sortText", "");
@@ -228,6 +251,11 @@ Task<CompletionResult> LspDocument::ProvideCompletions(CompletionContext context
       if (!std::ranges::all_of(item.additional_text_edits, [&](const TextEdit& edit) {
             return FitsDocument(*active, edit.range);
           })) continue;
+    }
+    if (resolve) {
+      item.resolve = [weak = weak_from_this(), revision = request.version, original = std::shared_ptr<const Json>(list, &entry)] {
+        return ResolveCompletion(weak, revision, original);
+      };
     }
     result.items.push_back(std::move(item));
   }

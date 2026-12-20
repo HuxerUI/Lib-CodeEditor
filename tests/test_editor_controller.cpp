@@ -1326,6 +1326,34 @@ TEST_CASE("A manually selected completion survives a different overload with the
   CHECK(editor.GetDocument()->GetText() == "add(x)");
 }
 
+TEST_CASE("A resolved selection survives a late provider with the same label", "[ui][completion]") {
+  const ce::EditorController editor;
+  const auto first = std::make_shared<PendingCompletionSource>();
+  const auto second = std::make_shared<PendingCompletionSource>();
+  const TestApplication app([&] {
+    return ce::CodeEditor(editor, {.document = "", .completion_providers = {first, second}});
+  });
+  UiTest ui(app.app);
+  ui.TapAt({80, 12});
+  REQUIRE(editor.SetCompletionItemRenderer([](const ce::CompletionItem& item, bool selected) {
+    return Text((selected ? "> " : "") + item.label + item.detail);
+  }));
+  REQUIRE(editor.TriggerCompletion());
+  ui.PumpUntil([&] { return first->requests.size() == 1 && second->requests.size() == 1; });
+  int calls = 0;
+  second->requests[0].reply.Complete({.items = {{.label = "a"}, {.label = "b", .resolve = [&]() -> Task<ce::CompletionDetails> {
+    ++calls;
+    co_return ce::CompletionDetails{.detail = "()"};
+  }}}});
+  ui.PumpUntil([&] { return ui.Find(UiSelector::Text("> a")).Exists(); });
+  ui.PressKey(Key::ArrowDown);
+  ui.PumpUntil([&] { return ui.Find(UiSelector::Text("> b()")).Exists(); });
+  first->requests[0].reply.Complete({.items = {{.label = "b"}}});
+  ui.PumpUntil([&] { return ui.Find(UiSelector::Text("b")).Exists(); });
+  CHECK(ui.Find(UiSelector::Text("> b()")).Exists());
+  CHECK(calls == 1);
+}
+
 TEST_CASE("Tied completion sort keys follow provider order regardless of response order", "[ui][ide][completion]") {
   const ce::EditorController editor;
   const auto first = std::make_shared<PendingCompletionSource>();

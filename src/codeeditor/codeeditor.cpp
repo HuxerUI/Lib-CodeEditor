@@ -407,8 +407,12 @@ View DefaultCompletionRow(const CompletionItem& item, const CompletionPopupColor
          Spacing(kCompletionColumnGap), CrossAlign(CrossAxisAlignment::Center));
 }
 
+// A merged list references its provider batches. Late results can reorder rows without
+// copying edits or losing a resolved selection among overloads with identical labels.
+using CompletionList = std::vector<std::shared_ptr<CompletionItem>>;
+
 struct CompletionPopupContent {
-  std::shared_ptr<const std::vector<CompletionItem>> items;
+  std::shared_ptr<const CompletionList> items;
   std::size_t selected;
   CompletionItemRenderer renderer;
   CompletionPopupColors colors;
@@ -438,7 +442,7 @@ View CompletionPopupView(CompletionPopupContent content) {
 
   return Column {
     VirtualList(content.items->size(), [content, measurer, row_width, scrollbar_space](std::size_t index) {
-      const auto& item = (*content.items)[index];
+      const auto& item = *(*content.items)[index];
       const bool selected = index == content.selected;
       View row = (content.renderer ? content.renderer(item, selected)
                                    : DefaultCompletionRow(item, content.colors, row_width, *measurer)).With(Grow());
@@ -1473,7 +1477,10 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
   bool ShowCompletionItems(std::vector<CompletionItem> items) {
     DismissCompletion();
     if (settings_.read_only || items.empty()) return false;
-    SetCompletionItems(std::move(items));
+    auto result = std::make_shared<CompletionResult>();
+    result->items = std::move(items);
+    completion_results_.push_back(std::move(result));
+    PublishCompletions();
     return true;
   }
 
@@ -1892,42 +1899,65 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
       std::fputs("CodeEditor completion provider failed\n", stderr);
     }
     const auto editor = weak.lock();
-    if (editor && editor->active_ && generation == editor->completion_generation_) {
+    if (editor && editor->active_ && generation == editor->completion_generation_ && !editor->completion_.accept_pending) {
       --editor->completion_.pending;
-      editor->completion_results_[index] = std::move(result);
+      editor->completion_results_[index] = std::make_shared<CompletionResult>(std::move(result));
       editor->PublishCompletions();
     }
   }
 
   void PublishCompletions() {
-    std::vector<CompletionItem> items;
+    auto items = std::make_shared<CompletionList>();
     completion_.incomplete = false;
     for (const auto& result : completion_results_) {
-      items.insert(items.end(), result.items.begin(), result.items.end());
-      completion_.incomplete = completion_.incomplete || result.is_incomplete;
+      if (!result) continue;
+      for (auto& item : result->items) items->emplace_back(result, &item);
+      completion_.incomplete = completion_.incomplete || result->is_incomplete;
     }
-    SetCompletionItems(std::move(items));
-  }
-
-  void SetCompletionItems(std::vector<CompletionItem> items) {
-    std::stable_sort(items.begin(), items.end(), [](const CompletionItem& lhs, const CompletionItem& rhs) {
-      const auto& left = lhs.sort_key.empty() ? lhs.label : lhs.sort_key;
-      const auto& right = rhs.sort_key.empty() ? rhs.label : rhs.sort_key;
+    std::stable_sort(items->begin(), items->end(), [](const auto& lhs, const auto& rhs) {
+      const auto& left = lhs->sort_key.empty() ? lhs->label : lhs->sort_key;
+      const auto& right = rhs->sort_key.empty() ? rhs->label : rhs->sort_key;
       return left < right;
     });
     std::size_t selected = 0;
     if (completion_.user_selected && completion_.items) {
-      const auto key = [](const CompletionItem& item) {
-        return std::tie(item.label, item.detail, item.kind, item.sort_key, item.filter_text, item.insert_text,
-                        item.insert_text_format, item.text_edit, item.additional_text_edits);
-      };
-      const auto previous = key((*completion_.items)[completion_.selected]);
-      const auto match = std::find_if(items.begin(), items.end(), [&](const auto& item) { return key(item) == previous; });
-      if (match != items.end()) selected = static_cast<std::size_t>(match - items.begin());
+      const auto match = std::ranges::find(*items, (*completion_.items)[completion_.selected]);
+      if (match != items->end()) selected = static_cast<std::size_t>(match - items->begin());
     }
-    completion_.items = items.empty() ? nullptr : std::make_shared<const std::vector<CompletionItem>>(std::move(items));
+    completion_.items = items->empty() ? nullptr : std::move(items);
+    SelectCompletion(selected);
+  }
+
+  void SelectCompletion(std::size_t selected) {
+    completion_.resolution.Cancel();
+    completion_.accept_pending = false;
     completion_.selected = selected;
     InvalidateCompletionPopup();
+    const auto items = completion_.items;
+    if (!items || !(*items)[selected]->resolve) return;
+    completion_.resolution = tasks_.Launch([weak = weak_from_this(), items, selected]() -> Task<void> {
+      auto& item = *(*items)[selected];
+      std::optional<CompletionDetails> details;
+      try {
+        details = co_await item.resolve();
+      } catch (...) {
+        // A failed resolver may have omitted required edits. Never apply an incomplete batch.
+      }
+      const auto editor = weak.lock();
+      if (!editor || !editor->active_ || editor->completion_.items != items ||
+          editor->completion_.selected != selected) co_return;
+      editor->completion_.resolution = {};
+      if (!details) {
+        editor->DismissCompletion();
+        co_return;
+      }
+      item.resolve = {};
+      if (!details->detail.empty()) item.detail = std::move(details->detail);
+      if (!details->documentation.empty()) item.documentation = std::move(details->documentation);
+      if (!details->additional_text_edits.empty()) item.additional_text_edits = std::move(details->additional_text_edits);
+      if (editor->completion_.accept_pending) editor->ConfirmCompletion();
+      else editor->InvalidateCompletionPopup();
+    });
   }
 
   void RefreshCompletion(const EditorActionResult& result) {
@@ -1956,7 +1986,11 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
 
   bool ConfirmCompletion() {
     if (!completion_.items || completion_.selected >= completion_.items->size()) return false;
-    auto item = (*completion_.items)[completion_.selected];
+    if ((*completion_.items)[completion_.selected]->resolve) {
+      completion_.accept_pending = true;
+      return true;
+    }
+    auto item = *(*completion_.items)[completion_.selected];
     DismissCompletion();
     const auto caret = core_->getCursorPosition();
     TextEdit primary = item.text_edit ? std::move(*item.text_edit) :
@@ -2704,13 +2738,13 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     const auto last = completion_.items->size() - 1;
     const auto current = completion_.selected;
     if ((delta < 0 && current == 0) || (delta > 0 && current == last)) return;
-    completion_.selected = delta < 0 ? current - 1 : current + 1;
     completion_.user_selected = true;
-    InvalidateCompletionPopup();
+    SelectCompletion(delta < 0 ? current - 1 : current + 1);
   }
 
   void ResetCompletionRequest() {
     ++completion_generation_;
+    completion_.resolution.Cancel();
     for (const auto& task : completion_tasks_) task.Cancel();
     completion_tasks_.clear();
     completion_results_.clear();
@@ -2774,7 +2808,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
         .accept = [weak, items](std::size_t index) {
           const auto editor = weak.lock();
           if (editor && editor->active_ && editor->completion_.items == items) {
-            editor->completion_.selected = index;
+            if (editor->completion_.selected != index) editor->SelectCompletion(index);
             editor->ConfirmCompletion();
           }
         },
@@ -2864,7 +2898,9 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     bool requested = false;
     bool incomplete = false;
     std::size_t pending = 0;
-    std::shared_ptr<const std::vector<CompletionItem>> items;
+    std::shared_ptr<const CompletionList> items;
+    TaskHandle resolution;
+    bool accept_pending = false;
     std::size_t selected = 0;
     bool user_selected = false;
   };
@@ -2877,7 +2913,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
   std::optional<CompletionPresentation> completion_presentation_;
   bool completion_popup_dirty_ = false;
   std::vector<std::shared_ptr<CompletionProvider>> completion_providers_;
-  std::vector<CompletionResult> completion_results_;
+  std::vector<std::shared_ptr<CompletionResult>> completion_results_;
   std::vector<TaskHandle> completion_tasks_;
   CompletionItemRenderer completion_renderer_;
   std::uint64_t completion_generation_ = 0;
