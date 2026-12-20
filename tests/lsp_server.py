@@ -99,6 +99,10 @@ if mode == "range-format":
 if mode in ("lens", "lens-ready"):
     assert "codeLens" in init["params"]["capabilities"]["textDocument"]
     capabilities["codeLensProvider"] = {"resolveProvider": mode == "lens"}
+if mode == "prepare":
+    rename = init["params"]["capabilities"]["textDocument"]["rename"]
+    assert rename["prepareSupport"] and rename["prepareSupportDefaultBehavior"] == 1
+    capabilities["renameProvider"] = {"prepareProvider": True}
 if mode == "features":
     assert init["params"]["capabilities"]["textDocument"]["completion"]["completionItem"]["snippetSupport"]
     capabilities.update(completionProvider={"triggerCharacters": ["."]}, hoverProvider=True,
@@ -340,6 +344,11 @@ while True:
         target = argument if params == lens else bad
         send(id=message["id"], result={"range": target, "command": {
             "title": "2 references", "command": "refs", "arguments": [42, {"line": 0}]}})
+    if method == "textDocument/prepareRename":
+        assert mode == "prepare" and params["position"]["line"] == 0
+        choices = [bad, {"range": bad, "placeholder": "new_name"}, {"defaultBehavior": True},
+                   None, {"start": origin, "end": {"line": 1, "character": 0}}]
+        send(id=message["id"], result=choices[params["position"]["character"]])
     if method == "textDocument/definition":
         send(id=message["id"], result=[{"targetUri": "file:///header.h", "targetRange": first,
                                         "targetSelectionRange": {"start": origin, "end": origin}}])

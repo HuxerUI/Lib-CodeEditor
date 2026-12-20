@@ -42,6 +42,8 @@ Controller 和文档句柄在 UI 线程使用。行列从 0 开始，列和平�
 
 通过 `CodeLensesAsync()` 获取当前文档的 CodeLens。可见行中尚无 `item` 的条目可以用 `ResolveCodeLensAsync(lens)` 补齐。按 `range.start.line` 分组后交给 `SetBatchLineCodeLens`，由宿主负责清理旧装饰、处理 `CodeLensClicked` 事件和检查 `arguments_json`，绑定不会执行命令。
 
+`SupportsPrepareRename()` 为真时，可先调用 `PrepareRenameAsync(position)`。无结果时取消本次提示。成功结果中如未指定 `range`，由宿主按语言规则选取标识符。如有 `placeholder` 则用它预填新名称。服务端未提供预检查时仍可直接调用 `RenameAsync`。
+
 ## 挂载和文档
 
 在 composition 中调用 `UseCodeEditor()` 创建稳定句柄，并传给 `CodeEditor(controller, options)`。Controller 和它的副本共享一次绑定。从首次 `DocumentLoaded` 事件起可以发送命令。首次事件前和卸载后，写入返回 `false`，查询返回空值。再次挂载时创建新的 Controller。

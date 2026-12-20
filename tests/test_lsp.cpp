@@ -385,6 +385,46 @@ TEST_CASE("CodeLens skips deferred entries when the server cannot resolve them",
   });
 }
 
+TEST_CASE("Prepare rename distinguishes a suggested name, a default identifier and refusal", "[lsp][rename]") {
+  WithDocument("prepare", "abc def", [](auto& binding, const auto& editor) -> Task<void> {
+    REQUIRE(binding.SupportsPrepareRename());
+    auto result = co_await binding.PrepareRenameAsync({0, 0});
+    REQUIRE(result);
+    REQUIRE(result->range);
+    CHECK(*result->range == ce::TextRange{{0, 0}, {0, 3}});
+    CHECK_FALSE(result->placeholder);
+    result = co_await binding.PrepareRenameAsync({0, 1});
+    REQUIRE(result);
+    REQUIRE(result->range);
+    CHECK(*result->range == ce::TextRange{{0, 0}, {0, 3}});
+    CHECK(result->placeholder == "new_name");
+    result = co_await binding.PrepareRenameAsync({0, 2});
+    REQUIRE(result);
+    CHECK_FALSE(result->range);
+    CHECK_FALSE(result->placeholder);
+    for (const auto column : {3u, 4u, 9u}) {
+      result = co_await binding.PrepareRenameAsync({0, column});
+      CHECK_FALSE(result);
+    }
+    CHECK_FALSE(editor.CanUndo());
+    auto stale = binding.PrepareRenameAsync({0, 0});
+    REQUIRE(editor.InsertText("x"));
+    result = co_await std::move(stale);
+    CHECK_FALSE(result);
+  });
+}
+
+TEST_CASE("Direct rename remains available without prepare support", "[lsp][rename]") {
+  WithDocument("features", "x", [](auto& binding, const auto& editor) -> Task<void> {
+    CHECK_FALSE(binding.SupportsPrepareRename());
+    const auto result = co_await binding.PrepareRenameAsync({0, 0});
+    CHECK_FALSE(result);
+    const auto files = co_await binding.RenameAsync({0, 0}, "simple");
+    REQUIRE(files.size() == 1);
+    CHECK(editor.GetDocument()->GetText() == "x");
+  });
+}
+
 TEST_CASE("Server text matches Unicode batch edits and history in both sync modes", "[lsp][sync]") {
   const std::string mode = GENERATE("incremental", "full");
   CAPTURE(mode);
@@ -954,6 +994,12 @@ TEST_CASE("clangd diagnoses and resolves symbols in an unsaved buffer", "[lsp][c
     CHECK(std::ranges::any_of(symbols, [](const auto& symbol) {
       return symbol.name == "foo" && symbol.selection_range.start == ce::TextPosition{1, 4};
     }));
+    if (view.binding->SupportsPrepareRename()) {
+      auto prepared = co_await view.binding->PrepareRenameAsync({1, 5});
+      REQUIRE(prepared);
+      REQUIRE(prepared->range);
+      CHECK(*prepared->range == ce::TextRange{{1, 4}, {1, 7}});
+    }
     auto definitions = co_await view.binding->DefinitionAsync({2, 11});
     auto highlights = co_await view.binding->DocumentHighlightsAsync({2, 11});
     REQUIRE(highlights.contains(1));

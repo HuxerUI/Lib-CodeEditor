@@ -62,6 +62,28 @@ Task<bool> Format(DocumentRequest request, unsigned tab_size, bool insert_spaces
   co_return ApplyLocalEdits(*request.doc, std::move(edits));
 }
 
+bool SupportsPrepareRename(const LspDocument& doc) {
+  if (!doc.Current()) return false;
+  const auto& caps = doc.session->Capabilities();
+  const auto provider = caps.find("renameProvider");
+  return provider != caps.end() && provider->is_object() && provider->value("prepareProvider", false);
+}
+
+Task<std::optional<LspRenamePreparation>> PrepareRename(DocumentRequest request, TextPosition position) {
+  if (!request.Current() || !SupportsPrepareRename(*request.doc) ||
+      !FitsDocument(*request.doc->active, {position, position})) co_return std::nullopt;
+  Json params = {{"position", Position(position)}};
+  const auto reply = co_await request.Send("renameProvider", "textDocument/prepareRename", std::move(params));
+  if (!request.Current() || reply.is_null()) co_return std::nullopt;
+  LspRenamePreparation result;
+  if (reply.value("defaultBehavior", false)) co_return result;
+  if (reply.contains("defaultBehavior")) co_return std::nullopt;
+  result.range = ReadRange(reply.contains("range") ? reply.at("range") : reply);
+  if (!FitsDocument(*request.doc->active, *result.range)) co_return std::nullopt;
+  if (reply.contains("placeholder")) result.placeholder = reply.at("placeholder").get<std::string>();
+  co_return result;
+}
+
 Task<std::vector<LspFileEdits>> Rename(DocumentRequest request, TextPosition position, std::string new_name) {
   Json params = {{"position", Position(position)}, {"newName", std::move(new_name)}};
   const auto reply = co_await request.Send("renameProvider", "textDocument/rename", std::move(params));
@@ -154,6 +176,14 @@ Task<bool> LspEditorBinding::FormatAsync(unsigned tab_size, bool insert_spaces) 
 
 Task<bool> LspEditorBinding::FormatRangeAsync(TextRange range, unsigned tab_size, bool insert_spaces) const {
   return detail::Format({document_}, tab_size, insert_spaces, range.normalized());
+}
+
+bool LspEditorBinding::SupportsPrepareRename() const {
+  return detail::SupportsPrepareRename(*document_);
+}
+
+Task<std::optional<LspRenamePreparation>> LspEditorBinding::PrepareRenameAsync(TextPosition position) const {
+  return detail::PrepareRename({document_}, position);
 }
 
 Task<std::vector<LspFileEdits>> LspEditorBinding::RenameAsync(TextPosition position, std::string new_name) const {

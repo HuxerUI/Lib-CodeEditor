@@ -56,6 +56,7 @@ Task<void> LspSession::Start() {
       {"inlayHint", Json::object()},
       {"documentHighlight", Json::object()},
       {"codeLens", Json::object()},
+      {"rename", {{"prepareSupport", true}, {"prepareSupportDefaultBehavior", 1}}},
       {"rangeFormatting", Json::object()},
       {"foldingRange", {{"lineFoldingOnly", true}}},
       {"documentSymbol", {{"hierarchicalDocumentSymbolSupport", true}, {"symbolKind", {{"valueSet", symbol_kinds}}}}},

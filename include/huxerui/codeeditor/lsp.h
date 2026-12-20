@@ -144,6 +144,14 @@ struct LspCodeLens {
   std::shared_ptr<const detail::CodeLensState> state_;
 };
 
+/// Information for opening a rename prompt without editing the document.
+struct LspRenamePreparation {
+  /// An absent range asks the host to select the identifier using the language's rules.
+  std::optional<TextRange> range;
+  /// Suggested initial text. When absent, use the identifier's current spelling.
+  std::optional<std::string> placeholder;
+};
+
 /// @brief A proposed batch for one file. The server may omit its document version.
 struct LspFileEdits {
   Uri uri;
@@ -260,6 +268,12 @@ class LspEditorBinding {
 
   /// Format a nonempty selection in one undoable batch. Servers may extend edits to surrounding lines.
   Task<bool> FormatRangeAsync(TextRange range, unsigned tab_size = 4, bool insert_spaces = true) const;
+
+  /// Whether the server can validate a rename before the host prompts for a new name.
+  bool SupportsPrepareRename() const;
+
+  /// An empty result means unsupported, invalid, declined or stale. Server errors propagate.
+  Task<std::optional<LspRenamePreparation>> PrepareRenameAsync(TextPosition position) const;
 
   /// Returns proposed edits without modifying buffers or files.
   /// Preserves the order of versioned document changes.
