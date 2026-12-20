@@ -1563,9 +1563,16 @@ View EditorWorkbench(State<DemoSettings> settings, DemoSearch search, State<bool
                        },
                        toggle_syntax),
   }.With(CrossAlign(CrossAxisAlignment::Stretch), Background(colors.surface))
-      .On<ViewEvents::KeyIntercept>([open_local_picker](const KeyEvent& event) {
+      .On<ViewEvents::KeyIntercept>([=](const KeyEvent& event) {
         if (event.type != KeyEventType::Down) return false;
         const auto& keys = event.modifiers;
+#ifdef CODEEDITOR_PREVIEW_LSP
+        if (language_server.Get() && !goto_visible && !search_open &&
+            !keys.control && !keys.meta && !keys.shift && !keys.alt && event.key == Key::F8) {
+          language_server.Get()->NextDiagnostic();
+          return true;
+        }
+#endif
         if ((keys.control || keys.meta) && !keys.shift && !keys.alt && event.key == Key::O) {
           open_local_picker();
           return true;

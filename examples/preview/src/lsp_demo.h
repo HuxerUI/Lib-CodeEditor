@@ -14,6 +14,7 @@ class LspDemo : public std::enable_shared_from_this<LspDemo> {
 
   void Start(std::optional<std::string> new_path = std::nullopt);
   void Stop();
+  void NextDiagnostic();
   void OnTextChanged(const huxerui::codeeditor::TextChangedEvent& event);
 
   const std::string& Path() const { return path_; }

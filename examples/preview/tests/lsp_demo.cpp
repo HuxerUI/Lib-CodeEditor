@@ -32,6 +32,13 @@ void Wait(UiTest& ui, const std::string& text) {
   }
 }
 
+bool HasText(UiTest& ui, std::string_view part) {
+  for (const auto& node : ui.Find(UiSelector::Type<Text>()).All()) {
+    if (node.text && node.text->find(part) != std::string::npos) return true;
+  }
+  return false;
+}
+
 void Click(UiTest& ui, const std::string& text) {
   Wait(ui, text);
   ui.Pump(250ms);
@@ -72,6 +79,16 @@ int main() try {
   if (ui.Find(UiSelector::Text("clangd ready")).Exists()) throw std::runtime_error("Stale server");
   Click(ui, "language_server.cpp");
   Wait(ui, "clangd ready");
+  ui.Find(UiSelector::Key("preview-editor-0")).Tap();
+  const auto deadline = std::chrono::steady_clock::now() + 8s;
+  while (!HasText(ui, "squaredLenght")) {
+    if (std::chrono::steady_clock::now() >= deadline) throw std::runtime_error("Missing clangd diagnostic");
+    ui.PressKey(Key::F8);
+    ui.Pump(16ms);
+    std::this_thread::sleep_for(5ms);
+  }
+  const auto input = ui.ActiveTextInput();
+  if (!input || input->selection.anchor == input->selection.active) throw std::runtime_error("No diagnostic selection");
   return 0;
 } catch (const std::exception& error) {
   std::cerr << error.what() << '\n';

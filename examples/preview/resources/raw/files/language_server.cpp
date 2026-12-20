@@ -21,6 +21,7 @@ Point translate(Point point, Point offset) {
 int main() {
   Point origin{3, 4};
   auto target = translate(origin, 2, 1);
-  auto distance = target.squaredLength();
+  // Press F8 to inspect this typo, then change it to squaredLength.
+  auto distance = target.squaredLenght();
   return distance > 25 ? 0 : 1;
 }

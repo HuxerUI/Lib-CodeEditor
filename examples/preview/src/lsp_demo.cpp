@@ -64,6 +64,28 @@ void LspDemo::Stop() {
   label = "clangd stopped";
 }
 
+void LspDemo::NextDiagnostic() {
+  if (!binding_ || !binding_->IsOpen()) return;
+  const auto& diagnostics = binding_->GetDiagnostics();
+  if (diagnostics.empty()) {
+    status_ = "No diagnostics";
+    return;
+  }
+
+  const auto caret = editor_.GetCursorPosition().value_or(ce::TextPosition{});
+  const ce::LspDiagnostic* first = &diagnostics.front();
+  const ce::LspDiagnostic* next = nullptr;
+  for (const auto& diagnostic : diagnostics) {
+    const auto start = diagnostic.range.start;
+    if (start < first->range.start) first = &diagnostic;
+    if (caret < start && (!next || start < next->range.start)) next = &diagnostic;
+  }
+  if (!next) next = first;
+  editor_.SetSelection(next->range);
+  editor_.ScrollToLine(next->range.start.line);
+  status_ = next->message;
+}
+
 void LspDemo::OnTextChanged(const ce::TextChangedEvent& event) {
   if (binding_) binding_->OnTextChanged(event);
 }
@@ -126,6 +148,8 @@ View LanguageServerStatus(std::shared_ptr<LspDemo> server) {
       .With(anchor, Padding(EdgeInsets::Symmetric(5.0F, 2.0F)), PointerCursor(PointerCursorKind::Hand))
       .OnClick([server, menu, anchor, dialogs] {
         menu.Show(anchor, {
+          MenuItem("Next diagnostic (F8)", [server] { server->NextDiagnostic(); }),
+          MenuSection{},
           MenuItem("Configure clangd path...", [dialogs, server] {
             dialogs.Show([server](DialogContext dialog) { return PathDialog(dialog, server); });
           }),
