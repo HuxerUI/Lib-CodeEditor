@@ -211,6 +211,7 @@ namespace {
 
 [[huxerui::composable]]
 View PathDialog(DialogContext dialog, std::shared_ptr<LspDemo> server) {
+  const auto& colors = UseTheme().colors;
   const auto path = UseState(TextEditingValue::FromText(server->Path()));
   const auto error = UseState(std::string{});
   const auto picker = UseService<FilePicker>();
@@ -225,7 +226,7 @@ View PathDialog(DialogContext dialog, std::shared_ptr<LspDemo> server) {
     dialog.Dismiss();
   };
   return Column {
-    Text("Configure clangd").Style({Font::System(18.0F).WithWeight(FontWeight::SemiBold), UseTheme().colors.on_surface}),
+    Text("Configure clangd").Style({Font::System(18.0F).WithWeight(FontWeight::SemiBold), colors.on_surface}),
     Row {
       TextField(path).Label("Executable path").OnChanged([path, error](const TextEditingValue& value) {
         path = value;
@@ -251,7 +252,8 @@ View PathDialog(DialogContext dialog, std::shared_ptr<LspDemo> server) {
       Button("Cancel").OnClick([dialog] { dialog.Dismiss(); }),
       Button("Apply").OnClick(apply),
     }.With(Spacing(8.0F)),
-  }.With(Frame{.width = 480.0F}, Padding(18.0F), Spacing(12.0F), CrossAlign(CrossAxisAlignment::Stretch));
+  }.With(Frame{.width = 480.0F}, Padding(18.0F), Spacing(12.0F), CrossAlign(CrossAxisAlignment::Stretch),
+         Background(colors.surface_container), Border{.color = colors.outline, .width = 1.0F}, CornerRadius(6.0F));
 }
 
 }  // namespace

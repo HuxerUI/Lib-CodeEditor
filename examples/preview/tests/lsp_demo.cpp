@@ -36,6 +36,26 @@ void Wait(UiTest& ui, const std::string& text) {
   WaitUntil(ui, [&] { return ui.Find(UiSelector::Text(text)).Exists(); }, "Expected " + text);
 }
 
+bool HasDialogSurface(UiTest& ui, Color expected) {
+  const auto bounds = ui.FindSemantics(UiSemanticSelector::Role(SemanticRole::Dialog)).One().bounds;
+  const auto scene = ui.CaptureSnapshot().ToString();
+  // The dialog surface is painted before its title. Match its full bounds to exclude the scrim and controls.
+  const auto title = scene.find("text=\"Configure clangd\"");
+  if (title == std::string::npos) return false;
+  const auto rect = scene.rfind("rect {", title);
+  if (rect == std::string::npos) return false;
+  // Only inspect the fill. The border may be opaque even when the background is translucent.
+  const auto end = scene.find("corner_radius=", rect);
+  if (end > title) return false;
+  const auto surface = std::string_view(scene).substr(rect, end - rect);
+  const auto has = [&](const char* field, float value) {
+    return surface.find(field + std::to_string(value)) != std::string_view::npos;
+  };
+  return has("width=", bounds.width) && has("height=", bounds.height) &&
+         has("red=", expected.red) && has("green=", expected.green) && has("blue=", expected.blue) &&
+         has("alpha=", 1.0F);
+}
+
 bool HasText(UiTest& ui, std::string_view part) {
   for (const auto& node : ui.Find(UiSelector::Type<Text>()).All()) {
     if (node.text && node.text->find(part) != std::string::npos) return true;
@@ -71,6 +91,7 @@ int main() try {
   Click(ui, "language_server.cpp");
   Click(ui, "clangd unavailable");
   Click(ui, "Configure clangd path...");
+  if (!HasDialogSurface(ui, Color::Rgb(24, 27, 33))) throw std::runtime_error("Incorrect dark dialog background");
   Click(ui, "Reset");
   auto field = ui.Find(UiSelector::Key("clangd-path"));
   field.Tap();
@@ -174,6 +195,7 @@ int main() try {
   ui.Pump(300ms);
   Click(ui, "clangd ready");
   Click(ui, "Configure clangd path...");
+  if (!HasDialogSurface(ui, Color::Rgb(245, 247, 250))) throw std::runtime_error("Incorrect light dialog background");
   Click(ui, "Reset");
   field.Tap();
   field.EnterText("relative/clangd");
