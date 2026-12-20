@@ -1420,7 +1420,7 @@ View EditorWorkbench(State<DemoSettings> settings, DemoSearch search, State<bool
 #else
             const File directory = app_handle.Directories().data_directory;
 #endif
-            auto server = std::make_shared<demo::LspDemo>(editor, tasks, directory, search.status, popup);
+            auto server = std::make_shared<demo::LspDemo>(editor, tasks, directory, search.status, popup, editor_stage_anchor);
             language_server = server;
             server->Start();
           }
@@ -1464,16 +1464,19 @@ View EditorWorkbench(State<DemoSettings> settings, DemoSearch search, State<bool
           status = "Inlay: Ln " + std::to_string(event.line + 1) + ", Col " + std::to_string(event.column + 1);
         })
 #ifdef CODEEDITOR_PREVIEW_LSP
-        .On<ViewEvents::Hover>([language_server, editor_stage_anchor](const HoverEvent& event) {
-          if (auto server = language_server.Get()) server->Hover(event, editor_stage_anchor);
+        .On<ViewEvents::Hover>([language_server](const HoverEvent& event) {
+          if (auto server = language_server.Get()) server->Hover(event);
+        })
+        .On<ViewEvents::FocusChanged>([language_server](bool focused) {
+          if (auto server = language_server.Get(); server && !focused) server->HideTip();
         })
         .On<ce::EditorEvents::ScrollChanged>([language_server](const ce::ScrollChangedEvent&) {
-          if (auto server = language_server.Get()) server->HideHover();
+          if (auto server = language_server.Get()) server->HideTip();
         })
 #endif
         .On<ce::EditorEvents::CursorChanged>([=](const ce::CursorChangedEvent& event) {
 #ifdef CODEEDITOR_PREVIEW_LSP
-          if (auto server = language_server.Get()) server->HideHover();
+          if (auto server = language_server.Get()) server->OnCursorChanged(event.cursor_position);
 #endif
           cursor = event.cursor_position;
         })
@@ -1586,17 +1589,8 @@ View EditorWorkbench(State<DemoSettings> settings, DemoSearch search, State<bool
         if (event.type != KeyEventType::Down) return false;
         const auto& keys = event.modifiers;
 #ifdef CODEEDITOR_PREVIEW_LSP
-        if (const auto server = language_server.Get(); server && server->IsReady() &&
-            !goto_visible && !search_open && keys == KeyModifiers{}) {
-          if (event.key == Key::F8) {
-            server->NextDiagnostic();
-            return true;
-          }
-          if (event.key == Key::F12) {
-            server->GoToDefinition();
-            return true;
-          }
-        }
+        if (const auto server = language_server.Get(); server && !goto_visible && !search_open &&
+            server->HandleKey(event)) return true;
 #endif
         if ((keys.control || keys.meta) && !keys.shift && !keys.alt && event.key == Key::O) {
           open_local_picker();

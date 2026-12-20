@@ -10,7 +10,8 @@ namespace demo {
 class LspDemo : public std::enable_shared_from_this<LspDemo> {
  public:
   LspDemo(huxerui::codeeditor::EditorController editor, huxerui::TaskScope tasks,
-          huxerui::File directory, huxerui::State<std::string> status, huxerui::PopupHandle popup);
+          huxerui::File directory, huxerui::State<std::string> status, huxerui::PopupHandle popup,
+          huxerui::ViewHandle anchor);
 
   void Start(std::optional<std::string> new_path = std::nullopt);
   void Stop();
@@ -19,22 +20,31 @@ class LspDemo : public std::enable_shared_from_this<LspDemo> {
   void GoToDefinition();
   bool HasSelection() const { return editor_.GetSelection().has_value(); }
   void Format(bool selection_only);
-  void Hover(const huxerui::HoverEvent& event, huxerui::ViewHandle anchor);
-  void HideHover();
+  bool HandleKey(const huxerui::KeyEvent& event);
+  void SignatureHelp(std::string trigger = {});
+  void Hover(const huxerui::HoverEvent& event);
+  void HideTip();
+  void OnCursorChanged(huxerui::codeeditor::TextPosition position);
   void OnTextChanged(const huxerui::codeeditor::TextChangedEvent& event);
 
   const std::string& Path() const { return path_; }
   huxerui::State<std::string> label{std::string("clangd stopped")};
 
  private:
+  void ShowTip(huxerui::Rect bounds, huxerui::ViewFactory card);
+  void ShowSignature();
+
   huxerui::codeeditor::EditorController editor_;
   huxerui::TaskScope tasks_;
   huxerui::File directory_;
   huxerui::State<std::string> status_;
   std::string path_;
   huxerui::PopupHandle popup_;
-  huxerui::TaskHandle hover_;
-  std::optional<huxerui::LayerId> hover_layer_;
+  huxerui::ViewHandle anchor_;
+  huxerui::TaskHandle tip_;
+  std::optional<huxerui::LayerId> tip_layer_;
+  std::optional<huxerui::codeeditor::TextPosition> signature_position_;
+  std::optional<huxerui::codeeditor::LspSignatureHelp> signature_;
   huxerui::TaskHandle startup_;
   huxerui::TaskHandle command_;
   std::shared_ptr<huxerui::codeeditor::LspClient> client_;

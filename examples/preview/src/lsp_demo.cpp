@@ -9,9 +9,9 @@ using namespace huxerui;
 namespace ce = huxerui::codeeditor;
 
 LspDemo::LspDemo(ce::EditorController editor, TaskScope tasks, File directory, State<std::string> status,
-                 PopupHandle popup)
+                 PopupHandle popup, ViewHandle anchor)
     : editor_(std::move(editor)), tasks_(std::move(tasks)), directory_(std::move(directory)),
-      status_(status), popup_(std::move(popup)) {}
+      status_(status), popup_(std::move(popup)), anchor_(std::move(anchor)) {}
 
 void LspDemo::Start(std::optional<std::string> new_path) {
   Stop();
@@ -59,7 +59,7 @@ void LspDemo::Stop() {
   // Cancelling startup also prevents a late initialize reply from binding the next sample.
   startup_.Cancel();
   command_.Cancel();
-  HideHover();
+  HideTip();
   binding_.reset();
   if (client_) {
     tasks_.Launch([client = std::exchange(client_, {})]() -> Task<void> {
@@ -141,29 +141,51 @@ void LspDemo::NextDiagnostic() {
 namespace {
 
 [[huxerui::composable]]
-View HoverCard(std::string text) {
+View TipCard(std::string text, std::optional<ce::LspParameterOffsets> active = {}, std::string hint = {}) {
   const auto& colors = UseTheme().colors;
-  return Text(text).Style({Font::Monospace(12.0F), colors.on_surface}).LineLimit(9)
-      .Overflow(TextOverflow::Ellipsis)
-      .With(Frame{.max_width = 440.0F}, Padding(10.0F), Background(colors.surface_container_high),
-            Border{.color = colors.outline, .width = 1.0F}, CornerRadius(6.0F));
+  AttributedText label(std::move(text));
+  if (active) {
+    // clangd and AttributedText both measure parameter ranges in UTF-16 units.
+    const TextRange range{static_cast<TextOffset>(active->start), static_cast<TextOffset>(active->end)};
+    try {
+      label = label.WithStyles({{range, {.font_weight = FontWeight::Bold, .foreground = colors.primary}}});
+    } catch (const std::invalid_argument&) {
+      // Keep the signature readable if a server returns unusable offsets.
+    }
+  }
+  return Column {
+    Text(label).Style({Font::Monospace(12.0F), colors.on_surface}).LineLimit(9).Overflow(TextOverflow::Ellipsis),
+    hint.empty() ? View{} : Text(hint).Style({Font::System(11.0F), colors.on_surface_variant}),
+  }.With(Frame{.max_width = 440.0F}, Padding(10.0F), Spacing(4.0F), Background(colors.surface_container_high),
+         Border{.color = colors.outline, .width = 1.0F}, CornerRadius(6.0F));
 }
 
 }  // namespace
 
-void LspDemo::HideHover() {
-  hover_.Cancel();
-  if (auto layer = std::exchange(hover_layer_, std::nullopt)) popup_.Dismiss(*layer);
+void LspDemo::ShowTip(Rect bounds, ViewFactory card) {
+  if (tip_layer_ && popup_.UpdateAnchor(*tip_layer_, bounds) && popup_.Update(*tip_layer_, card)) return;
+  // An outside-press barrier would send Leave to the editor as soon as its own hover card opens.
+  tip_layer_ = popup_.ShowAtAnchor(anchor_, bounds, std::move(card), {
+      .placement = {.side = AnchorSide::Above}, .gap = 8.0F,
+      .dismiss_on_outside_press = false, .retain_anchor_focus = true});
 }
 
-void LspDemo::Hover(const HoverEvent& event, ViewHandle anchor) {
+void LspDemo::HideTip() {
+  tip_.Cancel();
+  signature_position_.reset();
+  signature_.reset();
+  if (auto layer = std::exchange(tip_layer_, std::nullopt)) popup_.Dismiss(*layer);
+}
+
+void LspDemo::Hover(const HoverEvent& event) {
+  if (signature_position_) return;
   if (event.type == HoverEventType::Leave || !IsReady()) {
-    HideHover();
+    HideTip();
     return;
   }
   // A move supersedes the query. Keep the visible card until we know the new target.
-  hover_.Cancel();
-  hover_ = tasks_.Launch([self = shared_from_this(), point = event.position, anchor]() -> Task<void> {
+  tip_.Cancel();
+  tip_ = tasks_.Launch([self = shared_from_this(), point = event.position]() -> Task<void> {
     co_await Delay(std::chrono::milliseconds(350));
     const auto position = self->editor_.GetTextPositionAt(point);
     std::string text;
@@ -182,29 +204,107 @@ void LspDemo::Hover(const HoverEvent& event, ViewHandle anchor) {
         }
       }
     }
-    self->hover_ = {};
+    self->tip_ = {};
     if (text.empty() || self->editor_.GetTextPositionAt(point) != position) {
-      self->HideHover();
+      self->HideTip();
       co_return;
     }
-    const Rect bounds{point.x, point.y, 1, 1};
-    ViewFactory card = [text = std::move(text)] { return HoverCard(text); };
-    if (auto layer = self->hover_layer_; layer && self->popup_.UpdateAnchor(*layer, bounds) &&
-        self->popup_.Update(*layer, card)) co_return;
-    // An outside-press barrier would send Leave to the editor as soon as its own hover card opens.
-    self->hover_layer_ = self->popup_.ShowAtAnchor(anchor, bounds, std::move(card), {
-        .placement = {.side = AnchorSide::Above}, .gap = 12.0F,
-        .dismiss_on_outside_press = false, .retain_anchor_focus = true});
+    self->ShowTip({point.x, point.y, 1, 1}, [text = std::move(text)] { return TipCard(text); });
   });
 }
 
+void LspDemo::ShowSignature() {
+  const auto bounds = editor_.GetCursorRect();
+  if (!bounds || bounds->IsEmpty()) return HideTip();
+  const auto index = signature_->active_signature;
+  const auto count = signature_->signatures.size();
+  const auto& item = signature_->signatures[index];
+  std::optional<ce::LspParameterOffsets> active;
+  if (item.active_parameter) {
+    const auto& label = item.parameters[*item.active_parameter].label;
+    if (auto offsets = std::get_if<ce::LspParameterOffsets>(&label)) active = *offsets;
+  }
+  const auto hint = count > 1 ? std::to_string(index + 1) + " / " + std::to_string(count) + "   Alt+Up/Down" : "";
+  ShowTip(*bounds, [text = item.label, active, hint] { return TipCard(text, active, hint); });
+}
+
+void LspDemo::SignatureHelp(std::string trigger) {
+  const auto caret = editor_.GetCursorPosition();
+  if (!caret || !IsReady()) return;
+  const bool refresh = signature_position_.has_value();
+  if (!refresh) HideTip();
+  else tip_.Cancel();
+  signature_position_ = caret;
+  tip_ = tasks_.Launch([self = shared_from_this(), position = *caret, trigger = std::move(trigger), refresh]() -> Task<void> {
+    try {
+      if (refresh && trigger.empty()) co_await Delay(std::chrono::milliseconds(90));
+      auto help = co_await self->binding_->SignatureHelpAsync(position, trigger, refresh);
+      self->tip_ = {};
+      if (!help || self->editor_.GetCursorPosition() != position) co_return self->HideTip();
+      self->signature_ = std::move(help);
+      self->ShowSignature();
+    } catch (const std::exception&) {
+      self->tip_ = {};
+      self->HideTip();
+    }
+  });
+}
+
+bool LspDemo::HandleKey(const KeyEvent& event) {
+  if (!IsReady()) return false;
+  const auto& keys = event.modifiers;
+  if (keys == KeyModifiers{}) {
+    if (event.key == Key::F8) NextDiagnostic();
+    else if (event.key == Key::F12) GoToDefinition();
+    else if (event.key == Key::Escape && (tip_layer_ || signature_position_)) HideTip();
+    else return false;
+    return true;
+  }
+  if ((keys.control || keys.meta) && !keys.alt && event.key == Key::Space) {
+    if (!keys.shift) {
+      HideTip();
+      return false;
+    }
+    editor_.DismissCompletion();
+    SignatureHelp();
+    return true;
+  }
+  if (signature_ && keys == KeyModifiers{.alt = true} &&
+      (event.key == Key::ArrowUp || event.key == Key::ArrowDown)) {
+    const auto count = signature_->signatures.size();
+    auto& index = signature_->active_signature;
+    index = (index + (event.key == Key::ArrowUp ? count - 1 : 1)) % count;
+    ShowSignature();
+    return true;
+  }
+  return false;
+}
+
+void LspDemo::OnCursorChanged(ce::TextPosition position) {
+  // TextChanged precedes CursorChanged for the same keystroke. Preserve its pending request.
+  if (signature_position_ != position) HideTip();
+}
+
 void LspDemo::OnTextChanged(const ce::TextChangedEvent& event) {
-  HideHover();
   if (!binding_) return;
   for (const auto& diagnostic : binding_->GetDiagnostics()) {
     if (status_.Get() == diagnostic.message) status_ = "C++ language server connected";
   }
   binding_->OnTextChanged(event);
+  if (!IsReady() || event.changes.size() != 1 ||
+      (event.source != ce::EditorActionSource::IME && event.source != ce::EditorActionSource::KEYBOARD)) {
+    return HideTip();
+  }
+  const auto& input = event.changes.front().new_text;
+  // Auto-pairing may insert both parentheses while leaving the caret between them.
+  const auto trigger = input == "()" ? std::string_view("(") : std::string_view(input);
+  if (trigger.size() == 1 && binding_->IsSignatureHelpTrigger(trigger, signature_position_.has_value())) {
+    SignatureHelp(std::string(trigger));
+  } else if (signature_position_) {
+    SignatureHelp();
+  } else {
+    HideTip();
+  }
 }
 
 namespace {
@@ -267,6 +367,7 @@ View LanguageServerStatus(std::shared_ptr<LspDemo> server) {
       .With(anchor, Padding(EdgeInsets::Symmetric(5.0F, 2.0F)), PointerCursor(PointerCursorKind::Hand))
       .OnClick([server, menu, anchor, dialogs] {
         menu.Show(anchor, {
+          MenuItem("Parameter hints (Ctrl+Shift+Space)", [server] { server->SignatureHelp(); }).Enabled(server->IsReady()),
           MenuItem("Go to definition (F12)", [server] { server->GoToDefinition(); }).Enabled(server->IsReady()),
           MenuItem("Next diagnostic (F8)", [server] { server->NextDiagnostic(); }).Enabled(server->IsReady()),
           MenuItem("Format document", [server] { server->Format(false); }).Enabled(server->IsReady()),

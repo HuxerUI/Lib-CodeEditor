@@ -66,7 +66,9 @@ bool HasText(UiTest& ui, std::string_view part) {
 void Input(UiTest& ui, TextInputCommand command) {
   const auto active = ui.ActiveTextInput();
   if (!active || ui.SendTextInput({active->session_id, {command}}).result_code != TextInputResultCode::Ok) {
-    throw std::runtime_error("Editor rejected text input");
+    throw std::runtime_error(std::string(active ? "Rejected " : "No focus for ") +
+                             (command.selection_after ? "selection at " + std::to_string(command.selection_after->active)
+                                                      : "input " + command.text));
   }
   ui.Pump();
 }
@@ -76,6 +78,45 @@ void Click(UiTest& ui, const std::string& text) {
   ui.Pump(250ms);
   ui.Find(UiSelector::Text(text)).Tap();
   ui.Pump(250ms);
+}
+
+void ReplaceDocument(UiTest& ui, std::string text, TextOffset caret) {
+  ui.Pump(300ms);
+  if (!ui.ActiveTextInput()) ui.Find(UiSelector::Key("preview-editor-0")).Tap();
+  ui.Pump();
+  ui.PressKey(Key::A, {.control = true});
+  Input(ui, {.kind = TextInputCommandKind::CommitText, .text = std::move(text)});
+  Input(ui, {.selection_after = TextSelection{caret, caret}});
+}
+
+void CheckSignatureHelp(UiTest& ui) {
+  const std::string code = "void add(int a);\nvoid add(int a, int b);\nvoid f() { add(1); }";
+  const auto argument = static_cast<TextOffset>(code.find("1)"));
+  ReplaceDocument(ui, code, argument);
+  ui.PressKey(Key::Space, {.shift = true, .control = true});
+  Wait(ui, "1 / 2   Alt+Up/Down");
+  ui.PressKey(Key::ArrowDown, {.alt = true});
+  Wait(ui, "2 / 2   Alt+Up/Down");
+  ui.PressKey(Key::Escape);
+  ui.Pump(250ms);
+  if (HasText(ui, "Alt+Up/Down")) throw std::runtime_error("Signature not dismissed");
+
+  Input(ui, {.selection_after = TextSelection{argument + 1, argument + 1}});
+  Input(ui, {.kind = TextInputCommandKind::CommitText, .text = ","});
+  WaitUntil(ui, [&] { return HasText(ui, "add(int a, int b)"); }, "Missing parameter hint after comma");
+  Input(ui, {.selection_after = TextSelection{0, 0}});
+  ui.Pump(250ms);
+  if (HasText(ui, "add(int a, int b)")) throw std::runtime_error("Signature remained after leaving call");
+
+  const std::string prefix = "int area(int width, int height);\nint x = area";
+  ReplaceDocument(ui, prefix, static_cast<TextOffset>(prefix.size()));
+  Input(ui, {.kind = TextInputCommandKind::CommitText, .text = "("});
+  WaitUntil(ui, [&] { return HasText(ui, "area(int width, int height)"); }, "Missing signature after opening call");
+  ui.PressKey(Key::Escape);
+}
+
+void CheckLanguageTools(UiTest& ui) {
+  CheckSignatureHelp(ui);
 }
 
 }  // namespace
@@ -188,6 +229,8 @@ int main() try {
     throw std::runtime_error("Document formatting was not undone in one step");
   }
 
+  CheckLanguageTools(ui);
+
   ui.FindSemantics(UiSemanticSelector::Label("Light theme")).PerformSemanticAction({SemanticActionKind::Activate, {}});
   ui.PressKey(Key::B, {.control = true});
   ui.Pump(300ms);
@@ -204,6 +247,7 @@ int main() try {
   Click(ui, "Cancel");
   Wait(ui, "clangd ready");
   if (settings.ReadString().Value() != CODEEDITOR_CLANGD) throw std::runtime_error("Cancelled path was saved");
+  CheckLanguageTools(ui);
   return 0;
 } catch (const std::exception& error) {
   std::cerr << error.what() << '\n';
