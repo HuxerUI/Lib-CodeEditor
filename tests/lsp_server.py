@@ -75,6 +75,9 @@ if mode == "highlights":
 if mode == "outline":
     assert init["params"]["capabilities"]["textDocument"]["documentSymbol"]["hierarchicalDocumentSymbolSupport"]
     capabilities["documentSymbolProvider"] = True
+if mode == "folds":
+    assert init["params"]["capabilities"]["textDocument"]["foldingRange"]["lineFoldingOnly"]
+    capabilities["foldingRangeProvider"] = True
 if mode == "features":
     assert init["params"]["capabilities"]["textDocument"]["completion"]["completionItem"]["snippetSupport"]
     capabilities.update(completionProvider={"triggerCharacters": ["."]}, hoverProvider=True,
@@ -262,6 +265,11 @@ while True:
             send(id=message["id"], result=[{"name": "C", "kind": 5, "detail": "type",
                  "range": {"start": origin, "end": {"line": 1, "character": 1}},
                  "selectionRange": first, "children": [child]}])
+    if method == "textDocument/foldingRange":
+        regions = [{"startLine": 1, "endLine": 2}, {"startLine": 0, "endLine": 3},
+                   {"startLine": 1, "endLine": 2}, {"startLine": 4, "endLine": 8},
+                   {"startLine": 5, "endLine": 5}]
+        send(id=message["id"], result=None if documents[uri][1].startswith("clear") else regions)
     if method == "textDocument/definition":
         send(id=message["id"], result=[{"targetUri": "file:///header.h", "targetRange": first,
                                         "targetSelectionRange": {"start": origin, "end": origin}}])

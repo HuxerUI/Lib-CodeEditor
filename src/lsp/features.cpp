@@ -141,6 +141,26 @@ Task<std::vector<LspDocumentSymbol>> DocumentSymbols(DocumentRequest request) {
   co_return symbols;
 }
 
+Task<bool> RefreshFolds(DocumentRequest request) {
+  // Only a current server response may clear folds. Unsupported requests also return null.
+  if (!request.Current() || !request.doc->session->Supports("foldingRangeProvider")) co_return false;
+  auto reply = co_await request.Send("foldingRangeProvider", "textDocument/foldingRange", Json::object());
+  if (!request.Current()) co_return false;
+  const auto count = request.doc->active->GetLineCount();
+  auto regions = co_await RunWorker([data = std::move(reply), count] {
+    std::vector<FoldRegion> regions;
+    regions.reserve(data.size());
+    for (const auto& entry : data) {
+      const auto start = entry.at("startLine").get<std::size_t>();
+      const auto end = entry.at("endLine").get<std::size_t>();
+      if (start < end && end < count) regions.push_back({start, end});
+    }
+    return regions;
+  });
+  // The editor already normalizes duplicates and preserves matching collapsed regions.
+  co_return request.Current() && request.doc->editor.SetFoldRegions(std::move(regions));
+}
+
 Task<std::vector<LspLocation>> Locations(DocumentRequest request, const char* capability, const char* method, Json params) {
   const auto reply = co_await request.Send(capability, method, std::move(params));
   std::vector<LspLocation> targets;
@@ -222,6 +242,10 @@ Task<std::string> LspEditorBinding::HoverAsync(TextPosition position) const {
 
 Task<std::vector<LspDocumentSymbol>> LspEditorBinding::DocumentSymbolsAsync() const {
   return detail::DocumentSymbols({document_});
+}
+
+Task<bool> LspEditorBinding::RefreshFoldingRangesAsync() const {
+  return detail::RefreshFolds({document_});
 }
 
 bool LspEditorBinding::IsSignatureHelpTrigger(std::string_view input, bool retrigger) const {

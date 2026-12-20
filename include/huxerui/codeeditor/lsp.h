@@ -199,6 +199,10 @@ class LspEditorBinding {
   /// Query the outline in server order. Use selection_range for navigation.
   Task<std::vector<LspDocumentSymbol>> DocumentSymbolsAsync() const;
 
+  /// Replace the active document's fold regions on demand. A current empty response clears them.
+  /// Unsupported or stale requests leave existing folds untouched and return false.
+  Task<bool> RefreshFoldingRangesAsync() const;
+
   /// Whether this input triggers signature help. Include retrigger characters when the popup is open.
   bool IsSignatureHelpTrigger(std::string_view input, bool retrigger = false) const;
 

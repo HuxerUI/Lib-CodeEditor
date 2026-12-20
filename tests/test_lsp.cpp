@@ -197,6 +197,43 @@ TEST_CASE("Document symbols preserve nested and flat responses and reject stale 
   });
 }
 
+TEST_CASE("Folding refresh keeps nested collapse state and ignores obsolete requests", "[lsp][folds]") {
+  WithDocument("folds", "{\n{\nx\n}\n}\nend", [](auto& binding, const auto& editor) -> Task<void> {
+    auto updated = co_await binding.RefreshFoldingRangesAsync();
+    REQUIRE(updated);
+    CHECK_FALSE(editor.FoldAt(4));
+    CHECK_FALSE(editor.FoldAt(5));
+    REQUIRE(editor.FoldAt(1));
+    CHECK_FALSE(editor.IsLineVisible(2));
+    updated = co_await binding.RefreshFoldingRangesAsync();
+    REQUIRE(updated);
+    CHECK_FALSE(editor.IsLineVisible(2));
+    REQUIRE(editor.FoldAt(0));
+    CHECK_FALSE(editor.IsLineVisible(3));
+    REQUIRE(editor.UnfoldAt(0));
+    CHECK_FALSE(editor.IsLineVisible(2));
+    auto stale = binding.RefreshFoldingRangesAsync();
+    REQUIRE(editor.InsertTextAt({0, 0}, "clear"));
+    updated = co_await std::move(stale);
+    CHECK_FALSE(updated);
+    CHECK_FALSE(editor.IsLineVisible(2));
+    updated = co_await binding.RefreshFoldingRangesAsync();
+    CHECK(updated);
+    CHECK(editor.IsLineVisible(2));
+    CHECK_FALSE(editor.FoldAt(1));
+  });
+}
+
+TEST_CASE("Unsupported folding leaves application folds alone", "[lsp][folds]") {
+  WithDocument("incremental", "a\nb", [](auto& binding, const auto& editor) -> Task<void> {
+    REQUIRE(editor.SetFoldRegions({{0, 1}}));
+    REQUIRE(editor.FoldAt(0));
+    auto updated = co_await binding.RefreshFoldingRangesAsync();
+    CHECK_FALSE(updated);
+    CHECK_FALSE(editor.IsLineVisible(1));
+  });
+}
+
 TEST_CASE("Server text matches Unicode batch edits and history in both sync modes", "[lsp][sync]") {
   const std::string mode = GENERATE("incremental", "full");
   CAPTURE(mode);

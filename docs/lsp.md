@@ -81,6 +81,7 @@ For servers that only support full semantic tokens, the binding caches one revis
 | Formatting | Await `FormatAsync(tab_size, insert_spaces)` to apply the current result as one undoable edit. |
 | Rename | Await `RenameAsync(position, new_name)` to preview changes. Check each supplied version against the corresponding binding's `GetVersion()` in the same session. Review unversioned files and apply approved changes in the host. File operations are unsupported. |
 | Outline | Await `DocumentSymbolsAsync()` for the symbol tree. Use `range` for breadcrumbs and `selection_range` for navigation. Flat responses preserve `container_name`. |
+| Folding | Await `RefreshFoldingRangesAsync()` to replace editor folds on demand. The editor preserves matching collapsed regions. A current empty reply clears the fold set. |
 | Code actions | Await `CodeActionsAsync(range)` for all actions or `CodeActionsAsync(range, "quickfix")` for fixes. A collapsed range queries the caret. The binding includes relevant server diagnostics. |
 
 ### Reviewing a quick fix
