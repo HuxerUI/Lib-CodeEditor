@@ -157,31 +157,44 @@ void LspDemo::HideHover() {
 }
 
 void LspDemo::Hover(const HoverEvent& event, ViewHandle anchor) {
-  HideHover();
-  if (event.type == HoverEventType::Leave || !binding_ || !binding_->IsOpen()) return;
+  if (event.type == HoverEventType::Leave || !IsReady()) {
+    HideHover();
+    return;
+  }
+  // A move supersedes the query. Keep the visible card until we know the new target.
+  hover_.Cancel();
   hover_ = tasks_.Launch([self = shared_from_this(), point = event.position, anchor]() -> Task<void> {
-    // Delay both hit testing and the server request until the pointer settles.
     co_await Delay(std::chrono::milliseconds(350));
     const auto position = self->editor_.GetTextPositionAt(point);
-    if (!position || !self->binding_) co_return;
     std::string text;
-    for (const auto& diagnostic : self->binding_->GetDiagnostics()) {
-      if (diagnostic.range.contains(*position)) {
-        text = diagnostic.message;
-        break;
+    if (position && self->IsReady()) {
+      for (const auto& diagnostic : self->binding_->GetDiagnostics()) {
+        if (diagnostic.range.contains(*position)) {
+          text = diagnostic.message;
+          break;
+        }
+      }
+      if (text.empty()) {
+        try {
+          text = co_await self->binding_->HoverAsync(*position);
+        } catch (const std::exception&) {
+          // A failed query also invalidates the previous card.
+        }
       }
     }
-    if (text.empty()) {
-      try {
-        text = co_await self->binding_->HoverAsync(*position);
-      } catch (const std::exception&) {
-        co_return;
-      }
+    self->hover_ = {};
+    if (text.empty() || self->editor_.GetTextPositionAt(point) != position) {
+      self->HideHover();
+      co_return;
     }
-    if (text.empty() || self->editor_.GetTextPositionAt(point) != position) co_return;
-    self->hover_layer_ = self->popup_.ShowAtAnchor(anchor, {point.x, point.y, 1, 1}, [text = std::move(text)] {
-      return HoverCard(text);
-    }, {.placement = {.side = AnchorSide::Above}, .gap = 12.0F, .retain_anchor_focus = true});
+    const Rect bounds{point.x, point.y, 1, 1};
+    ViewFactory card = [text = std::move(text)] { return HoverCard(text); };
+    if (auto layer = self->hover_layer_; layer && self->popup_.UpdateAnchor(*layer, bounds) &&
+        self->popup_.Update(*layer, card)) co_return;
+    // An outside-press barrier would send Leave to the editor as soon as its own hover card opens.
+    self->hover_layer_ = self->popup_.ShowAtAnchor(anchor, bounds, std::move(card), {
+        .placement = {.side = AnchorSide::Above}, .gap = 12.0F,
+        .dismiss_on_outside_press = false, .retain_anchor_focus = true});
   });
 }
 

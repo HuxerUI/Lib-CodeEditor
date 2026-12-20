@@ -98,6 +98,25 @@ int main() try {
   ui.SendPointer({.type = PointerEventType::Move, .position = point, .device_kind = PointerDeviceKind::Mouse});
   ui.Pump(400ms);
   WaitUntil(ui, [&] { return HasText(ui, "Point"); }, "Missing type hover");
+  // A popup taking the hover away from its editor used to dismiss and reopen every few frames.
+  const auto expect_stable = [&] {
+    for (int frame = 0; frame < 35; ++frame) {
+      ui.Pump(16ms);
+      if (!HasText(ui, "Point")) throw std::runtime_error("Hover flickered");
+      std::this_thread::sleep_for(2ms);
+    }
+  };
+  expect_stable();
+  for (float offset : {0.25F, 9.0F}) {
+    ui.SendPointer({.type = PointerEventType::Move, .position = {point.x + offset, point.y},
+                    .device_kind = PointerDeviceKind::Mouse});
+    expect_stable();
+  }
+  ui.SendPointer({.type = PointerEventType::Move, .position = {bounds.x + 400, point.y},
+                  .device_kind = PointerDeviceKind::Mouse});
+  WaitUntil(ui, [&] { return !HasText(ui, "Point"); }, "Hover lingered beyond the end of the line");
+  ui.SendPointer({.type = PointerEventType::Move, .position = point, .device_kind = PointerDeviceKind::Mouse});
+  WaitUntil(ui, [&] { return HasText(ui, "Point"); }, "Hover did not reopen");
   ui.SendPointer({.type = PointerEventType::Move, .position = {5, 5}, .device_kind = PointerDeviceKind::Mouse});
   ui.Pump(300ms);
   if (HasText(ui, "Point")) throw std::runtime_error("Hover was not dismissed");
