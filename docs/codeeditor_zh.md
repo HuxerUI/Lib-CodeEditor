@@ -4,6 +4,14 @@ CodeEditor 是 HuxerUI 的声明式 View，挂载后的节点持有编辑器 Cor
 
 Controller 和文档句柄在 UI 线程使用。行列从 0 开始，列和平台文本偏移按 UTF-16 代码单元计数，字符串使用 UTF-8。文本范围是左闭右开区间，Provider 的行范围包含起止行。
 
+## 桌面端语言服务
+
+首次引入 Lib-CodeEditor 前设置 `HUXERUI_CODEEDITOR_BUILD_LSP=ON`，应用链接 `HuxerUI::CodeEditorLSP` 并包含 `<huxerui/codeeditor/lsp.h>`。该目标默认关闭。Windows、Linux 和 macOS 通过标准输入输出与应用指定的语言服务器通信。详见[接入示例](lsp.md)和[公开接口](../include/huxerui/codeeditor/lsp.h)。
+
+工作区共用一个 `LspClient`。等待 `StartAsync()` 完成后，为每个已挂载的编辑器创建 `LspEditorBinding`，通过 `OpenDocument(uri, language_id)` 打开文档。同一会话的每个 URI 只绑定一次。将每个 `TextChanged` 事件按顺序转发给 `OnTextChanged`，切换文件时在 `DocumentLoaded` 中重新打开，退出前等待 `StopAsync()` 完成。超过默认 8 MiB 限制的文档仍可本地编辑。
+
+绑定负责诊断装饰和补全。应用通过 `HoverAsync`、`DefinitionAsync` 和 `ReferencesAsync` 获取展示或导航所需的结果。`FormatAsync` 将格式化结果作为一次可撤销的编辑应用到当前文档。`RenameAsync` 只返回各文件的修改建议，应用负责核对版本、预览和写入。
+
 ## 挂载和文档
 
 在 composition 中调用 `UseCodeEditor()` 创建稳定句柄，并传给 `CodeEditor(controller, options)`。Controller 和它的副本共享一次绑定。从首次 `DocumentLoaded` 事件起可以发送命令。首次事件前和卸载后，写入返回 `false`，查询返回空值。再次挂载时创建新的 Controller。

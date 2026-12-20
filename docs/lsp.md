@@ -1,0 +1,78 @@
+# Desktop language servers
+
+The optional [LSP API](../include/huxerui/codeeditor/lsp.h) connects CodeEditor to a trusted language server over standard input and output. The host supplies the executable and workspace. This target supports Windows, Linux and macOS.
+
+## Build
+
+Enable LSP before the first use of Lib-CodeEditor in the application's CMake project. The target links `HuxerUI::CodeEditor` publicly. The default build keeps LSP disabled and does not need a JSON dependency.
+
+```cmake
+set(HUXERUI_CODEEDITOR_BUILD_LSP ON)
+huxerui_use_library(your_app
+        TARGET HuxerUI::CodeEditorLSP
+        PATH "/path/to/Lib-CodeEditor"
+)
+```
+
+CMake uses an existing `nlohmann_json::nlohmann_json` target, looks for nlohmann_json 3.12, or downloads the pinned 3.12.0 release. The JSON types stay private to the implementation.
+
+## Connect an editor
+
+Keep the client alive for the workspace. Bind each mounted editor to the running session with a distinct URI. A single-file application can keep this state together for the lifetime of the pane.
+
+```cpp
+#include <huxerui/codeeditor.h>
+#include <huxerui/codeeditor/lsp.h>
+#include <huxerui/huxerui.h>
+#include <optional>
+
+namespace ce = huxerui::codeeditor;
+using namespace huxerui;
+
+struct CppPane {
+  ce::EditorController editor;
+  ce::LspClient client{ce::LspClientOptions{.executable = "clangd"}};
+  std::optional<ce::LspEditorBinding> binding;
+
+  Task<void> Start(Uri uri) {
+    co_await client.StartAsync();
+    binding.emplace(client, editor);
+    if (!binding->OpenDocument(uri, "cpp")) binding.reset();
+  }
+
+  View Build() {
+    return ce::CodeEditor(editor).On<ce::EditorEvents::TextChanged>(
+        [this](const ce::TextChangedEvent& event) {
+          if (binding) binding->OnTextChanged(event);
+        });
+  }
+
+  Task<void> Stop() {
+    binding.reset();
+    co_await client.StopAsync();
+  }
+};
+```
+
+Use a stable pane instance that outlives its callbacks. Launch `Start(file.ToUri())` from a task scope after the editor's first `DocumentLoaded` event. Await `Stop()` before releasing the pane. Handle exceptions from startup, queries and shutdown in the calling task. A client can restart after stopping. Create fresh bindings for the new session.
+
+When a pane changes files, call `OpenDocument(new_uri, language_id)` on the current binding after `DocumentLoaded`, or call `CloseDocument()` if the new buffer should stay local. Forward each `TextChanged` event exactly once, including programmatic edits and undo. Keep UI calls on the application thread. The client queues messages in order and performs blocking I/O, JSON parsing, serialization and full snapshot reads on workers.
+
+## Editor behavior
+
+| Feature | Integration |
+| --- | --- |
+| Diagnostics | The binding owns the editor's diagnostic decorations while open. Read messages from `GetDiagnostics()`. Each publication replaces the previous one. |
+| Completion | The binding installs a provider if the server supports it. Use server trigger characters or `editor.TriggerCompletion()`. The editor handles snippets, additional edits and undo. |
+| Hover | Await `HoverAsync(position)` and display the returned text. Markdown remains source text. |
+| Navigation | Await `DefinitionAsync(position)` or `ReferencesAsync(position, include_declaration)`. The host chooses a location, opens its URI and moves the caret. |
+| Formatting | Await `FormatAsync(tab_size, insert_spaces)` to apply the current result as one undoable edit. |
+| Rename | Await `RenameAsync(position, new_name)` to preview changes. Check each supplied version against the corresponding binding's `GetVersion()` in the same session. Review unversioned files and apply approved changes in the host. File operations are unsupported. |
+
+Positions use zero-based UTF-16 columns. The client accepts full or incremental document sync. Queries return empty results when unsupported or superseded by a document change. Cancel an obsolete task if the caret moves without editing the document. Versioned diagnostics for old revisions are ignored. The client cannot identify a stale publication when the server omits its version.
+
+The default request timeout is 15 seconds. The default document limit is 8 MiB of UTF-8. An oversized file stays editable locally. Crossing the limit closes its binding. Call `OpenDocument` again after shrinking the file, or configure `max_document_bytes` before starting the client. Zero removes this limit. Prefer incremental servers for large buffers because full synchronization sends the entire document after each action.
+
+## Tests
+
+Configure a standalone desktop build with `-DHUXERUI_CODEEDITOR_BUILD_LSP=ON`. Build `codeeditor_lsp_tests` and run `ctest --test-dir <build-dir> -R codeeditor_lsp_tests --output-on-failure`. CMake enables the deterministic stdio scenarios when it finds Python 3 and the live C++ integration tests when it finds clangd.
