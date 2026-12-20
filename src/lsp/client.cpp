@@ -48,11 +48,14 @@ Task<void> LspSession::Start() {
 
   Json action_kinds = {"", "quickfix", "refactor", "refactor.extract", "refactor.inline", "refactor.rewrite",
                        "source", "source.organizeImports", "source.fixAll"};
+  Json symbol_kinds = Json::array();
+  for (int kind = 1; kind <= static_cast<int>(LspSymbolKind::TypeParameter); ++kind) symbol_kinds.push_back(kind);
   Json text_document = {
       {"synchronization", {{"didSave", true}}},
       {"semanticTokens", SemanticTokenCapabilities()},
       {"inlayHint", Json::object()},
       {"documentHighlight", Json::object()},
+      {"documentSymbol", {{"hierarchicalDocumentSymbolSupport", true}, {"symbolKind", {{"valueSet", symbol_kinds}}}}},
       {"publishDiagnostics", {{"versionSupport", true}, {"dataSupport", true}}},
       {"codeAction", {{"codeActionLiteralSupport", {{"codeActionKind", {{"valueSet", std::move(action_kinds)}}}}},
                       {"isPreferredSupport", true}, {"disabledSupport", true}, {"dataSupport", true},

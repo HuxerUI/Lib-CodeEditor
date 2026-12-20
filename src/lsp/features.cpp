@@ -106,6 +106,41 @@ Task<std::optional<LspSignatureHelp>> SignatureHelp(DocumentRequest request, Tex
   co_return help;
 }
 
+LspSymbolKind SymbolKind(const Json& entry) {
+  const int kind = entry.value("kind", 0);
+  return kind > 0 && kind <= static_cast<int>(LspSymbolKind::TypeParameter)
+      ? static_cast<LspSymbolKind>(kind) : LspSymbolKind::Unknown;
+}
+
+std::vector<LspDocumentSymbol> ReadOutline(const Json& entries) {
+  std::vector<LspDocumentSymbol> symbols;
+  symbols.reserve(entries.size());
+  for (const auto& entry : entries) {
+    auto& symbol = symbols.emplace_back();
+    symbol.name = entry.at("name").get<std::string>();
+    symbol.kind = SymbolKind(entry);
+    if (entry.contains("location")) {
+      // SymbolInformation supplies only one range. Its container name is not a unique parent identifier.
+      symbol.range = symbol.selection_range = ReadRange(entry.at("location").at("range"));
+      symbol.container_name = entry.value("containerName", "");
+    } else {
+      symbol.range = ReadRange(entry.at("range"));
+      symbol.selection_range = ReadRange(entry.at("selectionRange"));
+      symbol.detail = entry.value("detail", "");
+      if (entry.contains("children")) symbol.children = ReadOutline(entry.at("children"));
+    }
+  }
+  return symbols;
+}
+
+Task<std::vector<LspDocumentSymbol>> DocumentSymbols(DocumentRequest request) {
+  auto reply = co_await request.Send("documentSymbolProvider", "textDocument/documentSymbol", Json::object());
+  if (reply.empty()) co_return std::vector<LspDocumentSymbol>{};
+  auto symbols = co_await RunWorker(ReadOutline, std::move(reply));
+  if (!request.Current()) co_return std::vector<LspDocumentSymbol>{};
+  co_return symbols;
+}
+
 Task<std::vector<LspLocation>> Locations(DocumentRequest request, const char* capability, const char* method, Json params) {
   const auto reply = co_await request.Send(capability, method, std::move(params));
   std::vector<LspLocation> targets;
@@ -183,6 +218,10 @@ Task<CompletionResult> LspDocument::ProvideCompletions(CompletionContext context
 
 Task<std::string> LspEditorBinding::HoverAsync(TextPosition position) const {
   return detail::Hover({document_}, position);
+}
+
+Task<std::vector<LspDocumentSymbol>> LspEditorBinding::DocumentSymbolsAsync() const {
+  return detail::DocumentSymbols({document_});
 }
 
 bool LspEditorBinding::IsSignatureHelpTrigger(std::string_view input, bool retrigger) const {

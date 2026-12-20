@@ -160,6 +160,43 @@ TEST_CASE("A failed language server launch leaves the client stopped", "[lsp]") 
 }
 
 #ifdef CODEEDITOR_PYTHON
+void WithDocument(std::string mode, std::string text,
+                  std::function<Task<void>(ce::LspEditorBinding&, const ce::EditorController&)> check) {
+  Editor view;
+  Run([&]() -> Task<void> {
+    ce::LspClient client({.executable = CODEEDITOR_PYTHON, .arguments = {CODEEDITOR_LSP_SERVER, mode}});
+    co_await client.StartAsync();
+    REQUIRE(view.controller.LoadDocument(ce::Document(text)));
+    auto& binding = view.binding.emplace(client, view.controller);
+    REQUIRE(binding.OpenDocument(Uri("file:///test.cpp"), "cpp"));
+    co_await check(binding, view.controller);
+    co_await client.StopAsync();
+  }, &view);
+}
+
+TEST_CASE("Document symbols preserve nested and flat responses and reject stale results", "[lsp][outline]") {
+  WithDocument("outline", "C f\n}", [](auto& binding, const auto& editor) -> Task<void> {
+    auto symbols = co_await binding.DocumentSymbolsAsync();
+    REQUIRE(symbols.size() == 1);
+    CHECK(symbols[0].kind == ce::LspSymbolKind::Class);
+    CHECK(symbols[0].detail == "type");
+    CHECK(symbols[0].range.end == ce::TextPosition{1, 1});
+    CHECK(symbols[0].selection_range.end == ce::TextPosition{0, 1});
+    REQUIRE(symbols[0].children.size() == 1);
+    CHECK(symbols[0].children.front().name == "f");
+    auto stale = binding.DocumentSymbolsAsync();
+    REQUIRE(editor.InsertText("flat"));
+    auto old = co_await std::move(stale);
+    CHECK(old.empty());
+    auto flat = co_await binding.DocumentSymbolsAsync();
+    REQUIRE(flat.size() == 1);
+    CHECK(flat[0].kind == ce::LspSymbolKind::Unknown);
+    CHECK(flat[0].container_name == "scope");
+    CHECK(flat[0].selection_range == flat[0].range);
+    CHECK(flat[0].children.empty());
+  });
+}
+
 TEST_CASE("Server text matches Unicode batch edits and history in both sync modes", "[lsp][sync]") {
   const std::string mode = GENERATE("incremental", "full");
   CAPTURE(mode);
@@ -724,6 +761,10 @@ TEST_CASE("clangd diagnoses and resolves symbols in an unsaved buffer", "[lsp][c
     const auto& diagnostics = view.binding->GetDiagnostics();
     REQUIRE(std::ranges::any_of(diagnostics, [](const auto& item) {
       return item.range.start == ce::TextPosition{0, 8} && item.message.find("missing_symbol") != std::string::npos;
+    }));
+    auto symbols = co_await view.binding->DocumentSymbolsAsync();
+    CHECK(std::ranges::any_of(symbols, [](const auto& symbol) {
+      return symbol.name == "foo" && symbol.selection_range.start == ce::TextPosition{1, 4};
     }));
     auto definitions = co_await view.binding->DefinitionAsync({2, 11});
     auto highlights = co_await view.binding->DocumentHighlightsAsync({2, 11});

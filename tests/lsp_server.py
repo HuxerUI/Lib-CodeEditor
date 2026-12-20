@@ -72,6 +72,9 @@ if mode == "signatures":
 if mode == "highlights":
     assert "documentHighlight" in init["params"]["capabilities"]["textDocument"]
     capabilities["documentHighlightProvider"] = True
+if mode == "outline":
+    assert init["params"]["capabilities"]["textDocument"]["documentSymbol"]["hierarchicalDocumentSymbolSupport"]
+    capabilities["documentSymbolProvider"] = True
 if mode == "features":
     assert init["params"]["capabilities"]["textDocument"]["completion"]["completionItem"]["snippetSupport"]
     capabilities.update(completionProvider={"triggerCharacters": ["."]}, hoverProvider=True,
@@ -250,6 +253,15 @@ while True:
                    {"range": {"start": {"line": 1, "character": 2}, "end": {"line": 1, "character": 3}}}]
         send(id=message["id"], result=results if at["character"] else None)
         publish(uri, version, f"highlights {highlight_requests} at {at['character']}")
+    if method == "textDocument/documentSymbol":
+        child = {"name": "f", "kind": 6, "range": first, "selectionRange": first}
+        if documents[uri][1].startswith("flat"):
+            send(id=message["id"], result=[{"name": "C", "kind": 999, "containerName": "scope",
+                                            "location": {"uri": uri, "range": first}}])
+        else:
+            send(id=message["id"], result=[{"name": "C", "kind": 5, "detail": "type",
+                 "range": {"start": origin, "end": {"line": 1, "character": 1}},
+                 "selectionRange": first, "children": [child]}])
     if method == "textDocument/definition":
         send(id=message["id"], result=[{"targetUri": "file:///header.h", "targetRange": first,
                                         "targetSelectionRange": {"start": origin, "end": origin}}])

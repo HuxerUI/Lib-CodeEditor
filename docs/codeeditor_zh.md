@@ -28,6 +28,8 @@ Controller 和文档句柄在 UI 线程使用。行列从 0 开始，列和平�
 
 同一文档的多处修改可一次撤销。已过期、已禁用、涉及其他文件或需要执行命令的操作不会被部分应用。跨文件建议可通过 `edits` 审阅，客户端不会执行服务器命令或直接改写磁盘文件。
 
+通过 `DocumentSymbolsAsync()` 获取文件大纲。`range` 表示整个符号的范围，`selection_range` 用于跳转。树状结果保留子节点，扁平结果保留 `container_name`。
+
 ## 挂载和文档
 
 在 composition 中调用 `UseCodeEditor()` 创建稳定句柄，并传给 `CodeEditor(controller, options)`。Controller 和它的副本共享一次绑定。从首次 `DocumentLoaded` 事件起可以发送命令。首次事件前和卸载后，写入返回 `false`，查询返回空值。再次挂载时创建新的 Controller。

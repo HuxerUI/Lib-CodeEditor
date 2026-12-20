@@ -75,6 +75,24 @@ struct LspLocation {
   TextRange range;
 };
 
+/// Symbol categories use the numeric values from the language server protocol.
+enum class LspSymbolKind {
+  Unknown = 0, File, Module, Namespace, Package, Class, Method, Property, Field, Constructor,
+  Enum, Interface, Function, Variable, Constant, String, Number, Boolean, Array, Object, Key,
+  Null, EnumMember, Struct, Event, Operator, TypeParameter
+};
+
+/// A document outline entry. Flat responses supply a container name instead of children.
+struct LspDocumentSymbol {
+  std::string name;
+  LspSymbolKind kind = LspSymbolKind::Unknown;
+  std::string detail;
+  std::string container_name;
+  TextRange range;
+  TextRange selection_range;
+  std::vector<LspDocumentSymbol> children;
+};
+
 /// Half-open UTF-16 offsets within a signature label, independent of the document.
 struct LspParameterOffsets {
   std::size_t start;
@@ -177,6 +195,9 @@ class LspEditorBinding {
 
   /// Queries occurrences without changing the editor. Also available when automatic highlighting is off.
   Task<LineDecorations<DocumentHighlight>> DocumentHighlightsAsync(TextPosition position) const;
+
+  /// Query the outline in server order. Use selection_range for navigation.
+  Task<std::vector<LspDocumentSymbol>> DocumentSymbolsAsync() const;
 
   /// Whether this input triggers signature help. Include retrigger characters when the popup is open.
   bool IsSignatureHelpTrigger(std::string_view input, bool retrigger = false) const;
