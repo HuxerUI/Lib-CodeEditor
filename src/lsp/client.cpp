@@ -69,6 +69,8 @@ Task<void> LspSession::Start() {
                                                    {"parameterInformation", {{"labelOffsetSupport", true}}},
                                                    {"activeParameterSupport", true}}}}},
       {"hover", {{"contentFormat", {"plaintext", "markdown"}}}},
+      {"typeDefinition", {{"linkSupport", true}}},
+      {"implementation", {{"linkSupport", true}}},
       {"definition", {{"linkSupport", true}}}};
   Json workspace = {{"workspaceEdit", {{"documentChanges", true}}},
                     {"symbol", {{"symbolKind", {{"valueSet", std::move(symbol_kinds)}}}}},

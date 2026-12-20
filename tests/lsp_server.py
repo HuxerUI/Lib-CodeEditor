@@ -86,6 +86,10 @@ if mode == "workspace":
     symbol = init["params"]["capabilities"]["workspace"]["symbol"]
     assert 26 in symbol["symbolKind"]["valueSet"] and "resolveSupport" not in symbol
     capabilities["workspaceSymbolProvider"] = True
+if mode == "navigation":
+    client = init["params"]["capabilities"]["textDocument"]
+    assert client["typeDefinition"]["linkSupport"] and client["implementation"]["linkSupport"]
+    capabilities.update(typeDefinitionProvider=True, implementationProvider=True)
 if mode == "features":
     assert init["params"]["capabilities"]["textDocument"]["completion"]["completionItem"]["snippetSupport"]
     capabilities.update(completionProvider={"triggerCharacters": ["."]}, hoverProvider=True,
@@ -300,6 +304,13 @@ while True:
                    {"name": "missing", "kind": 1, "location": {"uri": "file:///skip.h"}},
                    {"name": "Foo", "kind": 999, "location": {"uri": "file:///impl.cpp", "range": first}}]
         send(id=message["id"], result=matches if params["query"] else None)
+    if method == "textDocument/typeDefinition":
+        assert params["position"] == first["end"]
+        send(id=message["id"], result={"uri": "file:///type.h", "range": bad})
+    if method == "textDocument/implementation":
+        links = [{"targetUri": "file:///" + name, "targetRange": bad, "targetSelectionRange": first}
+                 for name in ("foo.cpp", "bar.cpp")]
+        send(id=message["id"], result=None if params["position"] == origin else links)
     if method == "textDocument/definition":
         send(id=message["id"], result=[{"targetUri": "file:///header.h", "targetRange": first,
                                         "targetSelectionRange": {"start": origin, "end": origin}}])

@@ -320,6 +320,16 @@ Task<std::vector<LspLocation>> LspEditorBinding::DefinitionAsync(TextPosition po
                            {{"position", detail::Position(position)}});
 }
 
+Task<std::vector<LspLocation>> LspEditorBinding::TypeDefinitionAsync(TextPosition position) const {
+  return detail::Locations({document_}, "typeDefinitionProvider", "textDocument/typeDefinition",
+                           {{"position", detail::Position(position)}});
+}
+
+Task<std::vector<LspLocation>> LspEditorBinding::ImplementationAsync(TextPosition position) const {
+  return detail::Locations({document_}, "implementationProvider", "textDocument/implementation",
+                           {{"position", detail::Position(position)}});
+}
+
 Task<std::vector<LspLocation>> LspEditorBinding::ReferencesAsync(TextPosition position, bool include_declaration) const {
   return detail::Locations({document_}, "referencesProvider", "textDocument/references",
                            {{"position", detail::Position(position)},

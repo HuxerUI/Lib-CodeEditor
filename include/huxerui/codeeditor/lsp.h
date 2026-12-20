@@ -227,6 +227,12 @@ class LspEditorBinding {
   /// Returns possible definitions without changing the selection or opening files.
   Task<std::vector<LspLocation>> DefinitionAsync(TextPosition position) const;
 
+  /// Returns definitions of the type of the symbol at the given position.
+  Task<std::vector<LspLocation>> TypeDefinitionAsync(TextPosition position) const;
+
+  /// Returns implementations of the symbol without moving the caret.
+  Task<std::vector<LspLocation>> ImplementationAsync(TextPosition position) const;
+
   /// Finds workspace references, optionally including the symbol's declaration.
   Task<std::vector<LspLocation>> ReferencesAsync(TextPosition position, bool include_declaration = true) const;
 

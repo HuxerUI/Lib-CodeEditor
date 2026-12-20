@@ -300,6 +300,28 @@ TEST_CASE("Workspace symbol search is independent of open editors", "[lsp][works
   });
 }
 
+TEST_CASE("Type and implementation navigation preserve targets and leave the caret alone", "[lsp][navigation]") {
+  WithDocument("navigation", "abc", [](auto& binding, const auto& editor) -> Task<void> {
+    REQUIRE(editor.SetCursorPosition({0, 2}));
+    auto types = co_await binding.TypeDefinitionAsync({0, 1});
+    REQUIRE(types.size() == 1);
+    CHECK(types.front().uri.ToString() == "file:///type.h");
+    CHECK(types.front().range.end.column == 3);
+    auto targets = co_await binding.ImplementationAsync({0, 1});
+    REQUIRE(targets.size() == 2);
+    CHECK(targets[0].uri.ToString() == "file:///foo.cpp");
+    CHECK(targets[1].uri.ToString() == "file:///bar.cpp");
+    CHECK(targets[1].range == ce::TextRange{{0, 0}, {0, 1}});
+    targets = co_await binding.ImplementationAsync({0, 0});
+    CHECK(targets.empty());
+    CHECK(editor.GetCursorPosition() == ce::TextPosition{0, 2});
+    auto pending = binding.TypeDefinitionAsync({0, 1});
+    REQUIRE(editor.InsertText("x"));
+    types = co_await std::move(pending);
+    CHECK(types.empty());
+  });
+}
+
 TEST_CASE("Server text matches Unicode batch edits and history in both sync modes", "[lsp][sync]") {
   const std::string mode = GENERATE("incremental", "full");
   CAPTURE(mode);
