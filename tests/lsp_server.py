@@ -59,6 +59,11 @@ if mode.startswith("save-"):
     capabilities["textDocumentSync"]["save"] = {
         "save-uri": True, "save-text": {"includeText": True}, "save-off": False
     }[mode]
+if mode == "signatures":
+    help_options = init["params"]["capabilities"]["textDocument"]["signatureHelp"]
+    assert help_options["contextSupport"] and help_options["signatureInformation"]["activeParameterSupport"]
+    assert help_options["signatureInformation"]["parameterInformation"]["labelOffsetSupport"]
+    capabilities["signatureHelpProvider"] = {"triggerCharacters": ["("], "retriggerCharacters": [","]}
 if mode == "highlights":
     assert "documentHighlight" in init["params"]["capabilities"]["textDocument"]
     capabilities["documentHighlightProvider"] = True
@@ -173,6 +178,24 @@ while True:
         assert params["id"] == request_id
         send(id=request_id, result={"contents": "too late"})
         publish(name, documents[name][0], "cancelled")
+    if method == "textDocument/signatureHelp":
+        context = params["context"]
+        kind = context["triggerKind"]
+        assert uri in documents and params["position"]["line"] == 0
+        if kind == 2:
+            assert context["triggerCharacter"] == ("," if context["isRetrigger"] else "(")
+            signature = {"label": "f(\U0001F642, n)", "activeParameter": 1,
+                         "documentation": {"kind": "markdown", "value": "**call**"},
+                         "parameters": [{"label": [2, 4]}, {"label": "n", "documentation": "count"}]}
+            send(id=message["id"], result={"signatures": [{"label": "f()"}, signature],
+                                            "activeSignature": 1, "activeParameter": 0})
+        elif kind == 3:
+            assert context == {"triggerKind": 3, "isRetrigger": True}
+            send(id=message["id"], result=None)
+        else:
+            assert context == {"triggerKind": 1, "isRetrigger": False}
+            send(id=message["id"], result={"signatures": [{"label": "f(a)", "parameters": [{"label": "a"}]}],
+                                            "activeSignature": 99, "activeParameter": 42})
     if method == "textDocument/documentHighlight":
         highlight_requests += 1
         at = params["position"]

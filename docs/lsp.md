@@ -75,10 +75,13 @@ For servers that only support full semantic tokens, the binding caches one revis
 | Diagnostics | The binding owns the editor's diagnostic decorations while open. Read messages from `GetDiagnostics()`. Each publication replaces the previous one. |
 | Completion | The binding installs a provider if the server supports it. Use server trigger characters or `editor.TriggerCompletion()`. The editor handles snippets, additional edits and undo. |
 | Hover | Await `HoverAsync(position)` and display the returned text. Markdown remains source text. |
+| Signature help | Check `IsSignatureHelpTrigger(input, popup_open)` after forwarding the edit. Await `SignatureHelpAsync(caret, input, popup_open)` or use `SignatureHelpAsync(caret)` for a manual request. Close the popup on an empty result. |
 | Document highlights | Enable `document_highlights` to highlight reads, writes and other occurrences after the caret settles for 150 ms. Use `DocumentHighlightsAsync(position)` for a query without changing decorations. |
 | Navigation | Await `DefinitionAsync(position)` or `ReferencesAsync(position, include_declaration)`. The host chooses a location, opens its URI and moves the caret. |
 | Formatting | Await `FormatAsync(tab_size, insert_spaces)` to apply the current result as one undoable edit. |
 | Rename | Await `RenameAsync(position, new_name)` to preview changes. Check each supplied version against the corresponding binding's `GetVersion()` in the same session. Review unversioned files and apply approved changes in the host. File operations are unsupported. |
+
+Use `signatures[active_signature]` to show the active overload. Its optional `active_parameter` identifies the argument. A parameter label is either a string or a pair of half-open UTF-16 offsets in the signature label. Convert offsets before slicing UTF-8 text.
 
 Positions use zero-based UTF-16 columns. The client accepts full or incremental document sync. Queries return empty results when unsupported or superseded by a document change. Cancel an obsolete task if the caret moves without editing the document. Versioned diagnostics for old revisions are ignored. The client cannot identify a stale publication when the server omits its version.
 

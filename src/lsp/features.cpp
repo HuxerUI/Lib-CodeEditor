@@ -46,6 +46,18 @@ bool FitsDocument(const Document& document, TextRange range) {
   return range.end.line < document.GetLineCount() && valid(range.start) && valid(range.end);
 }
 
+bool HasTrigger(const Json& provider, const char* key, std::string_view character) {
+  const auto triggers = provider.find(key);
+  if (triggers == provider.end()) return false;
+  return std::any_of(triggers->begin(), triggers->end(), [character](const Json& value) {
+    return value.is_string() && value.get_ref<const std::string&>() == character;
+  });
+}
+
+const std::string& MarkupText(const Json& value) {
+  return (value.is_string() ? value : value.at("value")).get_ref<const std::string&>();
+}
+
 Task<std::string> Hover(DocumentRequest request, TextPosition position) {
   Json params = {{"position", Position(position)}};
   const auto reply = co_await request.Send("hoverProvider", "textDocument/hover", std::move(params));
@@ -54,7 +66,7 @@ Task<std::string> Hover(DocumentRequest request, TextPosition position) {
   std::string text;
   auto append = [&](const Json& part) {
     if (!text.empty()) text += "\n\n";
-    text += (part.is_string() ? part : part.at("value")).get_ref<const std::string&>();
+    text += MarkupText(part);
   };
   if (contents.is_array()) {
     for (const auto& part : contents) append(part);
@@ -62,6 +74,51 @@ Task<std::string> Hover(DocumentRequest request, TextPosition position) {
     append(contents);
   }
   co_return text;
+}
+
+LspParameter ReadParameter(const Json& entry) {
+  LspParameter parameter;
+  const auto& label = entry.at("label");
+  if (label.is_string()) {
+    parameter.label = label.get<std::string>();
+  } else {
+    if (!label.is_array() || label.size() != 2 || !label[0].is_number_integer() || !label[1].is_number_integer() ||
+        label[0] < 0 || label[0] > label[1] || label[1] > INT32_MAX) {
+      throw std::runtime_error("Invalid LSP signature parameter offsets");
+    }
+    parameter.label = LspParameterOffsets{label[0].get<std::size_t>(), label[1].get<std::size_t>()};
+  }
+  if (entry.contains("documentation")) parameter.documentation = MarkupText(entry.at("documentation"));
+  return parameter;
+}
+
+Task<std::optional<LspSignatureHelp>> SignatureHelp(DocumentRequest request, TextPosition position,
+                                                     std::string character, bool retrigger) {
+  // A refresh without a trigger character follows a content or caret change.
+  const int kind = !character.empty() ? 2 : retrigger ? 3 : 1;
+  Json context = {{"triggerKind", kind}, {"isRetrigger", retrigger}};
+  if (!character.empty()) context["triggerCharacter"] = std::move(character);
+  Json params = {{"position", Position(position)}, {"context", std::move(context)}};
+  const auto reply = co_await request.Send("signatureHelpProvider", "textDocument/signatureHelp", std::move(params));
+  if (reply.is_null() || reply.at("signatures").empty()) co_return std::nullopt;
+  LspSignatureHelp help;
+  const auto& signatures = reply.at("signatures");
+  const auto selected = reply.value("activeSignature", std::size_t{0});
+  if (selected < signatures.size()) help.active_signature = selected;
+  const auto active = reply.value("activeParameter", std::size_t{0});
+  for (const auto& entry : signatures) {
+    auto& signature = help.signatures.emplace_back();
+    signature.label = entry.at("label").get<std::string>();
+    if (entry.contains("documentation")) signature.documentation = MarkupText(entry.at("documentation"));
+    if (const auto parameters = entry.find("parameters"); parameters != entry.end()) {
+      for (const auto& param : *parameters) signature.parameters.push_back(ReadParameter(param));
+    }
+    if (!signature.parameters.empty()) {
+      const auto index = entry.value("activeParameter", active);
+      signature.active_parameter = index < signature.parameters.size() ? index : 0;
+    }
+  }
+  co_return help;
 }
 
 Task<std::vector<LspLocation>> Locations(DocumentRequest request, const char* capability, const char* method, Json params) {
@@ -125,12 +182,7 @@ Task<std::vector<LspFileEdits>> Rename(DocumentRequest request, TextPosition pos
 
 bool LspDocument::IsTriggerCharacter(std::string_view character) const {
   if (!Current()) return false;
-  const auto& provider = session->Capabilities().at("completionProvider");
-  const auto triggers = provider.find("triggerCharacters");
-  if (triggers == provider.end()) return false;
-  return std::any_of(triggers->begin(), triggers->end(), [character](const Json& value) {
-    return value.is_string() && value.get_ref<const std::string&>() == character;
-  });
+  return HasTrigger(session->Capabilities().at("completionProvider"), "triggerCharacters", character);
 }
 
 Task<CompletionResult> LspDocument::ProvideCompletions(CompletionContext context) {
@@ -187,6 +239,18 @@ Task<CompletionResult> LspDocument::ProvideCompletions(CompletionContext context
 
 Task<std::string> LspEditorBinding::HoverAsync(TextPosition position) const {
   return detail::Hover({document_}, position);
+}
+
+bool LspEditorBinding::IsSignatureHelpTrigger(std::string_view input, bool retrigger) const {
+  if (!IsOpen() || !document_->session->Supports("signatureHelpProvider")) return false;
+  const auto& provider = document_->session->Capabilities().at("signatureHelpProvider");
+  return detail::HasTrigger(provider, "triggerCharacters", input) ||
+         (retrigger && detail::HasTrigger(provider, "retriggerCharacters", input));
+}
+
+Task<std::optional<LspSignatureHelp>> LspEditorBinding::SignatureHelpAsync(TextPosition position,
+    std::string trigger_character, bool retrigger) const {
+  return detail::SignatureHelp({document_}, position, std::move(trigger_character), retrigger);
 }
 
 Task<std::vector<LspLocation>> LspEditorBinding::DefinitionAsync(TextPosition position) const {

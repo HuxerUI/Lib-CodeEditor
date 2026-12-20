@@ -53,6 +53,10 @@ Task<void> LspSession::Start() {
       {"documentHighlight", Json::object()},
       {"publishDiagnostics", {{"versionSupport", true}}},
       {"completion", {{"contextSupport", true}, {"completionItem", {{"snippetSupport", true}}}}},
+      {"signatureHelp", {{"contextSupport", true},
+                         {"signatureInformation", {{"documentationFormat", {"plaintext", "markdown"}},
+                                                   {"parameterInformation", {{"labelOffsetSupport", true}}},
+                                                   {"activeParameterSupport", true}}}}},
       {"hover", {{"contentFormat", {"plaintext", "markdown"}}}},
       {"definition", {{"linkSupport", true}}}};
   Json workspace = {{"workspaceEdit", {{"documentChanges", true}}},

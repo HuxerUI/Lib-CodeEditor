@@ -362,6 +362,52 @@ TEST_CASE("Automatic highlights cancel obsolete requests and reuse results for t
   }, &view);
 }
 
+TEST_CASE("Signature help preserves overloads, parameter offsets and retrigger context", "[lsp][signature]") {
+  Editor view;
+  Run([&]() -> Task<void> {
+    ce::LspClient client({.executable = CODEEDITOR_PYTHON, .arguments = {CODEEDITOR_LSP_SERVER, "signatures"}});
+    co_await client.StartAsync();
+    REQUIRE(view.controller.LoadDocument(ce::Document("f(1,")));
+    auto& binding = view.binding.emplace(client, view.controller);
+    REQUIRE(binding.OpenDocument(Uri("file:///call.cpp"), "cpp"));
+    CHECK(binding.IsSignatureHelpTrigger("("));
+    CHECK(binding.IsSignatureHelpTrigger("(", true));
+    CHECK_FALSE(binding.IsSignatureHelpTrigger(","));
+    CHECK(binding.IsSignatureHelpTrigger(",", true));
+    CHECK_FALSE(binding.IsSignatureHelpTrigger("x", true));
+    auto first = co_await binding.SignatureHelpAsync({0, 2}, "(");
+    REQUIRE(first);
+    REQUIRE(first->signatures.size() == 2);
+    CHECK(first->active_signature == 1);
+    CHECK_FALSE(first->signatures[0].active_parameter);
+    const auto& second = first->signatures[1];
+    CHECK(second.label == "f(\xF0\x9F\x99\x82, n)");
+    CHECK(second.documentation == "**call**");
+    REQUIRE(second.parameters.size() == 2);
+    CHECK(second.active_parameter == 1);
+    const auto offsets = std::get<ce::LspParameterOffsets>(second.parameters[0].label);
+    CHECK(offsets.start == 2);
+    CHECK(offsets.end == 4);
+    CHECK(std::get<std::string>(second.parameters[1].label) == "n");
+    CHECK(second.parameters[1].documentation == "count");
+    auto retriggered = co_await binding.SignatureHelpAsync({0, 4}, ",", true);
+    REQUIRE(retriggered);
+    auto changed = co_await binding.SignatureHelpAsync({0, 4}, {}, true);
+    CHECK_FALSE(changed);
+    auto invoked = co_await binding.SignatureHelpAsync({0, 4});
+    REQUIRE(invoked);
+    CHECK(invoked->active_signature == 0);
+    CHECK(invoked->signatures.at(0).active_parameter == 0);
+    auto stale = binding.SignatureHelpAsync({0, 4});
+    REQUIRE(view.controller.InsertText("x"));
+    auto obsolete = co_await std::move(stale);
+    CHECK_FALSE(obsolete);
+    binding.CloseDocument();
+    CHECK_FALSE(binding.IsSignatureHelpTrigger("("));
+    co_await client.StopAsync();
+  }, &view);
+}
+
 TEST_CASE("An oversized document stays editable without language services", "[lsp][sync]") {
   Editor view;
   Run([&]() -> Task<void> {
@@ -594,7 +640,8 @@ TEST_CASE("clangd diagnoses and resolves symbols in an unsaved buffer", "[lsp][c
   Run([&]() -> Task<void> {
     ce::LspClient client({.executable = CODEEDITOR_CLANGD, .arguments = {"--background-index=false", "--clang-tidy=false"}});
     co_await client.StartAsync();
-    REQUIRE(view.controller.LoadDocument(ce::Document("int x = missing_symbol;\nint foo = 1;\nint bar = foo;\n")));
+    REQUIRE(view.controller.LoadDocument(ce::Document("int x = missing_symbol;\nint foo = 1;\nint bar = foo;\n"
+                                                       "int sum(int a, int b);\nint value = sum(1, 2);\n")));
     const auto uri = File((std::filesystem::temp_directory_path() / "codeeditor_lsp_test.cpp").u8string()).ToUri();
     view.binding.emplace(client, view.controller, ce::LspEditorOptions{.semantic_highlighting = true, .inlay_hints = true});
     REQUIRE(view.binding->OpenDocument(uri, "cpp"));
@@ -609,6 +656,11 @@ TEST_CASE("clangd diagnoses and resolves symbols in an unsaved buffer", "[lsp][c
     REQUIRE(highlights.contains(1));
     REQUIRE(highlights.contains(2));
     CHECK(highlights.at(2).front().column == 10);
+    auto help = co_await view.binding->SignatureHelpAsync({4, 19});
+    REQUIRE(help);
+    const auto& signature = help->signatures.at(help->active_signature);
+    CHECK(signature.label.find("sum") != std::string::npos);
+    CHECK(signature.active_parameter == 1);
     REQUIRE(definitions.size() == 1);
     CHECK(definitions.front().range == ce::TextRange{{1, 4}, {1, 7}});
     auto hover = co_await view.binding->HoverAsync({2, 11});

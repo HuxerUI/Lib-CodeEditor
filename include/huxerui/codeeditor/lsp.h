@@ -11,6 +11,8 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <variant>
 #include <vector>
 
 namespace huxerui::codeeditor {
@@ -72,6 +74,31 @@ struct LspLocation {
   TextRange range;
 };
 
+/// Half-open UTF-16 offsets within a signature label, independent of the document.
+struct LspParameterOffsets {
+  std::size_t start;
+  std::size_t end;
+};
+
+struct LspParameter {
+  /// Preserve the server's exact offsets when two parameters have identical text.
+  std::variant<std::string, LspParameterOffsets> label;
+  std::string documentation;
+};
+
+struct LspSignature {
+  std::string label;
+  std::string documentation;
+  std::vector<LspParameter> parameters;
+  /// Zero-based parameter index for this overload, absent for a parameterless call.
+  std::optional<std::size_t> active_parameter;
+};
+
+struct LspSignatureHelp {
+  std::vector<LspSignature> signatures;
+  std::size_t active_signature = 0;
+};
+
 /// @brief A proposed batch for one file. The server may omit its document version.
 struct LspFileEdits {
   Uri uri;
@@ -130,6 +157,14 @@ class LspEditorBinding {
 
   /// Queries occurrences without changing the editor. Also available when automatic highlighting is off.
   Task<LineDecorations<DocumentHighlight>> DocumentHighlightsAsync(TextPosition position) const;
+
+  /// Whether this input triggers signature help. Include retrigger characters when the popup is open.
+  bool IsSignatureHelpTrigger(std::string_view input, bool retrigger = false) const;
+
+  /// Query call signatures at the caret. Omit the character for explicit invocation or a content change.
+  Task<std::optional<LspSignatureHelp>> SignatureHelpAsync(TextPosition position,
+                                                          std::string trigger_character = {},
+                                                          bool retrigger = false) const;
 
   /// Returns possible definitions without changing the selection or opening files.
   Task<std::vector<LspLocation>> DefinitionAsync(TextPosition position) const;
