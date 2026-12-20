@@ -166,6 +166,22 @@ int main() try {
   if (ui.CaptureSnapshot().ToString().find("int     b=2;") == std::string::npos) {
     throw std::runtime_error("Document formatting was not undone in one step");
   }
+
+  ui.FindSemantics(UiSemanticSelector::Label("Light theme")).PerformSemanticAction({SemanticActionKind::Activate, {}});
+  ui.PressKey(Key::B, {.control = true});
+  ui.Pump(300ms);
+  ui.SetWindowMetrics({.viewport = {540, 600}});
+  ui.Pump(300ms);
+  Click(ui, "clangd ready");
+  Click(ui, "Configure clangd path...");
+  Click(ui, "Reset");
+  field.Tap();
+  field.EnterText("relative/clangd");
+  Click(ui, "Apply");
+  Wait(ui, "Choose an absolute path or leave the field empty.");
+  Click(ui, "Cancel");
+  Wait(ui, "clangd ready");
+  if (settings.ReadString().Value() != CODEEDITOR_CLANGD) throw std::runtime_error("Cancelled path was saved");
   return 0;
 } catch (const std::exception& error) {
   std::cerr << error.what() << '\n';
