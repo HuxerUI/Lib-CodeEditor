@@ -32,7 +32,9 @@ void LspDemo::Start(std::optional<std::string> new_path) {
           .arguments = {"--background-index=false", "--clang-tidy=false"}});
       co_await client->StartAsync();
       self->client_ = std::move(client);
-      self->binding_.emplace(*self->client_, self->editor_);
+      self->binding_.emplace(*self->client_, self->editor_, ce::LspEditorOptions{
+          .semantic_highlighting = true,
+      });
       // clangd identifies the unsaved buffer by URI. No source file is written to disk.
       if (!self->binding_->OpenDocument(self->directory_.Child("language_server.cpp").ToUri(), "cpp")) {
         throw std::runtime_error("Unable to open the language server sample");
