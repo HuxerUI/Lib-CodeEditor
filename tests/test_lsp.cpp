@@ -1,6 +1,7 @@
 #include "lsp_test.h"
 
 #include <filesystem>
+#include <system_error>
 
 #include "lsp/session.h"
 
@@ -97,8 +98,13 @@ TEST_CASE("A failed language server launch leaves the client stopped", "[lsp]") 
     bool failed = false;
     try {
       co_await client.StartAsync();
-    } catch (const std::exception&) {
+#ifdef CODEEDITOR_LSP_STDIO
+    } catch (const std::system_error&) {
       failed = true;
+#else
+    } catch (const std::logic_error& error) {
+      failed = std::string_view(error.what()).find("StartAsync(LspStreams)") != std::string_view::npos;
+#endif
     }
     REQUIRE(failed);
     CHECK_FALSE(client.IsRunning());

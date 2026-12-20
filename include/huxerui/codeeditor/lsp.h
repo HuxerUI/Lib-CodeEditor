@@ -1,7 +1,7 @@
 #pragma once
 
 /// @file
-/// @brief Optional desktop language server integration for CodeEditor.
+/// @brief Optional language server integration for CodeEditor.
 
 #include <huxerui/codeeditor/controller.h>
 #include <huxerui/data.h>
@@ -88,7 +88,8 @@ class LspClient {
   LspClient(const LspClient&) = delete;
   LspClient& operator=(const LspClient&) = delete;
 
-  /// Launches the configured executable with stdio. Only one start may be pending.
+  /// Launches the configured executable over stdio on Windows, Linux or macOS.
+  /// Throws std::logic_error on a streams-only build. Only one start may be pending.
   Task<void> StartAsync();
 
   /// Negotiates LSP on an already connected byte stream. Leave executable and arguments empty.

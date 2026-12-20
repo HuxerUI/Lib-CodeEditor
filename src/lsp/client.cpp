@@ -65,9 +65,13 @@ Task<void> LspSession::Start(std::optional<LspStreams> streams) {
     if (!streams->input_ || !streams->output_) throw std::invalid_argument("LSP streams already moved");
     streams_ = std::move(streams);
   } else {
+#ifdef CODEEDITOR_LSP_STDIO
     auto process = co_await io_.Run(ServerProcess::Launch, options_.executable, options_.arguments);
     if (Closed()) throw std::runtime_error("LSP start cancelled");
     process_ = std::move(process);
+#else
+    throw std::logic_error("LSP stdio is unavailable in this build. Use StartAsync(LspStreams).");
+#endif
   }
   reader_ = tasks_.Launch([session = shared_from_this(), process = process_,
                            input = streams_ ? streams_->input_ : nullptr]() -> Task<void> {

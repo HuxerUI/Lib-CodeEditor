@@ -2,7 +2,7 @@
 
 The component returns a HuxerUI View. The mounted node owns the Core, platform text-input bridge, providers, and presentation. Use the public [controller](../include/huxerui/codeeditor/controller.h), [diff engine](../include/huxerui/codeeditor/diff.h), [diff editor](../include/huxerui/codeeditor/diff_editor.h), [models](../include/huxerui/codeeditor/model.h), [providers](../include/huxerui/codeeditor/providers.h), and [events](../include/huxerui/codeeditor/events.h) from the UI thread. Lines and columns are zero-based. Columns and platform text offsets count UTF-16 code units. Strings are UTF-8. Text ranges are half-open. Decoration viewport line ranges are inclusive.
 
-For completion, diagnostics, navigation, formatting and rename through a desktop language server, see [the optional CodeEditorLSP target](lsp.md).
+For completion, diagnostics, navigation, formatting and rename through a language server, see [the optional CodeEditorLSP target](lsp.md).
 
 ## Mounting and documents
 

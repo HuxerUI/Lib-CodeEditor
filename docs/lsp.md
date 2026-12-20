@@ -1,4 +1,4 @@
-# Desktop language servers
+# Language servers
 
 The optional [LSP API](../include/huxerui/codeeditor/lsp.h) connects CodeEditor to a trusted language server. Launch a local executable over stdio or supply an already connected pair of SDK asynchronous byte streams.
 
@@ -15,6 +15,8 @@ huxerui_use_library(your_app
 ```
 
 CMake uses an existing `nlohmann_json::nlohmann_json` target, looks for nlohmann_json 3.12, or downloads the pinned 3.12.0 release. The JSON types stay private to the implementation.
+
+The stream API is available on desktop and mobile. Windows, Linux and macOS also support launching a local process by default. Set `HUXERUI_CODEEDITOR_LSP_STDIO=OFF` to build only the stream transport on desktop. On a streams-only build, awaiting the no-argument `StartAsync()` with a configured executable throws `std::logic_error`.
 
 ## Start with asynchronous streams
 
@@ -143,6 +145,6 @@ The default request timeout is 15 seconds. The same deadline bounds the final ex
 
 ## Tests
 
-Configure a standalone desktop build with `-DHUXERUI_CODEEDITOR_BUILD_LSP=ON`. Build `codeeditor_lsp_tests` and run `ctest --test-dir <build-dir> -R codeeditor_lsp_tests --output-on-failure`. CMake enables the deterministic stdio scenarios when it finds Python 3 and the live C++ integration tests when it finds clangd.
+Configure a standalone desktop build with `-DHUXERUI_CODEEDITOR_BUILD_LSP=ON`. Build `codeeditor_lsp_tests` and run `ctest --test-dir <build-dir> -R codeeditor_lsp_tests --output-on-failure`. The stream tests run without a server installation. When stdio is enabled, CMake adds deterministic scenarios if it finds Python 3 and live C++ integration tests if it finds clangd.
 
 To include the TCP loopback scenarios, set `-DHUXERUI_CODEEDITOR_TEST_LOCALNETWORK_PATH=/path/to/Lib-LocalNetwork` when configuring the tests. The `[tcp]` tests use an ephemeral port on 127.0.0.1.

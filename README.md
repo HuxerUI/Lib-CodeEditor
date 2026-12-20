@@ -5,7 +5,7 @@ CodeEditor is a self-contained HuxerUI View with a separated headless core (`src
 - Library ID is `org.huxerui.lib.codeeditor`.
 - Include `<huxerui/codeeditor.h>` and use the `huxerui::codeeditor` namespace.
 - Link the `HuxerUI::CodeEditor` CMake target.
-- For desktop language servers, enable the optional [`HuxerUI::CodeEditorLSP` target](docs/lsp.md).
+- For language servers over SDK streams or desktop stdio, enable the optional [`HuxerUI::CodeEditorLSP` target](docs/lsp.md).
 
 ## Quick start
 
@@ -68,7 +68,7 @@ The `[editing]` filter includes the hidden million-line and 10 MiB single-line b
 - [API reference](docs/codeeditor.md)
 - [中文 API 参考](docs/codeeditor_zh.md)
 - [Custom syntax highlighting](docs/highlighting-without-sweetline.md)
-- [Desktop language servers](docs/lsp.md)
+- [Language servers](docs/lsp.md)
 
 ## Dependencies
 

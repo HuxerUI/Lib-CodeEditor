@@ -4,7 +4,7 @@ CodeEditor 是 HuxerUI 的声明式 View，挂载后的节点持有编辑器 Cor
 
 Controller 和文档句柄在 UI 线程使用。行列从 0 开始，列和平台文本偏移按 UTF-16 代码单元计数，字符串使用 UTF-8。文本范围是左闭右开区间，Provider 的行范围包含起止行。
 
-## 桌面端语言服务
+## 语言服务
 
 桌面版 Preview 默认编译 LSP 示例。打开 `language_server.cpp` 后才启动本机的 clangd，切换示例时停止服务。点击状态栏中的 clangd，选择 **Configure clangd path...**，可输入或浏览可信的可执行文件绝对路径。点击 **Apply** 保存并重新连接。点击 **Reset** 后再应用即可恢复系统查找。
 
@@ -12,7 +12,7 @@ Controller 和文档句柄在 UI 线程使用。行列从 0 开始，列和平�
 
 再次按 F8 可定位缺失的分号，用 Ctrl+. 选择快速修复。按 F2 重命名符号，Shift+F12 查找引用，Ctrl+Shift+O 搜索文档符号。在函数调用中输入左括号或逗号可触发参数提示，也可以按 Ctrl+Shift+Space 手动打开，按 Alt+↑ 或 Alt+↓ 切换重载。将光标放在 `target` 上，从 clangd 菜单选择 **Go to type definition** 可跳到 `Point`。跳转和编辑都限定在当前示例中。
 
-首次引入 Lib-CodeEditor 前设置 `HUXERUI_CODEEDITOR_BUILD_LSP=ON`，应用链接 `HuxerUI::CodeEditorLSP` 并包含 `<huxerui/codeeditor/lsp.h>`。该目标默认关闭。Windows、Linux 和 macOS 通过标准输入输出与应用指定的语言服务器通信。详见[接入示例](lsp.md)和[公开接口](../include/huxerui/codeeditor/lsp.h)。
+首次引入 Lib-CodeEditor 前设置 `HUXERUI_CODEEDITOR_BUILD_LSP=ON`，应用链接 `HuxerUI::CodeEditorLSP` 并包含 `<huxerui/codeeditor/lsp.h>`。该目标默认关闭。桌面端和移动端均可通过 `StartAsync(LspStreams)` 接入应用已建立的异步字节流。Windows、Linux 和 macOS 还可以启动本地语言服务器，通过标准输入输出通信。详见[接入示例](lsp.md)和[公开接口](../include/huxerui/codeeditor/lsp.h)。
 
 工作区共用一个 `LspClient`。等待 `StartAsync()` 完成后，为每个已挂载的编辑器创建 `LspEditorBinding`，通过 `OpenDocument(uri, language_id)` 打开文档。同一会话的每个 URI 只绑定一次。将每个 `TextChanged` 事件按顺序转发给 `OnTextChanged`，切换文件时在 `DocumentLoaded` 中重新打开，退出前等待 `StopAsync()` 完成。超过默认 8 MiB 限制的文档仍可本地编辑。
 
