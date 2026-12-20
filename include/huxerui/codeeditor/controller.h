@@ -181,6 +181,10 @@ class EditorController {
   /// @return The rectangle, or an empty value when the line or session is unavailable.
   std::optional<Rect> GetPositionRect(TextPosition position) const;
 
+  /// @brief Returns the UTF-16 start of the visible character under an editor-local point.
+  /// Gutter, virtual decorations, trailing space beyond the line and unavailable layouts return no position.
+  std::optional<TextPosition> GetTextPositionAt(Point point) const;
+
   /// @brief Returns the active caret rectangle in editor-local logical layout units.
   /// @return An empty value outside the mounted session.
   std::optional<Rect> GetCursorRect() const;

@@ -23,6 +23,22 @@ huxerui_add_library(codeeditor
 
 add_library(HuxerUI::CodeEditor ALIAS codeeditor)
 
+option(HUXERUI_CODEEDITOR_BUILD_LSP "Build the optional language client" OFF)
+if (HUXERUI_CODEEDITOR_BUILD_LSP)
+    option(HUXERUI_CODEEDITOR_LSP_STDIO "Enable local language server processes on desktop" ON)
+    set(CODEEDITOR_PROCESS_SOURCE "")
+    if (HUXERUI_CODEEDITOR_LSP_STDIO AND WIN32)
+        set(CODEEDITOR_PROCESS_SOURCE src/lsp/process_windows.cpp)
+    elseif (HUXERUI_CODEEDITOR_LSP_STDIO AND CMAKE_SYSTEM_NAME MATCHES "^(Linux|Darwin)$")
+        set(CODEEDITOR_PROCESS_SOURCE src/lsp/process_posix.cpp)
+    endif ()
+    huxerui_add_library(codeeditor_lsp SOURCES
+            src/lsp/client.cpp src/lsp/editor.cpp src/lsp/features.cpp src/lsp/decorations.cpp src/lsp/actions.cpp
+            src/lsp/transport.cpp ${CODEEDITOR_PROCESS_SOURCE})
+    add_library(HuxerUI::CodeEditorLSP ALIAS codeeditor_lsp)
+    huxerui_use_library(codeeditor_lsp TARGET HuxerUI::CodeEditor PUBLIC)
+endif ()
+
 if (HUXERUI_LIBRARY_GRAPH_ONLY)
     return()
 endif ()
@@ -54,6 +70,26 @@ target_compile_definitions(codeeditor_core PRIVATE CODEEDITOR_SEARCH_IMPL_STD=1)
 target_sources(codeeditor PRIVATE $<TARGET_OBJECTS:codeeditor_core>)
 target_compile_features(codeeditor PUBLIC cxx_std_20)
 target_include_directories(codeeditor PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+
+if (HUXERUI_CODEEDITOR_BUILD_LSP)
+    if (NOT TARGET nlohmann_json::nlohmann_json)
+        find_package(nlohmann_json 3.12 QUIET)
+    endif ()
+    if (NOT TARGET nlohmann_json::nlohmann_json)
+        include(FetchContent)
+        if (POLICY CMP0135)
+            cmake_policy(SET CMP0135 NEW)
+        endif ()
+        FetchContent_Declare(nlohmann_json
+                URL https://github.com/nlohmann/json/releases/download/v3.12.0/json.tar.xz
+                URL_HASH SHA256=42f6e95cad6ec532fd372391373363b62a14af6d771056dbfc86160e6dfff7aa)
+        FetchContent_MakeAvailable(nlohmann_json)
+    endif ()
+    if (CODEEDITOR_PROCESS_SOURCE)
+        target_compile_definitions(codeeditor_lsp PRIVATE CODEEDITOR_LSP_STDIO)
+    endif ()
+    target_link_libraries(codeeditor_lsp PRIVATE nlohmann_json::nlohmann_json)
+endif ()
 
 if (ANDROID)
     target_link_libraries(codeeditor PRIVATE log)
@@ -119,6 +155,33 @@ if (HUXERUI_CODEEDITOR_BUILD_TESTS)
     target_include_directories(codeeditor_ui_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_link_libraries(codeeditor_ui_tests PRIVATE codeeditor HuxerUI::testing Catch2::Catch2)
     add_test(NAME codeeditor_ui_tests COMMAND codeeditor_ui_tests)
+
+    if (HUXERUI_CODEEDITOR_BUILD_LSP)
+        add_executable(codeeditor_lsp_tests tests/test_main.cpp tests/test_lsp.cpp tests/test_lsp_streams.cpp)
+        target_include_directories(codeeditor_lsp_tests PRIVATE src)
+        target_link_libraries(codeeditor_lsp_tests PRIVATE HuxerUI::CodeEditorLSP HuxerUI::testing
+                Catch2::Catch2 nlohmann_json::nlohmann_json)
+        set(HUXERUI_CODEEDITOR_TEST_LOCALNETWORK_PATH "" CACHE PATH "Optional Lib-LocalNetwork checkout for TCP tests")
+        if (HUXERUI_CODEEDITOR_TEST_LOCALNETWORK_PATH)
+            huxerui_use_library(codeeditor_lsp_tests
+                    TARGET HuxerUI::LocalNetwork PATH "${HUXERUI_CODEEDITOR_TEST_LOCALNETWORK_PATH}")
+            target_sources(codeeditor_lsp_tests PRIVATE tests/test_lsp_tcp.cpp)
+        endif ()
+        add_test(NAME codeeditor_lsp_tests COMMAND codeeditor_lsp_tests)
+        if (CODEEDITOR_PROCESS_SOURCE)
+            target_compile_definitions(codeeditor_lsp_tests PRIVATE CODEEDITOR_LSP_STDIO)
+            find_package(Python3 QUIET COMPONENTS Interpreter)
+            if (Python3_Interpreter_FOUND)
+                target_compile_definitions(codeeditor_lsp_tests PRIVATE
+                        CODEEDITOR_PYTHON="${Python3_EXECUTABLE}"
+                        CODEEDITOR_LSP_SERVER="${CMAKE_CURRENT_SOURCE_DIR}/tests/lsp_server.py")
+            endif ()
+            find_program(CODEEDITOR_CLANGD clangd)
+            if (CODEEDITOR_CLANGD)
+                target_compile_definitions(codeeditor_lsp_tests PRIVATE CODEEDITOR_CLANGD="${CODEEDITOR_CLANGD}")
+            endif ()
+        endif ()
+    endif ()
 endif ()
 
 if (HUXERUI_CODEEDITOR_BUILD_BENCHMARKS)

@@ -224,6 +224,13 @@ enum class CompletionTriggerKind {
   Retrigger,
 };
 
+/// Optional fields loaded for a selected completion. The primary edit and sort order stay fixed.
+struct CompletionDetails {
+  std::string detail;
+  std::string documentation;
+  std::vector<TextEdit> additional_text_edits;
+};
+
 /// @brief One candidate and the document edits applied when it is accepted.
 ///
 /// text_edit supplies an explicit replacement range. Otherwise insert_text or
@@ -247,6 +254,10 @@ struct CompletionItem {
   std::string sort_key;
   /// Category used to choose a visual indicator.
   CompletionItemKind kind = CompletionItemKind::Text;
+  /// Plain text or Markdown source for a custom completion renderer.
+  std::string documentation;
+  /// Optional deferred details. Acceptance waits for this task so imports and insertion share one undo step.
+  std::function<Task<CompletionDetails>()> resolve;
 };
 
 /// @brief Caret, line, and application context for a completion request.
@@ -257,7 +268,7 @@ struct CompletionContext {
   std::string trigger_character;
   /// Active caret position.
   TextPosition cursor_position;
-  /// Contents of the caret's logical line as UTF-8.
+  /// UTF-8 contents of the caret line, omitted if no provider needs them.
   std::string line_text;
   /// Word boundary range at the caret.
   TextRange word_range;
@@ -290,6 +301,10 @@ class CompletionProvider {
   /// @param context Owned snapshot for the request.
   /// @return A task yielding items on the UI thread. Superseded results are discarded.
   virtual Task<CompletionResult> ProvideCompletions(CompletionContext context) = 0;
+
+  /// Return false for providers that already synchronize document text.
+  /// When all providers opt out, completion skips copying the entire logical line.
+  virtual bool NeedsLineText() const noexcept { return true; }
 };
 
 /// Builds the content of one completion row on the UI thread.

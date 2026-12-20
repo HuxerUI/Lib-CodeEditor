@@ -4,6 +4,52 @@ CodeEditor 是 HuxerUI 的声明式 View，挂载后的节点持有编辑器 Cor
 
 Controller 和文档句柄在 UI 线程使用。行列从 0 开始，列和平台文本偏移按 UTF-16 代码单元计数，字符串使用 UTF-8。文本范围是左闭右开区间，Provider 的行范围包含起止行。
 
+## 语言服务
+
+桌面版 Preview 默认编译 LSP 示例。打开 `language_server.cpp` 后才启动本机的 clangd，切换示例时停止服务。点击状态栏中的 clangd，选择 **Configure clangd path...**，可输入或浏览可信的可执行文件绝对路径。点击 **Apply** 保存并重新连接。点击 **Reset** 后再应用即可恢复系统查找。
+
+按 F8 定位示例中故意写错的方法名，输入 `squ`，按 Ctrl+Space 触发补全并回车确认。鼠标悬停可查看诊断或符号信息，按 F12 可跳转到当前示例中的定义。状态栏菜单提供选区和全文格式化。语义高亮、内联提示和引用高亮随服务端能力自动启用。
+
+再次按 F8 可定位缺失的分号，用 Ctrl+. 选择快速修复。按 F2 重命名符号，Shift+F12 查找引用，Ctrl+Shift+O 搜索文档符号。在函数调用中输入左括号或逗号可触发参数提示，也可以按 Ctrl+Shift+Space 手动打开，按 Alt+↑ 或 Alt+↓ 切换重载。将光标放在 `target` 上，从 clangd 菜单选择 **Go to type definition** 可跳到 `Point`。跳转和编辑都限定在当前示例中。
+
+首次引入 Lib-CodeEditor 前设置 `HUXERUI_CODEEDITOR_BUILD_LSP=ON`，应用链接 `HuxerUI::CodeEditorLSP` 并包含 `<huxerui/codeeditor/lsp.h>`。该目标默认关闭。桌面端和移动端均可通过 `StartAsync(LspStreams)` 接入应用已建立的异步字节流。Windows、Linux 和 macOS 还可以启动本地语言服务器，通过标准输入输出通信。详见[接入示例](lsp.md)和[公开接口](../include/huxerui/codeeditor/lsp.h)。
+
+工作区共用一个 `LspClient`。等待 `StartAsync()` 完成后，为每个已挂载的编辑器创建 `LspEditorBinding`，通过 `OpenDocument(uri, language_id)` 打开文档。同一会话的每个 URI 只绑定一次。将每个 `TextChanged` 事件按顺序转发给 `OnTextChanged`，切换文件时在 `DocumentLoaded` 中重新打开，退出前等待 `StopAsync()` 完成。超过默认 8 MiB 限制的文档仍可本地编辑。
+
+绑定负责诊断装饰和补全。应用通过 `HoverAsync`、`DefinitionAsync` 和 `ReferencesAsync` 获取展示或导航所需的结果。`FormatAsync` 将格式化结果作为一次可撤销的编辑应用到当前文档。`RenameAsync` 只返回各文件的修改建议，应用负责核对版本、预览和写入。
+
+保存文件时，记录与待写入快照对应的 `GetVersion()`。写入成功后在 UI 线程调用 `OnDocumentSaved(saved_version)`。文档版本已变化或服务器未订阅保存通知时，该方法返回 `false`。
+
+在 `LspEditorBinding` 的第三个参数中设置 `LspEditorOptions{.semantic_highlighting = true}` 可启用语义高亮。它使用独立的语义层，沿用主题的 `EditorStyle` 样式。优先按可视区域和预加载范围请求，服务器仅支持全文时按版本缓存结果。全文回退默认限 1 MiB，将 `max_full_semantic_bytes` 设为 0 可禁用回退。
+
+设置 `LspEditorOptions::inlay_hints` 可显示参数名和推断类型等行内文本。组合标签按服务器给出的顺序显示，不改变文档或撤销记录。语义高亮和内联提示默认都关闭。启用后，对应装饰由绑定维护，关闭文档时清除。
+
+项目索引变化时，服务器可以主动请求刷新语义高亮或内联提示。绑定会让对应的缓存失效，保留另一类装饰的缓存，不改变文档版本。
+
+设置 `LspEditorOptions::document_highlights` 后，光标停稳 150 毫秒会自动高亮当前符号的读、写和其他引用。默认关闭。也可以调用 `DocumentHighlightsAsync(position)` 单独获取结果，不改变编辑器装饰。
+
+转发文本变化后，通过 `IsSignatureHelpTrigger(input, popup_open)` 判断是否触发参数提示。调用 `SignatureHelpAsync(caret, input, popup_open)` 获取重载和当前参数，也可以用 `SignatureHelpAsync(caret)` 手动查询。应用负责显示提示，空结果时关闭弹窗。参数标签可能是文本，也可能是签名字符串中的 UTF-16 左闭右开偏移，不能直接作为 UTF-8 字节下标。
+
+调用 `CodeActionsAsync(range)` 获取代码操作，传入 `"quickfix"` 作为第二个参数可筛选快速修复。选区为空时查询光标位置。绑定会附带相关诊断。用户选中操作后，调用 `ResolveCodeActionAsync(action)` 补齐延迟返回的编辑，确认后用 `ApplyCodeAction(*resolved)` 一次应用到当前文档。解析结果为空时应放弃本次操作。
+
+同一文档的多处修改可一次撤销。已过期、已禁用、涉及其他文件或需要执行命令的操作不会被部分应用。跨文件建议可通过 `edits` 审阅，客户端不会执行服务器命令或直接改写磁盘文件。
+
+通过 `DocumentSymbolsAsync()` 获取文件大纲。`range` 表示整个符号的范围，`selection_range` 用于跳转。树状结果保留子节点，扁平结果保留 `container_name`。
+
+`RefreshFoldingRangesAsync()` 按需更新折叠区域，编辑器保留匹配区域的折叠状态。服务器返回空结果时清空折叠，不支持此功能或文档已变化时保留原状态。
+
+补全列表按选中项加载详情。自定义渲染器可以读取 `detail`、`documentation`。确认补全时会等候附加编辑，自动导入和主编辑可一起撤销。按 Esc 可取消等待。
+
+工作区符号搜索通过 `client.WorkspaceSymbolsAsync(query)` 发起，无需打开文档。结果保留服务端顺序，只包含有明确 URI 和范围的跳转目标。
+
+`TypeDefinitionAsync(position)` 与 `ImplementationAsync(position)` 分别查询类型定义和实现，沿用定义跳转的目标格式。宿主决定如何展示多个目标或打开文件。
+
+`FormatRangeAsync(range, tab_size, insert_spaces)` 支持正向和反向选区，忽略空选区和无效范围。服务端可能一并调整邻近行，整批修改可一次撤销。
+
+通过 `CodeLensesAsync()` 获取当前文档的 CodeLens。可见行中尚无 `item` 的条目可以用 `ResolveCodeLensAsync(lens)` 补齐。按 `range.start.line` 分组后交给 `SetBatchLineCodeLens`，由宿主负责清理旧装饰、处理 `CodeLensClicked` 事件和检查 `arguments_json`，绑定不会执行命令。
+
+`SupportsPrepareRename()` 为真时，可先调用 `PrepareRenameAsync(position)`。无结果时取消本次提示。成功结果中如未指定 `range`，由宿主按语言规则选取标识符。如有 `placeholder` 则用它预填新名称。服务端未提供预检查时仍可直接调用 `RenameAsync`。
+
 ## 挂载和文档
 
 在 composition 中调用 `UseCodeEditor()` 创建稳定句柄，并传给 `CodeEditor(controller, options)`。Controller 和它的副本共享一次绑定。从首次 `DocumentLoaded` 事件起可以发送命令。首次事件前和卸载后，写入返回 `false`，查询返回空值。再次挂载时创建新的 Controller。
