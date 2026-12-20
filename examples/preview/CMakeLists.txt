@@ -54,7 +54,7 @@ set(SWEETLINE_BUILD_WASM_EMBIND OFF CACHE BOOL "" FORCE)
 include(FetchContent)
 FetchContent_Declare(sweetline
         GIT_REPOSITORY https://github.com/FinalScave/SweetLine.git
-        GIT_TAG 1517f3c2ae02c5c68acfeb98a08f18cedf71b2b4
+        GIT_TAG 0d0868064a4571406db9f5d4fd640dd27ce61b6b # 2.0.0
         EXCLUDE_FROM_ALL
 )
 FetchContent_MakeAvailable(sweetline)
