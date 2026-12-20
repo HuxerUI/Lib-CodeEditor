@@ -1,10 +1,12 @@
 #include <catch2/catch_amalgamated.hpp>
 
+#include <huxerui/codeeditor.h>
 #include <huxerui/codeeditor/lsp.h>
 #include <huxerui/huxerui.h>
 #include <huxerui/testing/ui_test.h>
 
 #include <thread>
+#include <filesystem>
 
 #include "lsp/transport.h"
 
@@ -32,10 +34,34 @@ class MemoryPipe final : public ce::detail::ServerProcess {
   void WaitForExit() override {}
 };
 
-void Run(std::function<Task<void>()> scenario) {
+struct Editor {
+  ce::EditorController controller;
+  std::optional<ce::LspEditorBinding> binding;
+
+  View Build() {
+    return ce::CodeEditor(controller).On<ce::EditorEvents::TextChanged>([this](const auto& event) {
+      if (binding) binding->OnTextChanged(event);
+    });
+  }
+
+  Task<void> ExpectDiagnostic(std::string message) {
+    for (int i = 0; i < 500 && binding->GetDiagnostics().empty(); ++i) co_await Delay(5ms);
+    REQUIRE(binding->GetDiagnostics().size() == 1);
+    CHECK(binding->GetDiagnostics().front().message == message);
+    CHECK(binding->GetDiagnostics().front().severity == ce::DiagnosticSeverity::DIAG_WARNING);
+  }
+};
+
+thread_local Editor* mounted = nullptr;
+
+void Run(std::function<Task<void>()> scenario, Editor* editor = nullptr) {
   bool done = false;
   std::exception_ptr failure;
-  Application app{[]() -> View { return Text("LSP"); }, {.application_hooks = {[&](ApplicationContext&) {
+  mounted = editor;
+  Application app{[]() -> View {
+    if (mounted) return mounted->Build();
+    return Text("LSP");
+  }, {.application_hooks = {[&](ApplicationContext&) {
     UseApplicationTaskScope().Launch([&]() -> Task<void> {
       try {
         co_await scenario();
@@ -51,6 +77,7 @@ void Run(std::function<Task<void>()> scenario) {
     ui.Pump(2ms);
     std::this_thread::sleep_for(2ms);
   }
+  mounted = nullptr;
   REQUIRE(done);
   if (failure) std::rethrow_exception(failure);
 }
@@ -93,6 +120,56 @@ TEST_CASE("A failed language server launch leaves the client stopped", "[lsp]") 
 }
 
 #ifdef CODEEDITOR_PYTHON
+TEST_CASE("Server text matches Unicode batch edits and history in both sync modes", "[lsp][sync]") {
+  const std::string mode = GENERATE("incremental", "full");
+  CAPTURE(mode);
+  Editor view;
+  Run([&]() -> Task<void> {
+    ce::LspClient client({.executable = CODEEDITOR_PYTHON, .arguments = {CODEEDITOR_LSP_SERVER, mode}});
+    co_await client.StartAsync();
+    const std::string original = "x\xF0\x9F\x99\x82y\r\nfoo";
+    REQUIRE(view.controller.LoadDocument(ce::Document(original)));
+    view.binding.emplace(client, view.controller);
+    const Uri uri("file:///test.cpp");
+    REQUIRE(view.binding->OpenDocument(uri, "cpp"));
+    co_await view.ExpectDiagnostic(original);
+    REQUIRE(view.controller.ApplyTextEdits({{{{0, 3}, {0, 4}}, "abc"}, {{{1, 0}, {1, 3}}, "bar\nbaz"}}));
+    const std::string updated = "x\xF0\x9F\x99\x82" "abc\r\nbar\nbaz";
+    CHECK(view.binding->GetDiagnostics().empty());
+    co_await view.ExpectDiagnostic(updated);
+    REQUIRE(view.controller.Undo());
+    co_await view.ExpectDiagnostic(original);
+    REQUIRE(view.controller.Redo());
+    co_await view.ExpectDiagnostic(updated);
+    co_await Delay(40ms);
+    co_await view.ExpectDiagnostic(updated);
+    REQUIRE(view.controller.LoadDocument(ce::Document("replacement")));
+    CHECK_FALSE(view.binding->IsOpen());
+    REQUIRE(view.binding->OpenDocument(uri, "cpp"));
+    co_await view.ExpectDiagnostic("replacement");
+    view.binding->CloseDocument();
+    CHECK(view.binding->GetDiagnostics().empty());
+    co_await client.StopAsync();
+  }, &view);
+}
+
+TEST_CASE("An oversized document stays editable without language services", "[lsp][sync]") {
+  Editor view;
+  Run([&]() -> Task<void> {
+    ce::LspClient client({.executable = CODEEDITOR_PYTHON, .arguments = {CODEEDITOR_LSP_SERVER, "incremental"},
+                          .max_document_bytes = 3});
+    co_await client.StartAsync();
+    REQUIRE(view.controller.LoadDocument(ce::Document("abc")));
+    view.binding.emplace(client, view.controller);
+    REQUIRE(view.binding->OpenDocument(Uri("file:///test.cpp"), "cpp"));
+    REQUIRE(view.controller.InsertText("z"));
+    CHECK_FALSE(view.binding->IsOpen());
+    CHECK_FALSE(view.binding->OpenDocument(Uri("file:///test.cpp"), "cpp"));
+    CHECK(view.controller.GetDocument()->GetText() == "zabc");
+    co_await client.StopAsync();
+  }, &view);
+}
+
 TEST_CASE("Initialization cannot hang on a stalled or disconnected language server", "[lsp]") {
   const std::string mode = GENERATE("stall", "disconnect", "encoding");
   CAPTURE(mode);
@@ -114,6 +191,26 @@ TEST_CASE("Initialization cannot hang on a stalled or disconnected language serv
 #endif
 
 #ifdef CODEEDITOR_CLANGD
+TEST_CASE("clangd publishes diagnostics for an unsaved buffer", "[lsp][clangd]") {
+  Editor view;
+  Run([&]() -> Task<void> {
+    ce::LspClient client({.executable = CODEEDITOR_CLANGD, .arguments = {"--background-index=false", "--clang-tidy=false"}});
+    co_await client.StartAsync();
+    REQUIRE(view.controller.LoadDocument(ce::Document("int x = missing_symbol;\n")));
+    const auto uri = File((std::filesystem::temp_directory_path() / "codeeditor_lsp_test.cpp").u8string()).ToUri();
+    view.binding.emplace(client, view.controller);
+    REQUIRE(view.binding->OpenDocument(uri, "cpp"));
+    for (int i = 0; i < 1000 && view.binding->GetDiagnostics().empty(); ++i) co_await Delay(5ms);
+    CAPTURE(uri.ToString(), client.IsRunning());
+    const auto& diagnostics = view.binding->GetDiagnostics();
+    REQUIRE(std::ranges::any_of(diagnostics, [](const auto& item) {
+      return item.range.start == ce::TextPosition{0, 8} && item.message.find("missing_symbol") != std::string::npos;
+    }));
+    co_await client.StopAsync();
+    CHECK_FALSE(view.binding->IsOpen());
+  }, &view);
+}
+
 TEST_CASE("A real clangd session initializes and exits cleanly", "[lsp][clangd]") {
   Run([]() -> Task<void> {
     ce::LspClient client({.executable = CODEEDITOR_CLANGD, .arguments = {"--background-index=false"}});

@@ -3,6 +3,7 @@
 /// @file
 /// @brief Optional desktop language server integration for CodeEditor.
 
+#include <huxerui/codeeditor/controller.h>
 #include <huxerui/data.h>
 #include <huxerui/task.h>
 
@@ -24,10 +25,13 @@ struct LspClientOptions {
   std::optional<Uri> root_uri;
   /// Deadline for individual requests, including initialization and shutdown.
   std::chrono::milliseconds request_timeout{15000};
+  /// Skip language services above this UTF-8 size. Zero disables the limit.
+  std::size_t max_document_bytes = 8 * 1024 * 1024;
 };
 
 namespace detail {
 class LspSession;
+class LspDocument;
 }
 
 /// @brief One workspace connection. Use on the HuxerUI application thread.
@@ -50,8 +54,45 @@ class LspClient {
   bool IsRunning() const noexcept;
 
  private:
+  friend class LspEditorBinding;
   LspClientOptions options_;
   std::shared_ptr<detail::LspSession> session_;
+};
+
+/// @brief A server diagnostic before splitting it into line-local editor decorations.
+struct LspDiagnostic {
+  TextRange range;
+  DiagnosticSeverity severity;
+  std::string message;
+};
+
+/// @brief Binds one mounted editor to an initialized client session on the application thread.
+/// The binding owns the editor's diagnostics while open. Keep one binding per open URI.
+/// Forward EditorEvents::TextChanged in order and reopen on DocumentLoaded with the new URI.
+class LspEditorBinding {
+ public:
+  LspEditorBinding(LspClient& client, EditorController editor);
+  ~LspEditorBinding();
+  LspEditorBinding(const LspEditorBinding&) = delete;
+  LspEditorBinding& operator=(const LspEditorBinding&) = delete;
+
+  /// Opens the active document. Returns false if unavailable, already claimed or over the size limit.
+  bool OpenDocument(Uri uri, std::string language_id);
+
+  /// Forwards one action, including undo, redo and batch edits.
+  void OnTextChanged(const TextChangedEvent& event);
+
+  /// Releases the current URI and its decorations. Safe to repeat.
+  void CloseDocument();
+
+  /// Whether this binding still matches the mounted document and the server is running.
+  bool IsOpen() const;
+
+  /// Latest diagnostics for this document, invalidated by edits and subsequent publications.
+  const std::vector<LspDiagnostic>& GetDiagnostics() const;
+
+ private:
+  std::shared_ptr<detail::LspDocument> document_;
 };
 
 }  // namespace huxerui::codeeditor

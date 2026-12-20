@@ -26,7 +26,13 @@ class LspSession : public std::enable_shared_from_this<LspSession> {
 
   Task<Json> Request(std::string method, Json params);
   void Notify(std::string method, Json params);
+  void Enqueue(std::function<Json()> make);
   const Json& Capabilities() const { return capabilities_; }
+  std::size_t MaxDocumentBytes() const { return options_.max_document_bytes; }
+
+  // Versions keep increasing even when a URI is closed and reopened.
+  int next_version = 1;
+  std::unordered_map<std::string, std::weak_ptr<LspDocument>> documents;
 
  private:
   enum class Phase { Idle, Starting, Ready, Stopping, Exiting };
@@ -36,7 +42,6 @@ class LspSession : public std::enable_shared_from_this<LspSession> {
   };
 
   void Send(Json message);
-  void Enqueue(std::function<Json()> make);
   void Dispatch(Json message);
   void Cancel(int id);
 
@@ -50,5 +55,29 @@ class LspSession : public std::enable_shared_from_this<LspSession> {
   std::unordered_map<int, Pending> pending_;
   std::deque<std::function<Json()>> outgoing_;
 };
+
+class LspDocument {
+ public:
+  LspDocument(std::shared_ptr<LspSession> connection, EditorController controller)
+      : session(std::move(connection)), editor(std::move(controller)) {}
+
+  bool Current() const;
+  void Close();
+  void ClearDiagnostics();
+  void Publish(const Json& params);
+
+  std::shared_ptr<LspSession> session;
+  EditorController editor;
+  std::optional<Document> active;
+  std::string uri;
+  int version = 0;
+  int sync_kind = 0;
+  std::vector<LspDiagnostic> diagnostics;
+};
+
+Json Position(TextPosition pos);
+Json Range(TextRange range);
+TextPosition ReadPosition(const Json& value);
+TextRange ReadRange(const Json& value);
 
 }  // namespace huxerui::codeeditor::detail

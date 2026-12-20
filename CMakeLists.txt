@@ -33,7 +33,7 @@ if (HUXERUI_CODEEDITOR_BUILD_LSP)
         message(FATAL_ERROR "CodeEditorLSP currently requires Windows, Linux or macOS for stdio")
     endif ()
     huxerui_add_library(codeeditor_lsp SOURCES
-            src/lsp/client.cpp src/lsp/transport.cpp ${CODEEDITOR_PROCESS_SOURCE})
+            src/lsp/client.cpp src/lsp/editor.cpp src/lsp/transport.cpp ${CODEEDITOR_PROCESS_SOURCE})
     add_library(HuxerUI::CodeEditorLSP ALIAS codeeditor_lsp)
     huxerui_use_library(codeeditor_lsp TARGET HuxerUI::CodeEditor PUBLIC)
 endif ()

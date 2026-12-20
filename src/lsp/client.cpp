@@ -45,7 +45,8 @@ Task<void> LspSession::Start() {
   });
 
   Json params = {{"processId", nullptr}, {"rootUri", nullptr},
-                 {"capabilities", {{"general", {{"positionEncodings", {"utf-16"}}}}}}};
+                 {"capabilities", {{"general", {{"positionEncodings", {"utf-16"}}}},
+                                   {"textDocument", {{"publishDiagnostics", {{"versionSupport", true}}}}}}}};
   if (options_.root_uri) params["rootUri"] = std::string(options_.root_uri->ToString());
   auto result = co_await Request("initialize", std::move(params));
   capabilities_ = result.at("capabilities");
@@ -80,6 +81,9 @@ void LspSession::Close(std::exception_ptr error) {
   phase_ = Phase::Idle;
   if (process_) process_->Abort();
   process_.reset();
+  for (auto& [uri, weak] : std::exchange(documents, {})) {
+    if (auto document = weak.lock()) document->Close();
+  }
   outgoing_.clear();
   if (!error) error = std::make_exception_ptr(std::runtime_error("Language server stopped"));
   for (auto& [id, request] : pending_) {
@@ -150,6 +154,14 @@ void LspSession::Cancel(int id) {
 void LspSession::Dispatch(Json message) {
   if (message.at("jsonrpc") != "2.0") throw std::runtime_error("Invalid JSON-RPC version");
   if (message.contains("method")) {
+    if (message["method"] == "textDocument/publishDiagnostics" && Running()) {
+      const auto& params = message.at("params");
+      auto it = documents.find(params.at("uri").get<std::string>());
+      if (it != documents.end()) {
+        if (auto document = it->second.lock()) document->Publish(params);
+      }
+      return;
+    }
     if (message.contains("id")) {
       Send({{"id", message["id"]}, {"error", {{"code", -32601}, {"message", "Method not supported"}}}});
     }
