@@ -40,7 +40,7 @@ struct Editor {
 
 inline thread_local Editor* mounted = nullptr;
 
-inline void Run(std::function<Task<void>()> scenario, Editor* editor = nullptr) {
+inline void Run(std::function<Task<void>()> scenario, Editor* editor = nullptr, std::chrono::milliseconds tick = 2ms) {
   bool done = false;
   std::exception_ptr failure;
   mounted = editor;
@@ -60,7 +60,7 @@ inline void Run(std::function<Task<void>()> scenario, Editor* editor = nullptr) 
   testing::UiTest ui(app);
   const auto deadline = std::chrono::steady_clock::now() + 20s;
   while (!done && std::chrono::steady_clock::now() < deadline) {
-    ui.Pump(2ms);
+    ui.Pump(tick);
     if (editor && editor->input) std::exchange(editor->input, {})(ui);
     std::this_thread::sleep_for(2ms);
   }

@@ -123,7 +123,7 @@ Use `signatures[active_signature]` to show the active overload. Its optional `ac
 
 Positions use zero-based UTF-16 columns. The client accepts full or incremental document sync. Queries return empty results when unsupported or superseded by a document change. Cancel an obsolete task if the caret moves without editing the document. Versioned diagnostics for old revisions are ignored. The client cannot identify a stale publication when the server omits its version.
 
-The default request timeout is 15 seconds. The default document limit is 8 MiB of UTF-8. An oversized file stays editable locally. Crossing the limit closes its binding. Call `OpenDocument` again after shrinking the file, or configure `max_document_bytes` before starting the client. Zero removes this limit. Prefer incremental servers for large buffers because full synchronization sends the entire document after each action.
+The default request timeout is 15 seconds. The same deadline bounds the final exit write and output close after the shutdown reply. Canceling a single query sends `$/cancelRequest` without canceling the underlying reader or writer. A transport error or EOF terminates the session and releases outstanding requests. The default document limit is 8 MiB of UTF-8. An oversized file stays editable locally. Crossing the limit closes its binding. Call `OpenDocument` again after shrinking the file, or configure `max_document_bytes` before starting the client. Zero removes this limit. Prefer incremental servers for large buffers because full synchronization sends the entire document after each action.
 
 ## Tests
 

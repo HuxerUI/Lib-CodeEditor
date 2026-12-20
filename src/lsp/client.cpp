@@ -46,7 +46,9 @@ Bytes EncodeMessage(std::function<Json()> make) {
 // Task cancellation destroys the suspended frame without entering a catch clause.
 struct CloseOnExit {
   LspSession* session;
+  TaskHandle deadline;
   ~CloseOnExit() {
+    deadline.Cancel();
     if (session) session->Close();
   }
 };
@@ -147,6 +149,13 @@ Task<void> LspSession::Stop() {
   co_await Request("shutdown", nullptr);
   if (Closed()) throw std::runtime_error("Language server closed before exit");
   phase_ = Phase::Exiting;
+  // There is no request timer after shutdown replies. Bound both the last write and output finalization.
+  cleanup.deadline = tasks_.Launch([weak = weak_from_this(), delay = options_.request_timeout]() -> Task<void> {
+    co_await Delay(delay);
+    if (auto session = weak.lock(); session && session->phase_ == Phase::Exiting) {
+      session->Close(std::make_exception_ptr(std::runtime_error("LSP exit timed out")));
+    }
+  });
   // Serialize exit with all earlier writes, including a shutdown write whose reply arrived first.
   co_await AwaitCallback<void>([this](CallbackCompletion<void> done) {
     Send({{"method", "exit"}});
