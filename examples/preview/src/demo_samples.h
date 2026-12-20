@@ -22,6 +22,7 @@ enum class SampleGroup {
 
 enum class SampleKind {
   ShowcaseCpp,
+  LanguageServerCpp,
   UnicodeWrapKotlin,
   DiffRendererJava,
   Large100kCpp,
@@ -60,6 +61,7 @@ struct LoadedSample {
   std::optional<huxerui::codeeditor::Document> diff_original;
   bool is_diff = false;
   bool rich_decorations = true;
+  bool language_server = false;
   bool used_mmap = false;
   bool generated_now = false;
   double load_ms = 0.0;

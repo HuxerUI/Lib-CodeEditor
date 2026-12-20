@@ -20,6 +20,7 @@
 #include <app_resources.h>
 
 #include "demo_samples.h"
+#include "lsp_demo.h"
 #include "sweetline_provider.h"
 
 using namespace huxerui;
@@ -975,6 +976,7 @@ View WorkbenchStatusBar(
     State<std::optional<ce::TextRange>> selection,
     State<DiffSummaryStats> diff_stats,
     State<demo::SyntaxTruncationStatus> syntax_truncation,
+    View language_server,
     std::function<void()> on_click_position,
     std::function<void()> on_toggle_wrap,
     std::function<void(bool)> on_toggle_syntax
@@ -1023,6 +1025,7 @@ View WorkbenchStatusBar(
         .Overflow(TextOverflow::Ellipsis)
         .With(Grow(), ClipChildren(), Semantics{.live_region = SemanticLiveRegion::Polite}),
     std::move(diff_summary),
+    std::move(language_server),
     std::move(truncation_badge),
     compact ? View{} : Text(metrics).Style({Font::System(11.0F), colors.on_surface_variant}),
     !is_diff
@@ -1063,7 +1066,7 @@ ce::EditorOptions MakeEditorOptions(
     demo::SweetLineDecorationProvider::TruncationCallback on_truncation_changed
 ) {
   ce::EditorOptions options;
-  options.completion_providers.push_back(completion);
+  if (!sample.language_server) options.completion_providers.push_back(completion);
   auto it = provider_cache.find(sample.id);
   if (it == provider_cache.end()) {
     demo::SweetLineProviderOptions provider_opts;
@@ -1142,6 +1145,9 @@ View EditorWorkbench(State<DemoSettings> settings, DemoSearch search, State<bool
 
   const std::shared_ptr<ProvidersByKey> providers = UseState(std::make_shared<ProvidersByKey>());
   const std::shared_ptr<DemoCompletionProvider> completion = UseState(std::make_shared<DemoCompletionProvider>());
+#ifdef CODEEDITOR_PREVIEW_LSP
+  const auto language_server = UseState(std::shared_ptr<demo::LspDemo>{});
+#endif
   const auto diff_controller_state = UseState(ce::DiffController{});
   const auto diff_mount_id = UseState<std::size_t>(0);
   const auto editor_mount_id = UseState<std::size_t>(0);
@@ -1167,9 +1173,18 @@ View EditorWorkbench(State<DemoSettings> settings, DemoSearch search, State<bool
   const auto commit_sample = [active_sample, search, goto_open, diff_controller_state, diff_mount_id, editor_mount_id,
                               diff_stats, breakpoints, cursor, selection, history, live_line_count, live_byte_length,
                               syntax_truncation, providers, sidebar_open,
+#ifdef CODEEDITOR_PREVIEW_LSP
+                              language_server,
+#endif
                               compact](std::shared_ptr<demo::LoadedSample> next) {
     const bool was_diff = active_sample.Get() && active_sample.Get()->is_diff;
     const bool next_diff = next->is_diff;
+#ifdef CODEEDITOR_PREVIEW_LSP
+    if (auto server = language_server.Get()) {
+      server->Stop();
+      language_server = nullptr;
+    }
+#endif
     if (search.Mode() != SearchMode::Closed) search.Close();
     goto_open = false;
     breakpoints = std::vector<std::size_t>{};
@@ -1345,6 +1360,10 @@ View EditorWorkbench(State<DemoSettings> settings, DemoSearch search, State<bool
   const bool goto_visible = !is_diff && goto_open.Get();
   const auto& colors = UseTheme().colors;
 
+  View server_status;
+#ifdef CODEEDITOR_PREVIEW_LSP
+  if (auto server = language_server.Get()) server_status = demo::LanguageServerStatus(server);
+#endif
   View editor_surface;
   if (is_diff) {
     ce::DiffOptions diff_options;
@@ -1389,7 +1408,19 @@ View EditorWorkbench(State<DemoSettings> settings, DemoSearch search, State<bool
         .Key("preview-diff-" + std::to_string(diff_mount_id.Get()));
   } else {
     editor_surface = ce::CodeEditor(editor, options)
-        .On<ce::EditorEvents::DocumentLoaded>([editor, cursor, selection, text_changed, type_icon, annotation_icon] {
+        .On<ce::EditorEvents::DocumentLoaded>([=] {
+#ifdef CODEEDITOR_PREVIEW_LSP
+          if (sample->language_server) {
+#ifdef CODEEDITOR_PREVIEW_TEST_DIR
+            const File directory(CODEEDITOR_PREVIEW_TEST_DIR);
+#else
+            const File directory = app_handle.Directories().data_directory;
+#endif
+            auto server = std::make_shared<demo::LspDemo>(editor, tasks, directory, search.status);
+            language_server = server;
+            server->Start();
+          }
+#endif
           editor.SetEditorIconProvider([type_icon, annotation_icon](std::string_view icon) -> std::optional<ImageAsset> {
             if (icon == demo::kTypeGutterIcon) return type_icon;
             if (icon == demo::kAnnotationGutterIcon) return annotation_icon;
@@ -1399,7 +1430,12 @@ View EditorWorkbench(State<DemoSettings> settings, DemoSearch search, State<bool
           selection = editor.GetSelection();
           text_changed();
         })
-        .On<ce::EditorEvents::TextChanged>([text_changed](const ce::TextChangedEvent&) { text_changed(); })
+        .On<ce::EditorEvents::TextChanged>([=](const ce::TextChangedEvent& event) {
+#ifdef CODEEDITOR_PREVIEW_LSP
+          if (auto server = language_server.Get()) server->OnTextChanged(event);
+#endif
+          text_changed();
+        })
         .On<ce::EditorEvents::LinkClicked>([status = search.status](const ce::LinkClickEvent& event) {
           status = event.target;
         })
@@ -1517,6 +1553,7 @@ View EditorWorkbench(State<DemoSettings> settings, DemoSearch search, State<bool
     WorkbenchStatusBar(sample->language, live_line_count.Get(), live_byte_length.Get(), is_diff,
                        settings->wrap, settings->syntax_enabled, !sample->syntax_json.empty(), dark,
                        search.status, cursor, selection, diff_stats, syntax_truncation,
+                       std::move(server_status),
                        [goto_open, search] {
                          if (search.Mode() != SearchMode::Closed) search.Close();
                          goto_open = true;
@@ -1602,3 +1639,7 @@ const Application application{
 };
 
 }  // namespace
+
+const Application& CodeEditorPreview() {
+  return application;
+}

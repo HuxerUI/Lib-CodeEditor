@@ -1,0 +1,79 @@
+#include <huxerui/huxerui.h>
+#include <huxerui/testing/ui_test.h>
+
+#include <chrono>
+#include <iostream>
+#include <thread>
+
+using namespace huxerui;
+using namespace huxerui::testing;
+using namespace std::chrono_literals;
+
+const Application& CodeEditorPreview();
+
+namespace {
+
+class PackageResources final : public PlatformResources {
+ public:
+  ResourceConfiguration Configuration() const override { return {}; }
+  std::optional<InputStream> OpenRead(std::string_view path) override {
+    auto stream = File(std::string(CODEEDITOR_PREVIEW_RESOURCES) + "/" + std::string(path)).OpenRead();
+    if (!stream.Succeeded()) return std::nullopt;
+    return std::move(stream).Value();
+  }
+};
+
+void Wait(UiTest& ui, const std::string& text) {
+  const auto deadline = std::chrono::steady_clock::now() + 8s;
+  while (!ui.Find(UiSelector::Text(text)).Exists()) {
+    if (std::chrono::steady_clock::now() >= deadline) throw std::runtime_error("Expected " + text);
+    ui.Pump(16ms);
+    std::this_thread::sleep_for(2ms);
+  }
+}
+
+void Click(UiTest& ui, const std::string& text) {
+  Wait(ui, text);
+  ui.Pump(250ms);
+  ui.Find(UiSelector::Text(text)).Tap();
+  ui.Pump(250ms);
+}
+
+}  // namespace
+
+int main() try {
+  const File directory(CODEEDITOR_PREVIEW_TEST_DIR);
+  const auto settings = directory.Child("clangd-path.txt");
+  if (!directory.CreateDirectories() || !settings.WriteString(directory.Child("missing-clangd").Path())) {
+    throw std::runtime_error("Unable to initialize test settings");
+  }
+
+  UiTest ui(CodeEditorPreview(), {.viewport = {1180, 760}, .resource_provider = std::make_shared<PackageResources>()});
+  Click(ui, "language_server.cpp");
+  Click(ui, "clangd unavailable");
+  Click(ui, "Configure clangd path...");
+  Click(ui, "Reset");
+  auto field = ui.Find(UiSelector::Key("clangd-path"));
+  field.Tap();
+  field.EnterText(CODEEDITOR_CLANGD);
+  Click(ui, "Apply");
+  Wait(ui, "clangd ready");
+  if (settings.ReadString().Value() != CODEEDITOR_CLANGD) throw std::runtime_error("Path was not saved");
+
+  Click(ui, "clangd ready");
+  Click(ui, "Stop language server");
+  Click(ui, "clangd stopped");
+  Click(ui, "Restart language server");
+  Wait(ui, "clangd ready");
+  Click(ui, "showcase.cpp");
+  Click(ui, "language_server.cpp");
+  Click(ui, "showcase.cpp");
+  ui.Pump(350ms);
+  if (ui.Find(UiSelector::Text("clangd ready")).Exists()) throw std::runtime_error("Stale server");
+  Click(ui, "language_server.cpp");
+  Wait(ui, "clangd ready");
+  return 0;
+} catch (const std::exception& error) {
+  std::cerr << error.what() << '\n';
+  return 1;
+}

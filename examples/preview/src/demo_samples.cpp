@@ -206,6 +206,18 @@ const std::vector<SampleDescriptor>& BuiltinSamples() {
           .prefer_wrap = false,
           .rich_decorations = true,
       },
+#ifdef CODEEDITOR_PREVIEW_LSP
+      {
+          .kind = SampleKind::LanguageServerCpp,
+          .group = SampleGroup::Examples,
+          .id = "language_server.cpp",
+          .folder = "examples",
+          .name = "language_server.cpp",
+          .language = "C++",
+          .meta = "clangd",
+          .rich_decorations = false,
+      },
+#endif
       {
           .kind = SampleKind::UnicodeWrapKotlin,
           .group = SampleGroup::Examples,
@@ -320,6 +332,12 @@ LoadedSample LoadBuiltinSample(const SampleDescriptor& sample, const huxerui::Re
   case SampleKind::ShowcaseCpp: {
     result.syntax_json = syntaxes.cpp;
     result.document = ce::Document(resources.GetRawResource(app::raw::files_showcase_cpp).ReadString());
+    break;
+  }
+  case SampleKind::LanguageServerCpp: {
+    result.language_server = true;
+    result.syntax_json = syntaxes.cpp;
+    result.document = ce::Document(resources.GetRawResource(app::raw::files_language_server_cpp).ReadString());
     break;
   }
   case SampleKind::UnicodeWrapKotlin: {

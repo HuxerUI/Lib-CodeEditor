@@ -1,0 +1,140 @@
+#include "lsp_demo.h"
+
+#ifdef CODEEDITOR_PREVIEW_LSP
+
+#include <filesystem>
+
+namespace demo {
+using namespace huxerui;
+namespace ce = huxerui::codeeditor;
+
+LspDemo::LspDemo(ce::EditorController editor, TaskScope tasks, File directory, State<std::string> status)
+    : editor_(std::move(editor)), tasks_(std::move(tasks)), directory_(std::move(directory)), status_(status) {}
+
+void LspDemo::Start(std::optional<std::string> new_path) {
+  Stop();
+  label = "clangd starting";
+  startup_ = tasks_.Launch([self = shared_from_this(), new_path = std::move(new_path)]() -> Task<void> {
+    try {
+      const File settings = self->directory_.Child("clangd-path.txt");
+      if (new_path) {
+        if (!co_await self->directory_.CreateDirectoriesAsync() || !co_await settings.WriteStringAsync(*new_path)) {
+          throw std::runtime_error("Unable to save clangd path");
+        }
+        self->path_ = *new_path;
+      } else {
+        auto saved = co_await settings.ReadStringAsync();
+        self->path_ = saved.Succeeded() ? std::move(saved).Value() : std::string{};
+      }
+
+      auto client = std::make_shared<ce::LspClient>(ce::LspClientOptions{
+          .executable = self->path_.empty() ? "clangd" : self->path_,
+          .arguments = {"--background-index=false", "--clang-tidy=false"}});
+      co_await client->StartAsync();
+      self->client_ = std::move(client);
+      self->binding_.emplace(*self->client_, self->editor_);
+      // clangd identifies the unsaved buffer by URI. No source file is written to disk.
+      if (!self->binding_->OpenDocument(self->directory_.Child("language_server.cpp").ToUri(), "cpp")) {
+        throw std::runtime_error("Unable to open the language server sample");
+      }
+      self->label = "clangd ready";
+      self->status_ = "C++ language server connected";
+    } catch (const std::exception& error) {
+      self->binding_.reset();
+      self->client_.reset();
+      self->label = "clangd unavailable";
+      self->status_ = std::string("Check clangd path. ") + error.what();
+    }
+  });
+}
+
+void LspDemo::Stop() {
+  // Cancelling startup also prevents a late initialize reply from binding the next sample.
+  startup_.Cancel();
+  binding_.reset();
+  if (client_) {
+    tasks_.Launch([client = std::exchange(client_, {})]() -> Task<void> {
+      try {
+        co_await client->StopAsync();
+      } catch (const std::exception&) {
+        // The client destructor closes an already disconnected server.
+      }
+    });
+  }
+  label = "clangd stopped";
+}
+
+void LspDemo::OnTextChanged(const ce::TextChangedEvent& event) {
+  if (binding_) binding_->OnTextChanged(event);
+}
+
+namespace {
+
+[[huxerui::composable]]
+View PathDialog(DialogContext dialog, std::shared_ptr<LspDemo> server) {
+  const auto path = UseState(TextEditingValue::FromText(server->Path()));
+  const auto error = UseState(std::string{});
+  const auto picker = UseService<FilePicker>();
+  const auto tasks = UseTaskScope();
+  const auto apply = [path, error, server, dialog] {
+    const auto& text = path->text;
+    if (!text.empty() && !std::filesystem::u8path(text).is_absolute()) {
+      error = "Choose an absolute path or leave the field empty.";
+      return;
+    }
+    server->Start(text);
+    dialog.Dismiss();
+  };
+  return Column {
+    Text("Configure clangd").Style({Font::System(18.0F).WithWeight(FontWeight::SemiBold), UseTheme().colors.on_surface}),
+    Row {
+      TextField(path).Label("Executable path").OnChanged([path, error](const TextEditingValue& value) {
+        path = value;
+        error = std::string{};
+      }).OnSubmitted(apply).With(Grow()).Key("clangd-path"),
+      Button("Browse...").With(Enabled(picker && picker->CanOpenFiles())).OnClick([picker, tasks, path, error] {
+        tasks.Launch([picker, path, error]() -> Task<void> {
+          const auto selected = co_await picker->OpenFileAsync();
+          if (!selected) co_return;
+          if (const auto file = selected->AsFile()) {
+            path = TextEditingValue::FromText(file->Path());
+            error = std::string{};
+          } else {
+            error = "Choose a local executable.";
+          }
+        });
+      }),
+    }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)),
+    Text(error->empty() ? "Leave empty to use clangd from PATH." : error.Get()),
+    Row {
+      Button("Reset").OnClick([path, error] { path = TextEditingValue{}; error = std::string{}; }),
+      Spacer().With(Grow()),
+      Button("Cancel").OnClick([dialog] { dialog.Dismiss(); }),
+      Button("Apply").OnClick(apply),
+    }.With(Spacing(8.0F)),
+  }.With(Frame{.width = 480.0F}, Padding(18.0F), Spacing(12.0F), CrossAlign(CrossAxisAlignment::Stretch));
+}
+
+}  // namespace
+
+[[huxerui::composable]]
+View LanguageServerStatus(std::shared_ptr<LspDemo> server) {
+  const auto menu = UseMenu();
+  const auto anchor = UseViewHandle();
+  const auto dialogs = UseDialog();
+  return Text(server->label).Style({Font::System(11.0F), UseTheme().colors.primary})
+      .With(anchor, Padding(EdgeInsets::Symmetric(5.0F, 2.0F)), PointerCursor(PointerCursorKind::Hand))
+      .OnClick([server, menu, anchor, dialogs] {
+        menu.Show(anchor, {
+          MenuItem("Configure clangd path...", [dialogs, server] {
+            dialogs.Show([server](DialogContext dialog) { return PathDialog(dialog, server); });
+          }),
+          MenuItem("Restart language server", [server] { server->Start(); }),
+          MenuItem("Stop language server", [server] { server->Stop(); }),
+        });
+      });
+}
+
+}  // namespace demo
+
+#endif
