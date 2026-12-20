@@ -2,30 +2,22 @@
 
 #include <charconv>
 #include <stdexcept>
+#include <utility>
 
 namespace huxerui::codeeditor::detail {
 
-std::string MessageReader::Read(ServerProcess& process) {
-  constexpr std::size_t max_header = 8192;
-  constexpr std::size_t max_message = 64 * 1024 * 1024;
-  auto receive = [&] {
-    char chunk[8192];
-    const auto size = process.Read(chunk, sizeof(chunk));
-    if (!size) throw std::runtime_error("Language server closed stdout");
-    pending_.append(chunk, size);
-  };
-  std::size_t end;
-  while ((end = pending_.find("\r\n\r\n")) == std::string::npos) {
-    if (pending_.size() > max_header) throw std::runtime_error("LSP header too large");
-    receive();
-  }
-  if (end > max_header) throw std::runtime_error("LSP header too large");
+namespace {
 
+constexpr std::size_t max_header = 8192;
+constexpr std::size_t max_message = 64 * 1024 * 1024;
+constexpr std::string_view separator = "\r\n\r\n";
+
+std::size_t BodySize(std::string_view header) {
   std::size_t length = 0;
-  for (std::size_t start = 0; start < end;) {
-    const auto next = pending_.find("\r\n", start);
-    std::string_view field(pending_.data() + start, next - start);
-    start = next + 2;
+  while (!header.empty()) {
+    const auto next = header.find("\r\n");
+    auto field = header.substr(0, next);
+    header.remove_prefix(next == header.npos ? header.size() : next + 2);
     constexpr std::string_view key = "Content-Length:";
     if (!field.starts_with(key)) continue;
     field.remove_prefix(key.size());
@@ -38,16 +30,41 @@ std::string MessageReader::Read(ServerProcess& process) {
     }
   }
   if (!length) throw std::runtime_error("Missing LSP Content-Length");
-  const auto body = end + 4;
-  while (pending_.size() < body + length) receive();
-  auto message = pending_.substr(body, length);
-  pending_.erase(0, body + length);
+  return length;
+}
+
+}  // namespace
+
+void MessageReader::Append(std::string_view bytes) {
+  if (bytes.empty()) throw std::runtime_error("Language server closed its input stream");
+  pending_.append(bytes);
+}
+
+std::optional<std::string> MessageReader::Next() {
+  if (!body_size_) {
+    const auto end = pending_.find(separator);
+    if (end == std::string::npos) {
+      // The delimiter itself may arrive split across reads at the header limit.
+      if (pending_.size() >= max_header + separator.size()) throw std::runtime_error("LSP header too large");
+      return std::nullopt;
+    }
+    if (end > max_header) throw std::runtime_error("LSP header too large");
+    body_size_ = BodySize(std::string_view(pending_).substr(0, end));
+    pending_.erase(0, end + separator.size());
+  }
+  if (pending_.size() < body_size_) return std::nullopt;
+  if (pending_.size() == body_size_) {
+    body_size_ = 0;
+    return std::exchange(pending_, {});
+  }
+  auto message = pending_.substr(0, body_size_);
+  pending_.erase(0, body_size_);
+  body_size_ = 0;
   return message;
 }
 
-void WriteMessage(ServerProcess& process, std::string_view body) {
-  process.Write("Content-Length: " + std::to_string(body.size()) + "\r\n\r\n");
-  process.Write(body);
+std::string MessageHeader(std::size_t size) {
+  return "Content-Length: " + std::to_string(size) + "\r\n\r\n";
 }
 
 }  // namespace huxerui::codeeditor::detail

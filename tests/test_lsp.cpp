@@ -16,24 +16,6 @@ using namespace huxerui;
 using namespace std::chrono_literals;
 namespace ce = huxerui::codeeditor;
 
-class MemoryPipe final : public ce::detail::ServerProcess {
- public:
-  std::string bytes;
-  std::size_t chunk = 8192;
-
-  std::size_t Read(char* data, std::size_t size) override {
-    auto n = bytes.copy(data, std::min(size, chunk));
-    bytes.erase(0, n);
-    return n;
-  }
-
-  void Write(std::string_view data) override { bytes += data; }
-
-  void Abort() noexcept override {}
-
-  void WaitForExit() override {}
-};
-
 struct Editor {
   ce::EditorController controller;
   std::optional<ce::LspEditorBinding> binding;
@@ -89,25 +71,48 @@ void Run(std::function<Task<void>()> scenario, Editor* editor = nullptr) {
 }
 
 TEST_CASE("LSP frames use byte lengths and survive fragmented and adjacent reads", "[lsp]") {
-  MemoryPipe pipe;
-  pipe.chunk = GENERATE(1u, 19u, 8192u);
+  const auto chunk = GENERATE(1u, 19u, 8192u);
   const std::string body = "\"\xF0\x9F\x99\x82\"";
-  ce::detail::WriteMessage(pipe, body);
-  REQUIRE(pipe.bytes == "Content-Length: 6\r\n\r\n" + body);
-  pipe.bytes += "Content-Type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length: 2\r\n\r\n{}";
+  const std::string frames = ce::detail::MessageHeader(body.size()) + body +
+      "Content-Type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length: 2\r\n\r\n{}";
+  REQUIRE(frames.starts_with("Content-Length: 6\r\n\r\n"));
   ce::detail::MessageReader reader;
-  CHECK(reader.Read(pipe) == body);
-  CHECK(reader.Read(pipe) == "{}");
+  std::vector<std::string> messages;
+  for (std::size_t pos = 0; pos < frames.size(); pos += chunk) {
+    reader.Append(std::string_view(frames).substr(pos, chunk));
+    while (auto message = reader.Next()) messages.push_back(std::move(*message));
+  }
+  CHECK(messages == std::vector<std::string>{body, "{}"});
 }
 
-TEST_CASE("LSP rejects invalid lengths and truncated messages", "[lsp]") {
-  MemoryPipe pipe;
-  pipe.bytes = GENERATE("Content-Length: -1\r\n\r\n", "Content-Length: 2x\r\n\r\n{}",
-                        "Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}",
-                        "Content-Length: 999999999\r\n\r\n", "Content-Length: 3\r\n\r\n{}",
-                        "Content-Type: text/plain\r\n\r\n{}");
+TEST_CASE("LSP rejects invalid lengths before reading a body", "[lsp]") {
+  const auto bytes = GENERATE("Content-Length: -1\r\n\r\n", "Content-Length: 2x\r\n\r\n{}",
+                              "Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}",
+                              "Content-Length: 999999999\r\n\r\n", "Content-Length: 0\r\n\r\n",
+                              "Content-Type: text/plain\r\n\r\n{}");
   ce::detail::MessageReader reader;
-  REQUIRE_THROWS_AS(reader.Read(pipe), std::runtime_error);
+  reader.Append(bytes);
+  REQUIRE_THROWS_AS(reader.Next(), std::runtime_error);
+}
+
+TEST_CASE("LSP retains an incomplete frame after a complete one and rejects EOF", "[lsp]") {
+  ce::detail::MessageReader reader;
+  reader.Append("Content-Length: 2\r\n\r\n{}Content-Length: 3\r\n\r\n{}");
+  REQUIRE(reader.Next() == "{}");
+  CHECK_FALSE(reader.Next());
+  CHECK_THROWS_AS(reader.Append({}), std::runtime_error);
+}
+
+TEST_CASE("LSP header limits are independent of delimiter fragmentation", "[lsp]") {
+  std::string header = "Content-Length: 2\r\nX: ";
+  header.resize(8192, 'x');
+  ce::detail::MessageReader reader;
+  reader.Append(header + "\r\n\r");
+  CHECK_FALSE(reader.Next());
+  reader.Append("\n{}");
+  CHECK(reader.Next() == "{}");
+  reader.Append(header + "x\r\n\r\n{}");
+  CHECK_THROWS_AS(reader.Next(), std::runtime_error);
 }
 
 TEST_CASE("Semantic tokens use the server legend and document-relative UTF-16 offsets", "[lsp][semantic]") {

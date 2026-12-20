@@ -9,6 +9,19 @@ namespace huxerui::codeeditor {
 namespace detail {
 namespace {
 
+Json ReadMessage(MessageReader& reader, ServerProcess& process) {
+  for (;;) {
+    if (auto body = reader.Next()) return Json::parse(*body);
+    char chunk[8192];
+    reader.Append({chunk, process.Read(chunk, sizeof(chunk))});
+  }
+}
+
+void WriteMessage(ServerProcess& process, std::string_view body) {
+  process.Write(MessageHeader(body.size()));
+  process.Write(body);
+}
+
 // Task cancellation destroys the suspended frame without entering a catch clause.
 struct CloseOnExit {
   LspSession* session;
@@ -35,7 +48,7 @@ Task<void> LspSession::Start() {
     auto reader = std::make_shared<MessageReader>();
     try {
       while (!session->Closed()) {
-        auto message = co_await session->io_.Run([reader, process] { return Json::parse(reader->Read(*process)); });
+        auto message = co_await session->io_.Run([reader, process] { return ReadMessage(*reader, *process); });
         if (session->Closed()) co_return;
         session->Dispatch(std::move(message));
       }

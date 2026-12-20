@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -23,15 +24,17 @@ class ServerProcess {
   virtual void WaitForExit() = 0;
 };
 
-/// One stdout stream can yield partial headers, partial UTF-8 or several messages in one read.
+/// Feed nonempty byte chunks, draining complete bodies before the next read. Empty input means EOF.
 class MessageReader {
  public:
-  std::string Read(ServerProcess& process);
+  void Append(std::string_view bytes);
+  std::optional<std::string> Next();
 
  private:
   std::string pending_;
+  std::size_t body_size_ = 0;
 };
 
-void WriteMessage(ServerProcess& process, std::string_view body);
+std::string MessageHeader(std::size_t size);
 
 }  // namespace huxerui::codeeditor::detail
