@@ -20,6 +20,8 @@ CMake uses an existing `nlohmann_json::nlohmann_json` target, looks for nlohmann
 
 For a host-managed transport, leave `executable` and `arguments` empty. Pass two independent SDK handles by value, or move a whole connection into `FromConnection` when it owns the streams. The application opens the connection and retains the client.
 
+These examples use `namespace ce = huxerui::codeeditor` and `using namespace huxerui`.
+
 ```cpp
 Task<void> StartWithStreams(ce::LspClient& client, AsyncInputStream input, AsyncOutputStream output) {
   co_await client.StartAsync(ce::LspStreams(std::move(input), std::move(output)));
@@ -29,6 +31,20 @@ Task<void> StartWithStreams(ce::LspClient& client, AsyncInputStream input, Async
 Use a dedicated channel carrying LSP messages with `Content-Length` framing. One read and one write may overlap. Custom `FromReader` and `FromWriter` callbacks must yield during waits, honor cancellation and deliver each write without waiting for the final close. A successful empty read signals EOF.
 
 The session owns both directions. Await `StopAsync()` for the shutdown handshake, final exit message and output close. Starting again requires fresh streams. Constructing a client without a program is valid. Calling the no-argument `StartAsync()` still requires an executable.
+
+### Use an existing connection
+
+Applications using Lib-LocalNetwork can link `HuxerUI::LocalNetwork` and include `<huxerui/local_network_tcp.h>`. Dialing and its timeout belong to the application. The server must speak LSP over this connection.
+
+```cpp
+Task<void> Connect(ce::LspClient& client, localnetwork::Endpoint endpoint) {
+  auto connection = co_await localnetwork::DialTcpAsync(std::move(endpoint));
+  if (!connection.Succeeded()) throw std::runtime_error(connection.Error().message);
+  co_await client.StartAsync(ce::LspStreams::FromConnection(std::move(connection).Value()));
+}
+```
+
+Pass an idle connection with `Input()`, `Output()` and a nonblocking `Close() noexcept`. This also works with the same interface on a TLS connection. The client retains the connection at a stable address until its borrowed streams are released. CodeEditorLSP has no link dependency on Lib-LocalNetwork.
 
 ## Connect an editor
 
@@ -128,3 +144,5 @@ The default request timeout is 15 seconds. The same deadline bounds the final ex
 ## Tests
 
 Configure a standalone desktop build with `-DHUXERUI_CODEEDITOR_BUILD_LSP=ON`. Build `codeeditor_lsp_tests` and run `ctest --test-dir <build-dir> -R codeeditor_lsp_tests --output-on-failure`. CMake enables the deterministic stdio scenarios when it finds Python 3 and the live C++ integration tests when it finds clangd.
+
+To include the TCP loopback scenarios, set `-DHUXERUI_CODEEDITOR_TEST_LOCALNETWORK_PATH=/path/to/Lib-LocalNetwork` when configuring the tests. The `[tcp]` tests use an ephemeral port on 127.0.0.1.
