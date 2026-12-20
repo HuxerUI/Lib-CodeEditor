@@ -71,6 +71,7 @@ Task<void> LspSession::Start() {
       {"hover", {{"contentFormat", {"plaintext", "markdown"}}}},
       {"definition", {{"linkSupport", true}}}};
   Json workspace = {{"workspaceEdit", {{"documentChanges", true}}},
+                    {"symbol", {{"symbolKind", {{"valueSet", std::move(symbol_kinds)}}}}},
                     {"semanticTokens", {{"refreshSupport", true}}},
                     {"inlayHint", {{"refreshSupport", true}}}};
   Json params = {{"processId", nullptr}, {"rootUri", nullptr},

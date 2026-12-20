@@ -112,6 +112,29 @@ LspSymbolKind SymbolKind(const Json& entry) {
       ? static_cast<LspSymbolKind>(kind) : LspSymbolKind::Unknown;
 }
 
+Task<std::vector<LspWorkspaceSymbol>> WorkspaceSymbols(std::shared_ptr<LspSession> session, std::string query) {
+  if (!session || !session->Running() || !session->Supports("workspaceSymbolProvider")) {
+    co_return std::vector<LspWorkspaceSymbol>{};
+  }
+  Json params = {{"query", std::move(query)}};
+  auto reply = co_await session->Request("workspace/symbol", std::move(params));
+  if (reply.empty()) co_return std::vector<LspWorkspaceSymbol>{};
+  auto symbols = co_await RunWorker([entries = std::move(reply)] {
+    std::vector<LspWorkspaceSymbol> results;
+    results.reserve(entries.size());
+    for (const auto& entry : entries) {
+      const auto& location = entry.at("location");
+      // We do not negotiate workspaceSymbol/resolve. A URI alone is not a jump target.
+      if (!location.contains("range")) continue;
+      results.push_back({entry.at("name").get<std::string>(), SymbolKind(entry), entry.value("containerName", ""),
+                         {Uri(location.at("uri").get<std::string>()), ReadRange(location.at("range"))}});
+    }
+    return results;
+  });
+  if (!session->Running()) co_return std::vector<LspWorkspaceSymbol>{};
+  co_return symbols;
+}
+
 std::vector<LspDocumentSymbol> ReadOutline(const Json& entries) {
   std::vector<LspDocumentSymbol> symbols;
   symbols.reserve(entries.size());
@@ -263,6 +286,10 @@ Task<CompletionResult> LspDocument::ProvideCompletions(CompletionContext context
 }
 
 }  // namespace detail
+
+Task<std::vector<LspWorkspaceSymbol>> LspClient::WorkspaceSymbolsAsync(std::string query) const {
+  return detail::WorkspaceSymbols(session_, std::move(query));
+}
 
 Task<std::string> LspEditorBinding::HoverAsync(TextPosition position) const {
   return detail::Hover({document_}, position);

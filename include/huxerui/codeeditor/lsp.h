@@ -37,6 +37,8 @@ class LspDocument;
 struct CodeActionState;
 }
 
+struct LspWorkspaceSymbol;
+
 /// @brief One workspace connection. Use on the HuxerUI application thread.
 /// Await StopAsync before releasing the client for graceful shutdown.
 /// Launch, transport and protocol errors propagate as exceptions at co_await.
@@ -49,6 +51,9 @@ class LspClient {
 
   /// Starts the server and negotiates capabilities. Only one start may be pending.
   Task<void> StartAsync();
+
+  /// Search the workspace even when no document is open. An empty query asks for all symbols.
+  Task<std::vector<LspWorkspaceSymbol>> WorkspaceSymbolsAsync(std::string query) const;
 
   /// Performs the shutdown handshake, or aborts an unfinished start.
   Task<void> StopAsync();
@@ -80,6 +85,14 @@ enum class LspSymbolKind {
   Unknown = 0, File, Module, Namespace, Package, Class, Method, Property, Field, Constructor,
   Enum, Interface, Function, Variable, Constant, String, Number, Boolean, Array, Object, Key,
   Null, EnumMember, Struct, Event, Operator, TypeParameter
+};
+
+/// A workspace search result with a navigation target in any document.
+struct LspWorkspaceSymbol {
+  std::string name;
+  LspSymbolKind kind;
+  std::string container_name;
+  LspLocation location;
 };
 
 /// A document outline entry. Flat responses supply a container name instead of children.

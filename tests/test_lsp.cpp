@@ -277,6 +277,29 @@ TEST_CASE("Only selected completions resolve and pending acceptance can be dismi
   }, &view);
 }
 
+TEST_CASE("Workspace symbol search is independent of open editors", "[lsp][workspace]") {
+  Run([]() -> Task<void> {
+    ce::LspClient client({.executable = CODEEDITOR_PYTHON, .arguments = {CODEEDITOR_LSP_SERVER, "workspace"}});
+    auto symbols = co_await client.WorkspaceSymbolsAsync("Foo");
+    CHECK(symbols.empty());
+    co_await client.StartAsync();
+    symbols = co_await client.WorkspaceSymbolsAsync("Foo");
+    REQUIRE(symbols.size() == 2);
+    CHECK(symbols[0].name == "Foo");
+    CHECK(symbols[0].kind == ce::LspSymbolKind::Class);
+    CHECK(symbols[0].container_name == "Lib");
+    CHECK(symbols[0].location.uri.ToString() == "file:///type.h");
+    CHECK(symbols[0].location.range.end.column == 3);
+    CHECK(symbols[1].kind == ce::LspSymbolKind::Unknown);
+    CHECK(symbols[1].location.uri.ToString() == "file:///impl.cpp");
+    symbols = co_await client.WorkspaceSymbolsAsync("");
+    CHECK(symbols.empty());
+    co_await client.StopAsync();
+    symbols = co_await client.WorkspaceSymbolsAsync("Foo");
+    CHECK(symbols.empty());
+  });
+}
+
 TEST_CASE("Server text matches Unicode batch edits and history in both sync modes", "[lsp][sync]") {
   const std::string mode = GENERATE("incremental", "full");
   CAPTURE(mode);

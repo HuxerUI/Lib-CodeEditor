@@ -82,6 +82,10 @@ if mode == "resolve":
     props = init["params"]["capabilities"]["textDocument"]["completion"]["completionItem"]["resolveSupport"]
     assert set(props["properties"]) == {"detail", "documentation", "additionalTextEdits"}
     capabilities.update(completionProvider={"resolveProvider": True}, hoverProvider=True)
+if mode == "workspace":
+    symbol = init["params"]["capabilities"]["workspace"]["symbol"]
+    assert 26 in symbol["symbolKind"]["valueSet"] and "resolveSupport" not in symbol
+    capabilities["workspaceSymbolProvider"] = True
 if mode == "features":
     assert init["params"]["capabilities"]["textDocument"]["completion"]["completionItem"]["snippetSupport"]
     capabilities.update(completionProvider={"triggerCharacters": ["."]}, hoverProvider=True,
@@ -289,6 +293,13 @@ while True:
         else:
             pending = message["id"], "file:///test.cpp"
             publish(pending[1], documents[pending[1]][0], "pending")
+    if method == "workspace/symbol":
+        assert not documents and params["query"] in ("Foo", "")
+        matches = [{"name": "Foo", "kind": 5, "containerName": "Lib",
+                    "location": {"uri": "file:///type.h", "range": bad}},
+                   {"name": "missing", "kind": 1, "location": {"uri": "file:///skip.h"}},
+                   {"name": "Foo", "kind": 999, "location": {"uri": "file:///impl.cpp", "range": first}}]
+        send(id=message["id"], result=matches if params["query"] else None)
     if method == "textDocument/definition":
         send(id=message["id"], result=[{"targetUri": "file:///header.h", "targetRange": first,
                                         "targetSelectionRange": {"start": origin, "end": origin}}])
