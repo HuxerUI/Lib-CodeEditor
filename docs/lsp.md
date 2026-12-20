@@ -62,6 +62,7 @@ When a pane changes files, call `OpenDocument(new_uri, language_id)` on the curr
 
 | Feature | Integration |
 | --- | --- |
+| Saving | Capture `binding.GetVersion()` alongside the snapshot you write. After a successful write, call `binding.OnDocumentSaved(saved_version)` on the application thread. A stale save is ignored. The server receives text only when requested. |
 | Diagnostics | The binding owns the editor's diagnostic decorations while open. Read messages from `GetDiagnostics()`. Each publication replaces the previous one. |
 | Completion | The binding installs a provider if the server supports it. Use server trigger characters or `editor.TriggerCompletion()`. The editor handles snippets, additional edits and undo. |
 | Hover | Await `HoverAsync(position)` and display the returned text. Markdown remains source text. |

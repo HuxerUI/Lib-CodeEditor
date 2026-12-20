@@ -40,6 +40,11 @@ if mode == "disconnect":
 sync = 1 if mode == "full" else 2
 capabilities = {"positionEncoding": "utf-8" if mode == "encoding" else "utf-16",
                 "textDocumentSync": sync if sync == 1 else {"openClose": True, "change": sync}}
+if mode.startswith("save-"):
+    assert init["params"]["capabilities"]["textDocument"]["synchronization"]["didSave"]
+    capabilities["textDocumentSync"]["save"] = {
+        "save-uri": True, "save-text": {"includeText": True}, "save-off": False
+    }[mode]
 if mode == "features":
     assert init["params"]["capabilities"]["textDocument"]["completion"]["completionItem"]["snippetSupport"]
     capabilities.update(completionProvider={"triggerCharacters": ["."]}, hoverProvider=True,
@@ -49,6 +54,7 @@ send(id=init["id"], result={"capabilities": capabilities})
 assert receive()["method"] == "initialized"
 
 documents = {}
+saved = []
 origin = {"line": 0, "character": 0}
 first = {"start": origin, "end": {"line": 0, "character": 1}}
 while True:
@@ -76,6 +82,16 @@ while True:
         documents[uri] = (file["version"], text)
         publish(uri, file["version"], text)
         publish(uri, version, "stale")
+    if method == "textDocument/didSave":
+        assert mode in ("save-uri", "save-text")
+        assert file == {"uri": uri}
+        version, text = documents[uri]
+        if mode == "save-text":
+            assert params["text"] == text
+        else:
+            assert "text" not in params
+        saved.append(text)
+        publish(uri, version, "saved " + "|".join(saved))
     if method == "textDocument/didClose":
         version, _ = documents.pop(uri)
         publish(uri, version, "closed")

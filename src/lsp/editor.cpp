@@ -137,6 +137,24 @@ void LspEditorBinding::OnTextChanged(const TextChangedEvent& event) {
   });
 }
 
+bool LspEditorBinding::OnDocumentSaved(int saved_version) {
+  const auto& doc = *document_;
+  if (!doc.Current() || saved_version != doc.version) return false;
+  const auto& sync = doc.session->Capabilities().at("textDocumentSync");
+  const auto save = sync.find("save");
+  if (save == sync.end() || (!save->is_object() && *save != true)) return false;
+  if (save->is_object() && save->value("includeText", false)) {
+    // A later edit can arrive before the writer runs. Only send the saved snapshot.
+    doc.session->Enqueue([uri = doc.uri, snapshot = doc.active->CreateSnapshot()] {
+      return detail::Json{{"jsonrpc", "2.0"}, {"method", "textDocument/didSave"},
+                          {"params", {{"textDocument", {{"uri", uri}}}, {"text", snapshot.GetText()}}}};
+    });
+  } else {
+    doc.session->Notify("textDocument/didSave", {{"textDocument", {{"uri", doc.uri}}}});
+  }
+  return true;
+}
+
 void LspEditorBinding::CloseDocument() { document_->Close(); }
 
 bool LspEditorBinding::IsOpen() const { return document_->Current(); }

@@ -12,6 +12,8 @@ Controller 和文档句柄在 UI 线程使用。行列从 0 开始，列和平�
 
 绑定负责诊断装饰和补全。应用通过 `HoverAsync`、`DefinitionAsync` 和 `ReferencesAsync` 获取展示或导航所需的结果。`FormatAsync` 将格式化结果作为一次可撤销的编辑应用到当前文档。`RenameAsync` 只返回各文件的修改建议，应用负责核对版本、预览和写入。
 
+保存文件时，记录与待写入快照对应的 `GetVersion()`。写入成功后在 UI 线程调用 `OnDocumentSaved(saved_version)`。文档版本已变化或服务器未订阅保存通知时，该方法返回 `false`。
+
 ## 挂载和文档
 
 在 composition 中调用 `UseCodeEditor()` 创建稳定句柄，并传给 `CodeEditor(controller, options)`。Controller 和它的副本共享一次绑定。从首次 `DocumentLoaded` 事件起可以发送命令。首次事件前和卸载后，写入返回 `false`，查询返回空值。再次挂载时创建新的 Controller。

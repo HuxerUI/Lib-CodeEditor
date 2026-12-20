@@ -159,6 +159,35 @@ TEST_CASE("Server text matches Unicode batch edits and history in both sync mode
   }, &view);
 }
 
+TEST_CASE("Save notifications use the negotiated payload and the version written to disk", "[lsp][sync]") {
+  const std::string mode = GENERATE("save-uri", "save-text", "save-off");
+  const bool enabled = mode != "save-off";
+  CAPTURE(mode);
+  Editor view;
+  Run([&]() -> Task<void> {
+    ce::LspClient client({.executable = CODEEDITOR_PYTHON, .arguments = {CODEEDITOR_LSP_SERVER, mode}});
+    co_await client.StartAsync();
+    const Uri uri("file:///save.cpp");
+    const std::string text = "x\xF0\x9F\x99\x82\r\n";
+    REQUIRE(view.controller.LoadDocument(ce::Document(text)));
+    auto& binding = view.binding.emplace(client, view.controller);
+    REQUIRE(binding.OpenDocument(uri, "cpp"));
+    const int initial = binding.GetVersion();
+    CHECK(binding.OnDocumentSaved(initial) == enabled);
+    REQUIRE(view.controller.InsertText("!"));
+    CHECK_FALSE(binding.OnDocumentSaved(initial));
+    const int current = binding.GetVersion();
+    CHECK(binding.OnDocumentSaved(current) == enabled);
+    CHECK(binding.GetVersion() == current);
+    co_await view.ExpectDiagnostic(enabled ? "saved " + text + "|!" + text : "!" + text);
+    REQUIRE(binding.OpenDocument(uri, "cpp"));
+    CHECK_FALSE(binding.OnDocumentSaved(current));
+    binding.CloseDocument();
+    CHECK_FALSE(binding.OnDocumentSaved(0));
+    co_await client.StopAsync();
+  }, &view);
+}
+
 TEST_CASE("An oversized document stays editable without language services", "[lsp][sync]") {
   Editor view;
   Run([&]() -> Task<void> {

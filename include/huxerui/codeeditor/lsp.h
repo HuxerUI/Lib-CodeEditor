@@ -97,6 +97,10 @@ class LspEditorBinding {
   /// Forwards one action, including undo, redo and batch edits.
   void OnTextChanged(const TextChangedEvent& event);
 
+  /// Notify the server after a successful save. Capture GetVersion() with the saved snapshot.
+  /// Returns false if the server did not request saves or the document has since changed.
+  bool OnDocumentSaved(int saved_version);
+
   /// Releases the current URI and its decorations. Safe to repeat.
   void CloseDocument();
 
