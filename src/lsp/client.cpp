@@ -55,6 +55,7 @@ Task<void> LspSession::Start() {
       {"semanticTokens", SemanticTokenCapabilities()},
       {"inlayHint", Json::object()},
       {"documentHighlight", Json::object()},
+      {"codeLens", Json::object()},
       {"rangeFormatting", Json::object()},
       {"foldingRange", {{"lineFoldingOnly", true}}},
       {"documentSymbol", {{"hierarchicalDocumentSymbolSupport", true}, {"symbolKind", {{"valueSet", symbol_kinds}}}}},

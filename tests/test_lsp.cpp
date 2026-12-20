@@ -345,6 +345,46 @@ TEST_CASE("Range formatting validates both UTF-16 endpoints and applies a single
   });
 }
 
+TEST_CASE("CodeLens queries preserve arguments and resolve only requested current targets", "[lsp][lens]") {
+  WithDocument("lens", "int f();\n", [](auto& binding, const auto& editor) -> Task<void> {
+    auto lenses = co_await binding.CodeLensesAsync();
+    REQUIRE(lenses.size() == 3);
+    REQUIRE(lenses[0].item);
+    CHECK(lenses[0].item->command_id == "test.run");
+    CHECK(lenses[0].item->text == "Run");
+    CHECK(lenses[0].arguments_json.empty());
+    CHECK_FALSE(lenses[1].item);
+    auto resolved = co_await binding.ResolveCodeLensAsync(lenses[1]);
+    REQUIRE(resolved);
+    REQUIRE(resolved->item);
+    CHECK(resolved->range == lenses[1].range);
+    CHECK(resolved->item->column == 4);
+    CHECK(resolved->item->command_id == "refs");
+    CHECK(resolved->item->text == "2 references");
+    CHECK(resolved->arguments_json == R"([42,{"line":0}])");
+    REQUIRE(editor.SetBatchLineCodeLens({{0, {*lenses[0].item, *resolved->item}}}));
+    auto changed = co_await binding.ResolveCodeLensAsync(lenses[2]);
+    CHECK_FALSE(changed);
+    CHECK_FALSE(editor.CanUndo());
+    REQUIRE(editor.InsertText("x"));
+    for (const auto& lens : lenses) {
+      auto stale = co_await binding.ResolveCodeLensAsync(lens);
+      CHECK_FALSE(stale);
+    }
+  });
+}
+
+TEST_CASE("CodeLens skips deferred entries when the server cannot resolve them", "[lsp][lens]") {
+  WithDocument("lens-ready", "int f();\n", [](auto& binding, const auto&) -> Task<void> {
+    auto lenses = co_await binding.CodeLensesAsync();
+    REQUIRE(lenses.size() == 1);
+    auto ready = co_await binding.ResolveCodeLensAsync(lenses.front());
+    REQUIRE(ready);
+    REQUIRE(ready->item);
+    CHECK(ready->item->text == "Run");
+  });
+}
+
 TEST_CASE("Server text matches Unicode batch edits and history in both sync modes", "[lsp][sync]") {
   const std::string mode = GENERATE("incremental", "full");
   CAPTURE(mode);

@@ -10,17 +10,6 @@ TextEdit ReadEdit(const Json& edit) {
   return {ReadRange(edit.at("range")), edit.at("newText").get<std::string>()};
 }
 
-// The editor normally clamps out-of-bounds positions. Never redirect a server
-// edit to a different line or column when its coordinates do not match.
-bool FitsDocument(const Document& document, TextRange range) {
-  // Slice endpoints round down to a code point boundary. The preceding unit
-  // is empty past the end of the line or halfway through a surrogate pair.
-  auto valid = [&](TextPosition pos) {
-    return pos.column == 0 || !document.GetLineSlice(pos.line, pos.column - 1, 1).empty();
-  };
-  return range.end.line < document.GetLineCount() && valid(range.start) && valid(range.end);
-}
-
 namespace {
 
 std::optional<std::vector<LspFileEdits>> ReadWorkspaceEdit(const Json& reply) {

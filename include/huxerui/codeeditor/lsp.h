@@ -34,6 +34,7 @@ struct LspClientOptions {
 namespace detail {
 class LspSession;
 class LspDocument;
+struct CodeLensState;
 struct CodeActionState;
 }
 
@@ -131,6 +132,18 @@ struct LspSignatureHelp {
   std::size_t active_signature = 0;
 };
 
+/// A single-line lens. Resolve only visible entries with no item before displaying them.
+struct LspCodeLens {
+  TextRange range;
+  std::optional<CodeLensItem> item;
+  /// Opaque command arguments for host review. Empty when omitted by the server.
+  std::string arguments_json;
+
+ private:
+  friend struct detail::CodeLensState;
+  std::shared_ptr<const detail::CodeLensState> state_;
+};
+
 /// @brief A proposed batch for one file. The server may omit its document version.
 struct LspFileEdits {
   Uri uri;
@@ -215,6 +228,12 @@ class LspEditorBinding {
   /// Replace the active document's fold regions on demand. A current empty response clears them.
   /// Unsupported or stale requests leave existing folds untouched and return false.
   Task<bool> RefreshFoldingRangesAsync() const;
+
+  /// Query lenses without changing the editor or running any commands.
+  Task<std::vector<LspCodeLens>> CodeLensesAsync() const;
+
+  /// Fetch the display item for a deferred lens. Rejects a stale or foreign lens.
+  Task<std::optional<LspCodeLens>> ResolveCodeLensAsync(LspCodeLens lens) const;
 
   /// Whether this input triggers signature help. Include retrigger characters when the popup is open.
   bool IsSignatureHelpTrigger(std::string_view input, bool retrigger = false) const;

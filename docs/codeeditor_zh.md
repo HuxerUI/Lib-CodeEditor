@@ -40,6 +40,8 @@ Controller 和文档句柄在 UI 线程使用。行列从 0 开始，列和平�
 
 `FormatRangeAsync(range, tab_size, insert_spaces)` 支持正向和反向选区，忽略空选区和无效范围。服务端可能一并调整邻近行，整批修改可一次撤销。
 
+通过 `CodeLensesAsync()` 获取当前文档的 CodeLens。可见行中尚无 `item` 的条目可以用 `ResolveCodeLensAsync(lens)` 补齐。按 `range.start.line` 分组后交给 `SetBatchLineCodeLens`，由宿主负责清理旧装饰、处理 `CodeLensClicked` 事件和检查 `arguments_json`，绑定不会执行命令。
+
 ## 挂载和文档
 
 在 composition 中调用 `UseCodeEditor()` 创建稳定句柄，并传给 `CodeEditor(controller, options)`。Controller 和它的副本共享一次绑定。从首次 `DocumentLoaded` 事件起可以发送命令。首次事件前和卸载后，写入返回 `false`，查询返回空值。再次挂载时创建新的 Controller。

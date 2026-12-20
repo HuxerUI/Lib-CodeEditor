@@ -221,6 +221,64 @@ Task<std::vector<LspLocation>> Locations(DocumentRequest request, const char* ca
 
 }  // namespace
 
+struct CodeLensState {
+  std::weak_ptr<LspDocument> source;
+  int version;
+  Json unresolved;
+
+  static void ReadCommand(LspCodeLens& lens, const Json& command) {
+    lens.item = CodeLensItem{static_cast<std::int32_t>(lens.range.start.column),
+                             command.at("command").get<std::string>(), command.at("title").get<std::string>()};
+    if (command.contains("arguments")) lens.arguments_json = command.at("arguments").dump();
+  }
+
+  static Task<std::vector<LspCodeLens>> Query(DocumentRequest request) {
+    auto reply = co_await request.Send("codeLensProvider", "textDocument/codeLens", Json::object());
+    if (!request.Current() || reply.empty()) co_return std::vector<LspCodeLens>{};
+    const auto& provider = request.doc->session->Capabilities().at("codeLensProvider");
+    const bool resolve = provider.is_object() && provider.value("resolveProvider", false);
+    // The protocol returns the entire document. Decode against a snapshot without resolving offscreen commands.
+    auto lenses = co_await RunWorker([entries = std::move(reply), snapshot = request.doc->active->CreateSnapshot(),
+                                      source = std::weak_ptr(request.doc), version = request.version, resolve]() mutable {
+      std::vector<LspCodeLens> results;
+      results.reserve(entries.size());
+      for (auto& entry : entries) {
+        const auto range = ReadRange(entry.at("range"));
+        if (range.start.line != range.end.line || !FitsDocument(snapshot, range)) continue;
+        const auto command = entry.find("command");
+        const bool deferred = command == entry.end() || command->is_null();
+        if (deferred && !resolve) continue;
+        auto& lens = results.emplace_back();
+        lens.range = range;
+        auto state = std::make_shared<CodeLensState>();
+        state->source = source;
+        state->version = version;
+        if (deferred) state->unresolved = std::move(entry);
+        else ReadCommand(lens, *command);
+        lens.state_ = std::move(state);
+      }
+      return results;
+    });
+    if (!request.Current()) co_return std::vector<LspCodeLens>{};
+    co_return lenses;
+  }
+
+  static Task<std::optional<LspCodeLens>> Resolve(DocumentRequest request, LspCodeLens lens) {
+    const auto& state = lens.state_;
+    if (!state || state->source.lock() != request.doc || state->version != request.version || !request.Current()) {
+      co_return std::nullopt;
+    }
+    if (lens.item) co_return lens;
+    const auto reply = co_await request.doc->session->Request("codeLens/resolve", state->unresolved);
+    if (!request.Current() || !reply.contains("command") || reply.at("command").is_null() ||
+        ReadRange(reply.at("range")) != lens.range) {
+      co_return std::nullopt;
+    }
+    ReadCommand(lens, reply.at("command"));
+    co_return lens;
+  }
+};
+
 bool LspDocument::IsTriggerCharacter(std::string_view character) const {
   if (!Current()) return false;
   return HasTrigger(session->Capabilities().at("completionProvider"), "triggerCharacters", character);
@@ -301,6 +359,14 @@ Task<std::vector<LspDocumentSymbol>> LspEditorBinding::DocumentSymbolsAsync() co
 
 Task<bool> LspEditorBinding::RefreshFoldingRangesAsync() const {
   return detail::RefreshFolds({document_});
+}
+
+Task<std::vector<LspCodeLens>> LspEditorBinding::CodeLensesAsync() const {
+  return detail::CodeLensState::Query({document_});
+}
+
+Task<std::optional<LspCodeLens>> LspEditorBinding::ResolveCodeLensAsync(LspCodeLens lens) const {
+  return detail::CodeLensState::Resolve({document_}, std::move(lens));
 }
 
 bool LspEditorBinding::IsSignatureHelpTrigger(std::string_view input, bool retrigger) const {

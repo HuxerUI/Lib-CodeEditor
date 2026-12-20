@@ -86,6 +86,7 @@ For servers that only support full semantic tokens, the binding caches one revis
 | Workspace symbols | Call `client.WorkspaceSymbolsAsync(query)` without opening an editor. Results preserve server order and include a URI and range. Entries without ranges are skipped. |
 | Type and implementation | `TypeDefinitionAsync(position)` and `ImplementationAsync(position)` return navigation targets. For links the range selects the target name. |
 | Range formatting | `FormatRangeAsync(range, tab_size, insert_spaces)` accepts either selection direction. Empty or invalid selections are ignored. A formatter may also adjust surrounding lines. |
+| CodeLens | `CodeLensesAsync()` returns all single-line lenses. For visible entries without an `item`, await `ResolveCodeLensAsync(lens)`. Group items by `range.start.line` for `SetBatchLineCodeLens`. The host owns these decorations and handles `CodeLensClicked`. Commands are never run automatically. |
 | Code actions | Await `CodeActionsAsync(range)` for all actions or `CodeActionsAsync(range, "quickfix")` for fixes. A collapsed range queries the caret. The binding includes relevant server diagnostics. |
 
 ### Reviewing a quick fix

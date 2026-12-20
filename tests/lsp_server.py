@@ -96,6 +96,9 @@ if mode == "navigation":
 if mode == "range-format":
     assert "rangeFormatting" in init["params"]["capabilities"]["textDocument"]
     capabilities["documentRangeFormattingProvider"] = True
+if mode in ("lens", "lens-ready"):
+    assert "codeLens" in init["params"]["capabilities"]["textDocument"]
+    capabilities["codeLensProvider"] = {"resolveProvider": mode == "lens"}
 if mode == "features":
     assert init["params"]["capabilities"]["textDocument"]["completion"]["completionItem"]["snippetSupport"]
     capabilities.update(completionProvider={"triggerCharacters": ["."]}, hoverProvider=True,
@@ -326,6 +329,17 @@ while True:
             return {"start": {"line": 0, "character": left}, "end": {"line": 0, "character": right}}
         send(id=message["id"], result=[{"range": span(2, 4), "newText": "\t"},
                                         {"range": span(5, 6) if end == 7 else first, "newText": ""}])
+    if method == "textDocument/codeLens":
+        lens = {"range": argument, "data": {"token": 42}}
+        ready = {"range": bad, "command": {"title": "Run", "command": "test.run"}}
+        changed = {"range": first, "data": "changed"}
+        send(id=message["id"], result=[ready, lens, changed, {"range": {"start": origin, "end": {"line": 1, "character": 0}}},
+                                        {"range": {"start": origin, "end": {"line": 0, "character": 99}}}])
+    if method == "codeLens/resolve":
+        assert params in (lens, changed)
+        target = argument if params == lens else bad
+        send(id=message["id"], result={"range": target, "command": {
+            "title": "2 references", "command": "refs", "arguments": [42, {"line": 0}]}})
     if method == "textDocument/definition":
         send(id=message["id"], result=[{"targetUri": "file:///header.h", "targetRange": first,
                                         "targetSelectionRange": {"start": origin, "end": origin}}])
