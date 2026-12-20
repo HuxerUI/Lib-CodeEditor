@@ -15,13 +15,29 @@ constexpr std::uint32_t kAccentBlue  = 0xFF38BDF8;
 constexpr std::uint32_t kAccentGreen = 0xFF34D399;
 constexpr std::uint32_t kAccentRed   = 0xFFFB7185;
 
+enum class FrameStatus { Pending, Ready, OverBudget, Failed };
+
 struct ThemeTokens {
   std::string_view primary = "#38BDF8";
   std::string_view success = "#34D399";
   std::string_view warning = "#FBBF24";
   std::string_view danger  = "#FB7185";
+
+  std::string_view FrameColor(FrameStatus status) const noexcept {
+    switch (status) {
+      case FrameStatus::Ready:
+        return success;
+      case FrameStatus::OverBudget:
+        return warning;
+      case FrameStatus::Failed:
+        return danger;
+      default:
+        return primary;
+    }
+  }
 };
 
+// Frame statistics
 struct FrameStats {
   std::uint64_t frame_index = 0;
   double layout_ms = 0.0;
@@ -75,6 +91,7 @@ class GlyphAtlas {
   std::vector<Entry> entries_;
 };
 
+// Rendering
 class RenderPipeline {
  public:
   explicit RenderPipeline(ThemeTokens tokens) : tokens_(tokens) {}
@@ -89,12 +106,13 @@ class RenderPipeline {
     const std::size_t end = std::min(viewport.last_line + 1, lines.size());
     for (std::size_t line = viewport.first_line; line < end; ++line) {
       const std::string_view text = lines[line];
-      if (!text.empty()) {
-        for (const unsigned char ch : text) {
-          atlas_.Register(static_cast<std::uint32_t>(ch), 8.2F);
-        }
-        ++stats.visible_lines;
+      if (text.empty()) {
+        continue;
       }
+      for (const unsigned char ch : text) {
+        atlas_.Register(static_cast<std::uint32_t>(ch), 8.2F);
+      }
+      ++stats.visible_lines;
     }
 
     stats.layout_ms = 0.18 + static_cast<double>(stats.visible_lines) * 0.004;

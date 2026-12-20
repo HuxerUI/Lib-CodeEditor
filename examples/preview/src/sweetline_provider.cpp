@@ -273,6 +273,51 @@ std::vector<ce::IndentGuide> ExtractIndentGuides(const sl::IndentGuideResult& gu
   return out;
 }
 
+void AddShowcaseGuides(const ce::DecorationContext& context, ce::DecorationResult& result) {
+  result.bracket_guides.mode = ce::ApplyMode::ReplaceAll;
+  result.flow_guides.mode = ce::ApplyMode::ReplaceAll;
+  result.separator_guides.mode = ce::ApplyMode::ReplaceAll;
+  std::optional<ce::BracketGuide> branches;
+  std::optional<ce::TextPosition> loop;
+  const auto range = context.requested_line_range;
+  for (auto line = range.start; line <= range.end; ++line) {
+    const auto text = context.document.GetLineSlice(line, 0, 96);
+    if (text == "// Frame statistics" || text == "// Rendering") {
+      result.separator_guides.values.push_back(
+          {line, ce::SeparatorStyle::DOUBLE, 13, static_cast<std::uint32_t>(text.size())});
+    }
+
+    const auto column = text.find_first_not_of(" \t");
+    if (column == std::string::npos) continue;
+    const auto code = std::string_view(text).substr(column);
+    const ce::TextPosition position{static_cast<std::size_t>(line), column};
+    if (branches && column <= branches->parent.column) {
+      if (column == branches->parent.column && code == "}" && !branches->children.empty()) {
+        branches->end = position;
+        // The bracket guide already draws the vertical line for this block.
+        std::erase_if(result.indent_guides.values, [&](const ce::IndentGuide& guide) {
+          return guide.start == branches->parent && guide.end == branches->end;
+        });
+        result.bracket_guides.values.push_back(std::move(*branches));
+      }
+      branches.reset();
+    }
+    if (code.starts_with("switch (") && code.ends_with('{')) {
+      branches.emplace().parent = position;
+    } else if (branches && ((code.starts_with("case ") && code.ends_with(':')) || code == "default:")) {
+      branches->children.push_back(position);
+    }
+
+    if (loop && column <= loop->column) loop.reset();
+    if (code.starts_with("for (")) {
+      loop = position;
+    } else if (loop && code == "continue;") {
+      // Both ends share the loop's indentation, with the arrow pointing back to the header.
+      result.flow_guides.values.push_back({*loop, {position.line, loop->column}});
+    }
+  }
+}
+
 std::vector<ce::FoldRegion> ExtractFoldRegions(const sl::IndentGuideResult& guides) {
   std::vector<ce::FoldRegion> out;
   out.reserve(guides.guide_lines.size());
@@ -288,7 +333,7 @@ std::vector<ce::FoldRegion> ExtractFoldRegions(const sl::IndentGuideResult& guid
 
 struct SweetLineDecorationProvider::Analysis {
   std::string syntax_json;
-  std::string document_key;
+  bool showcase_guides = false;
   SweetLineProviderOptions options;
   std::atomic<bool> syntax_enabled{true};
   std::unique_ptr<sl::Engine> engine;
@@ -316,7 +361,7 @@ SweetLineDecorationProvider::SweetLineDecorationProvider(std::string syntax_json
       gutter_icons_(std::move(gutter_icons)),
       on_truncation_changed_(std::move(on_truncation_changed)) {
   analysis_->syntax_json = std::move(syntax_json);
-  analysis_->document_key = std::move(document_key);
+  analysis_->showcase_guides = options.enable_rich_decorations && document_key == "showcase.cpp";
   analysis_->options = options;
   analysis_->syntax_enabled.store(options.enable_syntax, std::memory_order_relaxed);
 }
@@ -343,8 +388,15 @@ std::set<ce::DecorationType> SweetLineDecorationProvider::GetCapabilities() cons
   if (!analysis_->options.enable_rich_decorations) {
     return {Type::SyntaxHighlight, Type::IndentGuide, Type::FoldRegion, Type::OverlayHighlight, Type::GutterIcon};
   }
-  return {Type::SyntaxHighlight, Type::OverlayHighlight, Type::IndentGuide, Type::FoldRegion, Type::DocumentHighlight,
-          Type::Diagnostic, Type::InlayHint, Type::CodeLens, Type::Link, Type::GutterIcon};
+  std::set<Type> types{Type::SyntaxHighlight, Type::OverlayHighlight, Type::IndentGuide, Type::FoldRegion,
+                       Type::DocumentHighlight, Type::Diagnostic, Type::InlayHint, Type::CodeLens, Type::Link,
+                       Type::GutterIcon};
+  if (analysis_->showcase_guides) {
+    types.insert(Type::BracketGuide);
+    types.insert(Type::FlowGuide);
+    types.insert(Type::SeparatorGuide);
+  }
+  return types;
 }
 
 std::optional<SyntaxTruncationStatus> SweetLineDecorationProvider::Analysis::AnalyzeAndPublish(
@@ -361,6 +413,9 @@ std::optional<SyntaxTruncationStatus> SweetLineDecorationProvider::Analysis::Ana
     minimal.syntax_spans.mode = ce::ApplyMode::ReplaceAll;
     minimal.overlay_spans.mode = ce::ApplyMode::ReplaceAll;
     minimal.indent_guides.mode = ce::ApplyMode::ReplaceAll;
+    minimal.bracket_guides.mode = ce::ApplyMode::ReplaceAll;
+    minimal.flow_guides.mode = ce::ApplyMode::ReplaceAll;
+    minimal.separator_guides.mode = ce::ApplyMode::ReplaceAll;
     minimal.fold_regions.mode = ce::ApplyMode::ReplaceAll;
     minimal.document_highlights.mode = ce::ApplyMode::ReplaceAll;
     minimal.inlay_hints.mode = ce::ApplyMode::ReplaceAll;
@@ -467,6 +522,7 @@ std::optional<SyntaxTruncationStatus> SweetLineDecorationProvider::Analysis::Ana
     fast_stage.syntax_spans.values = ExtractSyntaxSpans(highlight_buf);
     fast_stage.indent_guides.mode = ce::ApplyMode::ReplaceAll;
     fast_stage.indent_guides.values = ExtractIndentGuides(indent_buf);
+    if (showcase_guides) AddShowcaseGuides(context, fast_stage);
     if (!receiver.Accept(std::move(fast_stage))) {
       return std::nullopt;
     }
