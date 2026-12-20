@@ -287,6 +287,41 @@ TEST_CASE("Formatting is one undoable edit and rejects stale or invalid batches"
   }, &view);
 }
 
+TEST_CASE("Rename returns complete workspace proposals without touching documents", "[lsp][rename]") {
+  Editor view;
+  Run([&]() -> Task<void> {
+    ce::LspClient client({.executable = CODEEDITOR_PYTHON, .arguments = {CODEEDITOR_LSP_SERVER, "features"}});
+    co_await client.StartAsync();
+    REQUIRE(view.controller.LoadDocument(ce::Document("x")));
+    view.binding.emplace(client, view.controller);
+    REQUIRE(view.binding->OpenDocument(Uri("file:///test.cpp"), "cpp"));
+    auto changes = co_await view.binding->RenameAsync({0, 0}, "simple");
+    REQUIRE(changes.size() == 1);
+    CHECK_FALSE(changes.front().version);
+    CHECK(changes.front().edits == std::vector<ce::TextEdit>{{{{0, 0}, {0, 1}}, "simple"}});
+    auto files = co_await view.binding->RenameAsync({0, 0}, "replacement");
+    REQUIRE(files.size() == 2);
+    CHECK(files[0].uri.ToString() == "file:///test.cpp");
+    CHECK(files[0].version == view.binding->GetVersion());
+    CHECK(files[1].uri.ToString() == "file:///header.h");
+    CHECK_FALSE(files[1].version);
+    CHECK(files[1].edits == std::vector<ce::TextEdit>{{{{0, 0}, {0, 1}}, "replacement"}});
+    bool rejected = false;
+    try {
+      co_await view.binding->RenameAsync({0, 0}, "resource");
+    } catch (const std::runtime_error&) {
+      rejected = true;
+    }
+    CHECK(rejected);
+    CHECK(view.controller.GetDocument()->GetText() == "x");
+    CHECK_FALSE(view.controller.CanUndo());
+    REQUIRE(view.controller.InsertText("!"));
+    CHECK(files[0].version != view.binding->GetVersion());
+    co_await client.StopAsync();
+    CHECK(view.binding->GetVersion() == 0);
+  }, &view);
+}
+
 TEST_CASE("Initialization cannot hang on a stalled or disconnected language server", "[lsp]") {
   const std::string mode = GENERATE("stall", "disconnect", "encoding");
   CAPTURE(mode);
@@ -332,6 +367,10 @@ TEST_CASE("clangd diagnoses and resolves symbols in an unsaved buffer", "[lsp][c
     CHECK(std::ranges::any_of(uses, [](const auto& item) {
       return item.range == ce::TextRange{{2, 10}, {2, 13}};
     }));
+    auto rename = co_await view.binding->RenameAsync({1, 5}, "renamed");
+    REQUIRE(rename.size() == 1);
+    CHECK(rename.front().edits.size() == 2);
+    CHECK(view.controller.GetDocument()->GetLineText(1) == "int foo = 1;");
     co_await client.StopAsync();
     CHECK_FALSE(view.binding->IsOpen());
   }, &view);

@@ -141,6 +141,8 @@ void LspEditorBinding::CloseDocument() { document_->Close(); }
 
 bool LspEditorBinding::IsOpen() const { return document_->Current(); }
 
+int LspEditorBinding::GetVersion() const { return IsOpen() ? document_->version : 0; }
+
 const std::vector<LspDiagnostic>& LspEditorBinding::GetDiagnostics() const { return document_->diagnostics; }
 
 }  // namespace huxerui::codeeditor

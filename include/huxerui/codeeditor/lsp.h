@@ -72,6 +72,13 @@ struct LspLocation {
   TextRange range;
 };
 
+/// @brief A proposed batch for one file. The server may omit its document version.
+struct LspFileEdits {
+  Uri uri;
+  std::optional<int> version;
+  std::vector<TextEdit> edits;
+};
+
 /// @brief Binds one mounted editor to an initialized client session on the application thread.
 /// The binding owns the editor's diagnostics while open. Keep one binding per open URI.
 /// Opening registers a completion provider when supported. Closing removes it.
@@ -96,6 +103,9 @@ class LspEditorBinding {
   /// Whether this binding still matches the mounted document and the server is running.
   bool IsOpen() const;
 
+  /// Version sent to this session, or zero while the document is closed.
+  int GetVersion() const;
+
   /// Latest diagnostics for this document, invalidated by edits and subsequent publications.
   const std::vector<LspDiagnostic>& GetDiagnostics() const;
 
@@ -110,6 +120,11 @@ class LspEditorBinding {
 
   /// Formats the active document in one undoable batch. Returns false if no edits were applied.
   Task<bool> FormatAsync(unsigned tab_size = 4, bool insert_spaces = true) const;
+
+  /// Returns proposed edits without modifying buffers or files.
+  /// Preserves the order of versioned document changes.
+  /// Check versions and review unversioned changes before applying a workspace edit.
+  Task<std::vector<LspFileEdits>> RenameAsync(TextPosition position, std::string new_name) const;
 
  private:
   std::shared_ptr<detail::LspDocument> document_;

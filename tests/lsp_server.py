@@ -43,7 +43,8 @@ capabilities = {"positionEncoding": "utf-8" if mode == "encoding" else "utf-16",
 if mode == "features":
     assert init["params"]["capabilities"]["textDocument"]["completion"]["completionItem"]["snippetSupport"]
     capabilities.update(completionProvider={"triggerCharacters": ["."]}, hoverProvider=True,
-                        definitionProvider=True, referencesProvider=True, documentFormattingProvider=True)
+                        definitionProvider=True, referencesProvider=True, documentFormattingProvider=True,
+                        renameProvider=True)
 send(id=init["id"], result={"capabilities": capabilities})
 assert receive()["method"] == "initialized"
 
@@ -111,6 +112,17 @@ while True:
         at = {"line": 0, "character": 90 if text == "outside" else 2}
         send(id=message["id"], result=[{"range": first, "newText": "\t"},
                                         {"range": {"start": at, "end": at}, "newText": " "}])
+    if method == "textDocument/rename":
+        assert params["position"] == origin
+        edits = [{"range": first, "newText": params["newName"]}]
+        if params["newName"] == "simple":
+            send(id=message["id"], result={"changes": {uri: edits}})
+        else:
+            changes = [{"textDocument": {"uri": uri, "version": documents[uri][0]}, "edits": edits},
+                       {"textDocument": {"uri": "file:///header.h", "version": None}, "edits": edits}]
+            if params["newName"] == "resource":
+                changes.append({"kind": "delete", "uri": uri})
+            send(id=message["id"], result={"documentChanges": changes})
     if method == "shutdown":
         send(id=message["id"], result=None)
         assert receive()["method"] == "exit"

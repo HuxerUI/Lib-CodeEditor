@@ -51,6 +51,7 @@ Task<void> LspSession::Start() {
       {"definition", {{"linkSupport", true}}}};
   Json params = {{"processId", nullptr}, {"rootUri", nullptr},
                  {"capabilities", {{"general", {{"positionEncodings", {"utf-16"}}}},
+                                   {"workspace", {{"workspaceEdit", {{"documentChanges", true}}}}},
                                    {"textDocument", std::move(text_document)}}}};
   if (options_.root_uri) params["rootUri"] = std::string(options_.root_uri->ToString());
   auto result = co_await Request("initialize", std::move(params));

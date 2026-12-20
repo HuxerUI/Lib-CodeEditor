@@ -1,6 +1,7 @@
 #include "session.h"
 
 #include <algorithm>
+#include <stdexcept>
 
 namespace huxerui::codeeditor {
 namespace detail {
@@ -102,6 +103,32 @@ Task<bool> Format(DocumentRequest request, unsigned tab_size, bool insert_spaces
   co_return request.doc->editor.ApplyTextEdits(std::move(edits));
 }
 
+Task<std::vector<LspFileEdits>> Rename(DocumentRequest request, TextPosition position, std::string new_name) {
+  Json params = {{"position", Position(position)}, {"newName", std::move(new_name)}};
+  const auto reply = co_await request.Send("renameProvider", "textDocument/rename", std::move(params));
+  std::vector<LspFileEdits> files;
+  auto append = [&](const std::string& uri, std::optional<int> version, const Json& edits) {
+    LspFileEdits file{Uri(uri), version, {}};
+    file.edits.reserve(edits.size());
+    for (const auto& edit : edits) file.edits.push_back(ReadEdit(edit));
+    files.push_back(std::move(file));
+  };
+  if (reply.contains("documentChanges")) {
+    for (const auto& change : reply.at("documentChanges")) {
+      // Resource operations are not negotiated. Reject the entire result if
+      // applying only the text edits would lose part of the proposed rename.
+      if (change.contains("kind")) throw std::runtime_error("Unsupported LSP file operation");
+      const auto& file = change.at("textDocument");
+      std::optional<int> version;
+      if (file.contains("version") && !file.at("version").is_null()) version = file.at("version").get<int>();
+      append(file.at("uri").get<std::string>(), version, change.at("edits"));
+    }
+  } else if (reply.contains("changes")) {
+    for (const auto& [uri, edits] : reply.at("changes").items()) append(uri, std::nullopt, edits);
+  }
+  co_return files;
+}
+
 }  // namespace
 
 bool LspDocument::IsTriggerCharacter(std::string_view character) const {
@@ -183,6 +210,10 @@ Task<std::vector<LspLocation>> LspEditorBinding::ReferencesAsync(TextPosition po
 
 Task<bool> LspEditorBinding::FormatAsync(unsigned tab_size, bool insert_spaces) const {
   return detail::Format({document_}, tab_size, insert_spaces);
+}
+
+Task<std::vector<LspFileEdits>> LspEditorBinding::RenameAsync(TextPosition position, std::string new_name) const {
+  return detail::Rename({document_}, position, std::move(new_name));
 }
 
 }  // namespace huxerui::codeeditor
