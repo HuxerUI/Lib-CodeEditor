@@ -239,6 +239,9 @@ class LspEditorBinding {
   /// Formats the active document in one undoable batch. Returns false if no edits were applied.
   Task<bool> FormatAsync(unsigned tab_size = 4, bool insert_spaces = true) const;
 
+  /// Format a nonempty selection in one undoable batch. Servers may extend edits to surrounding lines.
+  Task<bool> FormatRangeAsync(TextRange range, unsigned tab_size = 4, bool insert_spaces = true) const;
+
   /// Returns proposed edits without modifying buffers or files.
   /// Preserves the order of versioned document changes.
   /// Check versions and review unversioned changes before applying a workspace edit.

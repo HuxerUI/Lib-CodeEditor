@@ -322,6 +322,29 @@ TEST_CASE("Type and implementation navigation preserve targets and leave the car
   });
 }
 
+TEST_CASE("Range formatting validates both UTF-16 endpoints and applies a single batch", "[lsp][format]") {
+  WithDocument("range-format", "\xF0\x9F\x99\x82  a b!", [](auto& binding, const auto& editor) -> Task<void> {
+    const auto original = editor.GetDocument()->GetText();
+    for (const ce::TextRange range : {ce::TextRange{{0, 1}, {0, 7}}, {{0, 2}, {0, 9}}, {{0, 2}, {0, 2}},
+                                      {{0, 2}, {0, 6}}}) {
+      const auto applied = co_await binding.FormatRangeAsync(range, 2, false);
+      CHECK_FALSE(applied);
+      CHECK_FALSE(editor.CanUndo());
+      CHECK(editor.GetDocument()->GetText() == original);
+    }
+    const auto applied = co_await binding.FormatRangeAsync({{0, 7}, {0, 2}}, 2, false);
+    REQUIRE(applied);
+    CHECK(editor.GetDocument()->GetText() == "\xF0\x9F\x99\x82\tab!");
+    REQUIRE(editor.Undo());
+    CHECK(editor.GetDocument()->GetText() == original);
+    auto pending = binding.FormatRangeAsync({{0, 2}, {0, 7}}, 2, false);
+    REQUIRE(editor.InsertText("!"));
+    const auto stale = co_await std::move(pending);
+    CHECK_FALSE(stale);
+    CHECK(editor.GetDocument()->GetText() == "!" + original);
+  });
+}
+
 TEST_CASE("Server text matches Unicode batch edits and history in both sync modes", "[lsp][sync]") {
   const std::string mode = GENERATE("incremental", "full");
   CAPTURE(mode);

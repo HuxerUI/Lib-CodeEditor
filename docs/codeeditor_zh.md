@@ -38,6 +38,8 @@ Controller 和文档句柄在 UI 线程使用。行列从 0 开始，列和平�
 
 `TypeDefinitionAsync(position)` 与 `ImplementationAsync(position)` 分别查询类型定义和实现，沿用定义跳转的目标格式。宿主决定如何展示多个目标或打开文件。
 
+`FormatRangeAsync(range, tab_size, insert_spaces)` 支持正向和反向选区，忽略空选区和无效范围。服务端可能一并调整邻近行，整批修改可一次撤销。
+
 ## 挂载和文档
 
 在 composition 中调用 `UseCodeEditor()` 创建稳定句柄，并传给 `CodeEditor(controller, options)`。Controller 和它的副本共享一次绑定。从首次 `DocumentLoaded` 事件起可以发送命令。首次事件前和卸载后，写入返回 `false`，查询返回空值。再次挂载时创建新的 Controller。

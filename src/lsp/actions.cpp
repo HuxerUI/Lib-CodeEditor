@@ -55,10 +55,17 @@ bool ApplyLocalEdits(const LspDocument& doc, std::vector<TextEdit> edits) {
   return doc.editor.ApplyTextEdits(std::move(edits));
 }
 
-Task<bool> Format(DocumentRequest request, unsigned tab_size, bool insert_spaces) {
+Task<bool> Format(DocumentRequest request, unsigned tab_size, bool insert_spaces,
+                  std::optional<TextRange> range = std::nullopt) {
   if (!tab_size) throw std::invalid_argument("Formatting requires a positive tab size");
   Json params = {{"options", {{"tabSize", tab_size}, {"insertSpaces", insert_spaces}}}};
-  const auto reply = co_await request.Send("documentFormattingProvider", "textDocument/formatting", std::move(params));
+  if (range) {
+    if (!request.Current() || range->isCollapsed() || !FitsDocument(*request.doc->active, *range)) co_return false;
+    params["range"] = Range(*range);
+  }
+  const auto reply = co_await request.Send(range ? "documentRangeFormattingProvider" : "documentFormattingProvider",
+                                           range ? "textDocument/rangeFormatting" : "textDocument/formatting",
+                                           std::move(params));
   if (!request.Current() || reply.empty()) co_return false;
   std::vector<TextEdit> edits;
   edits.reserve(reply.size());
@@ -154,6 +161,10 @@ Task<std::vector<LspCodeAction>> CodeActions(DocumentRequest request, TextRange 
 
 Task<bool> LspEditorBinding::FormatAsync(unsigned tab_size, bool insert_spaces) const {
   return detail::Format({document_}, tab_size, insert_spaces);
+}
+
+Task<bool> LspEditorBinding::FormatRangeAsync(TextRange range, unsigned tab_size, bool insert_spaces) const {
+  return detail::Format({document_}, tab_size, insert_spaces, range.normalized());
 }
 
 Task<std::vector<LspFileEdits>> LspEditorBinding::RenameAsync(TextPosition position, std::string new_name) const {

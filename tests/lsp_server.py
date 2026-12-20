@@ -24,7 +24,10 @@ def offset(text, position):
 
 
 def publish(uri, version, text):
-    diagnostic = {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 1}},
+    # The first character can occupy two UTF-16 units. Never split it with the mock diagnostic.
+    first_char = documents[uri][1][:1] if uri in documents else ""
+    width = len(first_char.encode("utf-16-le")) // 2
+    diagnostic = {"range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": width}},
                   "severity": 2, "message": text}
     send(method="textDocument/publishDiagnostics", params={
         "uri": uri, "version": version, "diagnostics": [diagnostic] if text else []})
@@ -90,6 +93,9 @@ if mode == "navigation":
     client = init["params"]["capabilities"]["textDocument"]
     assert client["typeDefinition"]["linkSupport"] and client["implementation"]["linkSupport"]
     capabilities.update(typeDefinitionProvider=True, implementationProvider=True)
+if mode == "range-format":
+    assert "rangeFormatting" in init["params"]["capabilities"]["textDocument"]
+    capabilities["documentRangeFormattingProvider"] = True
 if mode == "features":
     assert init["params"]["capabilities"]["textDocument"]["completion"]["completionItem"]["snippetSupport"]
     capabilities.update(completionProvider={"triggerCharacters": ["."]}, hoverProvider=True,
@@ -311,6 +317,15 @@ while True:
         links = [{"targetUri": "file:///" + name, "targetRange": bad, "targetSelectionRange": first}
                  for name in ("foo.cpp", "bar.cpp")]
         send(id=message["id"], result=None if params["position"] == origin else links)
+    if method == "textDocument/rangeFormatting":
+        assert params["options"] == {"tabSize": 2, "insertSpaces": False}
+        assert params["range"]["start"] == {"line": 0, "character": 2}
+        end = params["range"]["end"]["character"]
+        assert end in (6, 7)
+        def span(left, right):
+            return {"start": {"line": 0, "character": left}, "end": {"line": 0, "character": right}}
+        send(id=message["id"], result=[{"range": span(2, 4), "newText": "\t"},
+                                        {"range": span(5, 6) if end == 7 else first, "newText": ""}])
     if method == "textDocument/definition":
         send(id=message["id"], result=[{"targetUri": "file:///header.h", "targetRange": first,
                                         "targetSelectionRange": {"start": origin, "end": origin}}])
