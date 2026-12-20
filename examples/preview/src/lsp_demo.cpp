@@ -74,6 +74,14 @@ void LspDemo::Stop() {
   status_ = "C++ language server stopped";
 }
 
+bool LspDemo::IsCurrent(int version, ce::TextPosition position) const {
+  return IsReady() && binding_->GetVersion() == version && editor_.GetCursorPosition() == position;
+}
+
+bool LspDemo::IsSample(const Uri& uri) const {
+  return uri.Scheme() == "file" && File(uri) == directory_.Child("language_server.cpp");
+}
+
 void LspDemo::GoToDefinition() {
   const auto caret = editor_.GetCursorPosition();
   if (!caret || !IsReady()) return;
@@ -82,11 +90,9 @@ void LspDemo::GoToDefinition() {
     const auto version = self->binding_->GetVersion();
     try {
       const auto targets = co_await self->binding_->DefinitionAsync(position);
-      if (!self->IsReady() || version != self->binding_->GetVersion() ||
-          self->editor_.GetCursorPosition() != position) co_return;
-      const auto file = self->directory_.Child("language_server.cpp");
+      if (!self->IsCurrent(version, position)) co_return;
       for (const auto& target : targets) {
-        if (target.uri.Scheme() != "file" || File(target.uri) != file) continue;
+        if (!self->IsSample(target.uri)) continue;
         self->editor_.SetSelection(target.range);
         self->editor_.ScrollToLine(target.range.start.line);
         self->status_ = "Definition in language_server.cpp";
@@ -149,12 +155,11 @@ void LspDemo::QuickFix() {
       const auto range = selection.value_or(ce::TextRange{*caret, *caret});
       const auto version = self->binding_->GetVersion();
       auto actions = co_await self->binding_->CodeActionsAsync(range, "quickfix");
-      if (!self->IsReady() || self->binding_->GetVersion() != version ||
-          self->editor_.GetSelection() != selection || self->editor_.GetCursorPosition() != caret) co_return;
+      if (!self->IsCurrent(version, *caret) || self->editor_.GetSelection() != selection) co_return;
       std::vector<MenuEntry> entries;
       for (auto& action : actions) {
         const bool enabled = !action.disabled_reason && !action.command &&
-                             (action.NeedsResolve() || action.edits.size() == 1);
+                             (action.NeedsResolve() || (action.edits.size() == 1 && self->IsSample(action.edits.front().uri)));
         auto title = action.title;
         if (action.is_preferred) title += " (preferred)";
         if (action.disabled_reason) title += " - " + *action.disabled_reason;
@@ -301,7 +306,8 @@ bool LspDemo::HandleKey(const KeyEvent& event) {
   if (!IsReady()) return false;
   const auto& keys = event.modifiers;
   if (keys == KeyModifiers{}) {
-    if (event.key == Key::F8) NextDiagnostic();
+    if (event.key == Key::F2) Rename();
+    else if (event.key == Key::F8) NextDiagnostic();
     else if (event.key == Key::F12) GoToDefinition();
     else if (event.key == Key::Escape && (tip_layer_ || signature_position_)) HideTip();
     else return false;
@@ -361,8 +367,43 @@ void LspDemo::OnTextChanged(const ce::TextChangedEvent& event) {
 namespace {
 
 [[huxerui::composable]]
-View PathDialog(DialogContext dialog, std::shared_ptr<LspDemo> server) {
+View DialogPanel(std::string title, std::vector<View> rows) {
   const auto& colors = UseTheme().colors;
+  return Column {
+    Text(title).Style({Font::System(18.0F).WithWeight(FontWeight::SemiBold), colors.on_surface}),
+    Views(std::move(rows)),
+  }.With(Frame{.width = 480.0F}, Padding(18.0F), Spacing(12.0F), CrossAlign(CrossAxisAlignment::Stretch),
+         Background(colors.surface_container), Border{.color = colors.outline, .width = 1.0F}, CornerRadius(6.0F));
+}
+
+[[huxerui::composable]]
+View RenameDialog(DialogContext dialog, std::string original, std::function<void(std::string)> rename) {
+  auto initial = TextEditingValue::FromText(original);
+  initial.selection.anchor = 0;
+  const auto name = UseState(initial);
+  const auto tasks = UseTaskScope();
+  const auto focus = UseViewHandle();
+  Lifecycle([focus] { focus.RequestFocus(); });
+  const bool valid = !name->text.empty() && name->text != original && !name->composition;
+  const auto apply = [dialog, name, valid, rename] {
+    if (!valid) return;
+    dialog.Dismiss();
+    rename(name->text);
+  };
+  return DialogPanel("Rename symbol", {
+    TextField(name).Label("New name").OnChanged([name](const TextEditingValue& value) { name = value; })
+        // Dismiss after the field has finished handling Enter and published its input state.
+        .OnSubmitted([tasks, apply] { tasks.Post(apply); }).With(focus).Key("rename-input"),
+    Row {
+      Spacer().With(Grow()),
+      Button("Cancel").OnClick([dialog] { dialog.Dismiss(); }),
+      Button("Rename").With(Enabled(valid)).OnClick(apply),
+    }.With(Spacing(8.0F)),
+  });
+}
+
+[[huxerui::composable]]
+View PathDialog(DialogContext dialog, std::shared_ptr<LspDemo> server) {
   const auto path = UseState(TextEditingValue::FromText(server->Path()));
   const auto error = UseState(std::string{});
   const auto picker = UseService<FilePicker>();
@@ -376,8 +417,7 @@ View PathDialog(DialogContext dialog, std::shared_ptr<LspDemo> server) {
     server->Start(text);
     dialog.Dismiss();
   };
-  return Column {
-    Text("Configure clangd").Style({Font::System(18.0F).WithWeight(FontWeight::SemiBold), colors.on_surface}),
+  return DialogPanel("Configure clangd", {
     Row {
       TextField(path).Label("Executable path").OnChanged([path, error](const TextEditingValue& value) {
         path = value;
@@ -403,17 +443,81 @@ View PathDialog(DialogContext dialog, std::shared_ptr<LspDemo> server) {
       Button("Cancel").OnClick([dialog] { dialog.Dismiss(); }),
       Button("Apply").OnClick(apply),
     }.With(Spacing(8.0F)),
-  }.With(Frame{.width = 480.0F}, Padding(18.0F), Spacing(12.0F), CrossAlign(CrossAxisAlignment::Stretch),
-         Background(colors.surface_container), Border{.color = colors.outline, .width = 1.0F}, CornerRadius(6.0F));
+  });
 }
 
 }  // namespace
+
+void LspDemo::Rename() {
+  const auto caret = editor_.GetCursorPosition();
+  if (!caret || !IsReady()) return;
+  HideTip();
+  editor_.DismissCompletion();
+  command_.Cancel();
+  command_ = tasks_.Launch([self = shared_from_this(), position = *caret]() -> Task<void> {
+    try {
+      const auto version = self->binding_->GetVersion();
+      std::string original = self->editor_.GetWordAtCursor();
+      if (self->binding_->SupportsPrepareRename()) {
+        const auto prepared = co_await self->binding_->PrepareRenameAsync(position);
+        if (!self->IsCurrent(version, position)) co_return;
+        if (!prepared) original.clear();
+        else if (prepared->placeholder) original = *prepared->placeholder;
+        else if (prepared->range) {
+          const auto [start, end] = *prepared->range;
+          original = self->editor_.GetDocument()->GetLineSlice(start.line, start.column, end.column - start.column);
+        }
+      }
+      if (original.empty()) {
+        self->status_ = "No symbol to rename";
+        co_return;
+      }
+      self->ui.dialogs.Show([self, version, position, original](DialogContext dialog) {
+        return RenameDialog(dialog, original, [self, version, position, original](std::string name) {
+          self->ApplyRename(version, position, original, std::move(name));
+        });
+      });
+    } catch (const std::exception& error) {
+      self->status_ = error.what();
+    }
+  });
+}
+
+void LspDemo::ApplyRename(int version, ce::TextPosition position, std::string original, std::string name) {
+  if (!IsCurrent(version, position)) return;
+  command_.Cancel();
+  command_ = tasks_.Launch([self = shared_from_this(), version, position, original, name]() -> Task<void> {
+    try {
+      auto files = co_await self->binding_->RenameAsync(position, name);
+      if (!self->IsCurrent(version, position)) co_return;
+      // clangd may return unversioned workspace edits. Only accept a complete local identifier rename.
+      const auto document = self->editor_.GetDocument();
+      if (!document || files.size() != 1 || !self->IsSample(files.front().uri) ||
+          files.front().version.value_or(version) != version || files.front().edits.empty()) {
+        self->status_ = "No local rename available";
+        co_return;
+      }
+      for (const auto& edit : files.front().edits) {
+        const auto [start, end] = edit.range;
+        if (start.line != end.line || end.line >= document->GetLineCount() ||
+            end.column > document->GetLineColumns(end.line) || edit.new_text != name ||
+            document->GetLineSlice(start.line, start.column, end.column - start.column) != original) {
+          self->status_ = "Rename does not match the current file";
+          co_return;
+        }
+      }
+      self->status_ = self->editor_.ApplyTextEdits(std::move(files.front().edits)) ? "Symbol renamed" : "Rename failed";
+    } catch (const std::exception& error) {
+      self->status_ = error.what();
+    }
+  });
+}
 
 [[huxerui::composable]]
 View LanguageServerStatus(std::shared_ptr<LspDemo> server) {
   const auto& menu = server->ui.menu;
   const auto& anchor = server->ui.status_anchor;
-  const auto dialogs = UseDialog();
+  const auto& dialogs = server->ui.dialogs;
   return Text(server->label).Style({Font::System(11.0F), UseTheme().colors.primary})
       .With(anchor, Padding(EdgeInsets::Symmetric(5.0F, 2.0F)), PointerCursor(PointerCursorKind::Hand))
       .OnClick([server, menu, anchor, dialogs] {
@@ -422,6 +526,7 @@ View LanguageServerStatus(std::shared_ptr<LspDemo> server) {
           MenuItem("Go to definition (F12)", [server] { server->GoToDefinition(); }).Enabled(server->IsReady()),
           MenuItem("Next diagnostic (F8)", [server] { server->NextDiagnostic(); }).Enabled(server->IsReady()),
           MenuItem("Quick fix (Ctrl+.)", [server] { server->QuickFix(); }).Enabled(server->IsReady()),
+          MenuItem("Rename symbol (F2)", [server] { server->Rename(); }).Enabled(server->IsReady()),
           MenuItem("Format document", [server] { server->Format(false); }).Enabled(server->IsReady()),
           MenuItem("Format selection", [server] { server->Format(true); })
               .Enabled(server->IsReady() && server->HasSelection()),

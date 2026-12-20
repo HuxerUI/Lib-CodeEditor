@@ -12,6 +12,7 @@ struct LspUi {
   huxerui::ViewHandle editor_anchor;
   huxerui::MenuHandle menu;
   huxerui::ViewHandle status_anchor;
+  huxerui::DialogHandle dialogs;
 };
 
 class LspDemo : public std::enable_shared_from_this<LspDemo> {
@@ -23,6 +24,7 @@ class LspDemo : public std::enable_shared_from_this<LspDemo> {
   void Stop();
   void NextDiagnostic();
   void QuickFix();
+  void Rename();
   bool IsReady() const { return binding_ && binding_->IsOpen(); }
   void GoToDefinition();
   bool HasSelection() const { return editor_.GetSelection().has_value(); }
@@ -39,7 +41,10 @@ class LspDemo : public std::enable_shared_from_this<LspDemo> {
   huxerui::State<std::string> label{std::string("clangd stopped")};
 
  private:
+  bool IsCurrent(int version, huxerui::codeeditor::TextPosition position) const;
+  bool IsSample(const huxerui::Uri& uri) const;
   void ApplyFix(huxerui::codeeditor::LspCodeAction action);
+  void ApplyRename(int version, huxerui::codeeditor::TextPosition position, std::string original, std::string name);
   void ShowTip(huxerui::Rect bounds, huxerui::ViewFactory card);
   void ShowSignature();
 

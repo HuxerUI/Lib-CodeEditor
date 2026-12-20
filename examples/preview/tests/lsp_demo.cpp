@@ -139,9 +139,40 @@ void CheckQuickFix(UiTest& ui) {
   }
 }
 
+void CheckRename(UiTest& ui) {
+  const std::string code = "int count = 1;\nint twice = count + count;\n// count";
+  ReplaceDocument(ui, code, 5);
+  ui.PressKey(Key::F2);
+  Wait(ui, "Rename symbol");
+  ui.Pump(300ms);
+  const auto field = ui.Find(UiSelector::Key("rename-input"));
+  if (!ui.FindSemantics(UiSemanticSelector::Value("count")).Exists()) {
+    throw std::runtime_error("Rename did not suggest the symbol under the caret");
+  }
+  field.ReplaceText("aborted");
+  Click(ui, "Cancel");
+  WaitUntil(ui, [&] { return !field.Exists() && ui.ActiveTextInput().has_value(); }, "Editor did not regain focus");
+  if (!ui.FindSemantics(UiSemanticSelector::Value(code)).Exists()) throw std::runtime_error("Rename ignored Cancel");
+
+  ui.PressKey(Key::F2);
+  Wait(ui, "Rename symbol");
+  ui.Pump(300ms);
+  field.EnterText("amount");
+  ui.PressKey(Key::Enter);
+  Wait(ui, "Symbol renamed");
+  WaitUntil(ui, [&] { return !field.Exists() && ui.ActiveTextInput().has_value(); }, "Rename remained open");
+  if (!ui.FindSemantics(UiSemanticSelector::Value("int amount = 1;\nint twice = amount + amount;\n// count")).Exists()) {
+    throw std::runtime_error("Rename must change the declaration and references but preserve comments");
+  }
+  ui.PressKey(Key::Z, {.control = true});
+  ui.Pump();
+  if (!ui.FindSemantics(UiSemanticSelector::Value(code)).Exists()) throw std::runtime_error("Rename undo was partial");
+}
+
 void CheckLanguageTools(UiTest& ui) {
   CheckSignatureHelp(ui);
   CheckQuickFix(ui);
+  CheckRename(ui);
 }
 
 }  // namespace

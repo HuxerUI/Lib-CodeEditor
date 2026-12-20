@@ -1149,7 +1149,7 @@ View EditorWorkbench(State<DemoSettings> settings, DemoSearch search, State<bool
   const std::shared_ptr<DemoCompletionProvider> completion = UseState(std::make_shared<DemoCompletionProvider>());
 #ifdef CODEEDITOR_PREVIEW_LSP
   const auto language_server = UseState(std::shared_ptr<demo::LspDemo>{});
-  const demo::LspUi lsp_ui{UsePopup(), UseViewHandle(), UseMenu(), UseViewHandle()};
+  const demo::LspUi lsp_ui{UsePopup(), UseViewHandle(), UseMenu(), UseViewHandle(), UseDialog()};
 #endif
   const auto diff_controller_state = UseState(ce::DiffController{});
   const auto diff_mount_id = UseState<std::size_t>(0);
