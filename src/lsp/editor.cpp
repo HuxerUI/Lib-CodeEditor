@@ -43,8 +43,7 @@ void LspDocument::ClearDiagnostics() {
 void LspDocument::Close() {
   if (!active) return;
   ClearDiagnostics();
-  for (const auto& provider : decorations) editor.RemoveDecorationProvider(provider);
-  decorations.clear();
+  RemoveDecorations();
   if (session->Supports("completionProvider")) editor.RemoveCompletionProvider(shared_from_this());
   active.reset();
   session->documents.erase(uri);

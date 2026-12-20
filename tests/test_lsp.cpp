@@ -287,6 +287,36 @@ TEST_CASE("Inlay hints move layout without changing text and clear on empty resu
   }, &view);
 }
 
+TEST_CASE("Server refresh invalidates only the requested family without editing the document", "[lsp][decorations]") {
+  Editor view;
+  Run([&]() -> Task<void> {
+    ce::LspClient client({.executable = CODEEDITOR_PYTHON, .arguments = {CODEEDITOR_LSP_SERVER, "refresh"}});
+    co_await client.StartAsync();
+    REQUIRE(view.controller.LoadDocument(ce::Document("func(x)")));
+    const auto position = [&] { return view.controller.GetPositionRect({0, 6}).value().x; };
+    const auto before = position();
+    auto& binding = view.binding.emplace(client, view.controller,
+        ce::LspEditorOptions{.semantic_highlighting = true, .inlay_hints = true});
+    REQUIRE(binding.OpenDocument(Uri("file:///refresh.cpp"), "cpp"));
+    const int version = binding.GetVersion();
+    co_await view.ExpectDiagnostic("1/1");
+    for (int i = 0; i < 500 && position() <= before; ++i) co_await Delay(5ms);
+    REQUIRE(position() > before);
+    // The test server initiates a refresh before answering the concurrent hover.
+    auto hint = co_await binding.HoverAsync({0, 1});
+    CHECK(hint == "inlayHint");
+    co_await view.ExpectDiagnostic("1/2");
+    for (int i = 0; i < 500 && position() > before; ++i) co_await Delay(5ms);
+    CHECK(position() == Catch::Approx(before));
+    auto semantic = co_await binding.HoverAsync({0, 2});
+    CHECK(semantic == "semanticTokens");
+    co_await view.ExpectDiagnostic("2/2");
+    CHECK(binding.GetVersion() == version);
+    CHECK_FALSE(view.controller.CanUndo());
+    co_await client.StopAsync();
+  }, &view);
+}
+
 TEST_CASE("An oversized document stays editable without language services", "[lsp][sync]") {
   Editor view;
   Run([&]() -> Task<void> {

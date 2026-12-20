@@ -40,10 +40,14 @@ if mode == "disconnect":
 sync = 1 if mode == "full" else 2
 capabilities = {"positionEncoding": "utf-8" if mode == "encoding" else "utf-16",
                 "textDocumentSync": sync if sync == 1 else {"openClose": True, "change": sync}}
-if mode == "hints":
+if mode == "refresh":
+    workspace = init["params"]["capabilities"]["workspace"]
+    assert workspace["inlayHint"]["refreshSupport"] and workspace["semanticTokens"]["refreshSupport"]
+    capabilities["hoverProvider"] = True
+if mode in ("hints", "refresh"):
     assert "inlayHint" in init["params"]["capabilities"]["textDocument"]
     capabilities["inlayHintProvider"] = {"resolveProvider": True}
-if mode.startswith("tokens-"):
+if mode.startswith("tokens-") or mode == "refresh":
     semantic = init["params"]["capabilities"]["textDocument"]["semanticTokens"]
     assert "keyword" in semantic["tokenTypes"] and semantic["formats"] == ["relative"]
     assert semantic["requests"]["range"] and semantic["requests"]["full"]
@@ -66,6 +70,7 @@ assert receive()["method"] == "initialized"
 documents = {}
 saved = []
 token_requests = 0
+hint_requests = 0
 origin = {"line": 0, "character": 0}
 first = {"start": origin, "end": {"line": 0, "character": 1}}
 while True:
@@ -106,16 +111,19 @@ while True:
             assert method.endswith("/full") and "range" not in params and len(text) <= 7001
             line = 0
         send(id=message["id"], result={"data": [line, 0, 3, 0, 0]})
-        publish(uri, version, f"tokens {token_requests}")
+        status = f"{token_requests}/{hint_requests}" if mode == "refresh" else f"tokens {token_requests}"
+        publish(uri, version, status)
     if method == "textDocument/inlayHint":
+        hint_requests += 1
         version, text = documents[uri]
         assert params["range"] == {"start": origin, "end": {"line": 0, "character": len(text)}}
         hints = [{"position": {"line": 0, "character": 5},
                   "label": [{"value": "arg"}, {"value": ":"}], "paddingRight": True}]
-        if text.endswith(";"):
+        if text.endswith(";") or (mode == "refresh" and hint_requests > 1):
             hints = []
         send(id=message["id"], result=hints)
-        publish(uri, version, "hints " + text)
+        status = f"{token_requests}/{hint_requests}" if mode == "refresh" else "hints " + text
+        publish(uri, version, status)
     if method == "textDocument/didSave":
         assert mode in ("save-uri", "save-text")
         assert file == {"uri": uri}
@@ -143,6 +151,12 @@ while True:
                     "additionalTextEdits": [{"range": {"start": origin, "end": origin}, "newText": "import\n"}]}
             send(id=message["id"], result={"isIncomplete": True, "items": [item]})
     if method == "textDocument/hover":
+        if mode == "refresh":
+            family = "inlayHint" if params["position"]["character"] == 1 else "semanticTokens"
+            send(id=family, method=f"workspace/{family}/refresh")
+            assert receive() == {"jsonrpc": "2.0", "id": family, "result": None}
+            send(id=message["id"], result={"contents": family})
+            continue
         if documents[uri][1] == "cancel" and params["position"] == origin:
             pending = message["id"], uri
             publish(uri, documents[uri][0], "pending")

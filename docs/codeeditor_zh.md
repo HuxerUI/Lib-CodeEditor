@@ -18,6 +18,8 @@ Controller 和文档句柄在 UI 线程使用。行列从 0 开始，列和平�
 
 设置 `LspEditorOptions::inlay_hints` 可显示参数名和推断类型等行内文本。组合标签按服务器给出的顺序显示，不改变文档或撤销记录。语义高亮和内联提示默认都关闭。启用后，对应装饰由绑定维护，关闭文档时清除。
 
+项目索引变化时，服务器可以主动请求刷新语义高亮或内联提示。绑定会让对应的缓存失效，保留另一类装饰的缓存，不改变文档版本。
+
 ## 挂载和文档
 
 在 composition 中调用 `UseCodeEditor()` 创建稳定句柄，并传给 `CodeEditor(controller, options)`。Controller 和它的副本共享一次绑定。从首次 `DocumentLoaded` 事件起可以发送命令。首次事件前和卸载后，写入返回 `false`，查询返回空值。再次挂载时创建新的 Controller。

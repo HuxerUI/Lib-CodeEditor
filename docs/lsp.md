@@ -65,7 +65,9 @@ Semantic highlighting and inlay hints are disabled by default. Enable either wit
 
 Inlay hints show text labels, including composite labels and padding. They affect layout without changing the text or undo history. The binding does not execute label commands or apply hint edits.
 
-Range requests cover the viewport and its overscan. The binding reuses the last window while it covers the viewport and the document version is unchanged. For servers that only support full semantic tokens, the binding caches one revision and limits requests to 1 MiB by default. Set `max_full_semantic_bytes` to zero to disable the fallback.
+Range requests cover the viewport and its overscan. The binding reuses the last window while it covers the viewport and the document version is unchanged. A server refresh invalidates only the requested decoration family across open bindings in the workspace.
+
+For servers that only support full semantic tokens, the binding caches one revision and limits requests to 1 MiB by default. Set `max_full_semantic_bytes` to zero to disable the fallback.
 
 | Feature | Integration |
 | --- | --- |

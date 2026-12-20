@@ -54,9 +54,12 @@ Task<void> LspSession::Start() {
       {"completion", {{"contextSupport", true}, {"completionItem", {{"snippetSupport", true}}}}},
       {"hover", {{"contentFormat", {"plaintext", "markdown"}}}},
       {"definition", {{"linkSupport", true}}}};
+  Json workspace = {{"workspaceEdit", {{"documentChanges", true}}},
+                    {"semanticTokens", {{"refreshSupport", true}}},
+                    {"inlayHint", {{"refreshSupport", true}}}};
   Json params = {{"processId", nullptr}, {"rootUri", nullptr},
                  {"capabilities", {{"general", {{"positionEncodings", {"utf-16"}}}},
-                                   {"workspace", {{"workspaceEdit", {{"documentChanges", true}}}}},
+                                   {"workspace", std::move(workspace)},
                                    {"textDocument", std::move(text_document)}}}};
   if (options_.root_uri) params["rootUri"] = std::string(options_.root_uri->ToString());
   auto result = co_await Request("initialize", std::move(params));
@@ -174,6 +177,15 @@ void LspSession::Dispatch(Json message) {
       return;
     }
     if (message.contains("id")) {
+      const bool semantic = message["method"] == "workspace/semanticTokens/refresh";
+      if (Running() && (semantic || message["method"] == "workspace/inlayHint/refresh")) {
+        Send({{"id", message["id"]}, {"result", nullptr}});
+        const auto type = semantic ? DecorationType::SemanticHighlight : DecorationType::InlayHint;
+        for (const auto& [uri, weak] : documents) {
+          if (auto doc = weak.lock(); doc && doc->Current()) doc->RefreshDecorations(type);
+        }
+        return;
+      }
       Send({{"id", message["id"]}, {"error", {{"code", -32601}, {"message", "Method not supported"}}}});
     }
     return;

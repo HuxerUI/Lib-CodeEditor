@@ -32,6 +32,8 @@ TextRange LineRange(const DocumentSnapshot& document, IntRange lines) {
   return {{static_cast<std::size_t>(lines.start), 0}, {last, document.GetLineColumns(last)}};
 }
 
+}  // namespace
+
 // Independent provider instances let the editor cancel both tasks on a viewport
 // change without making one family wait for the other family's response.
 class ViewportDecorations final : public DecorationProvider {
@@ -40,6 +42,12 @@ class ViewportDecorations final : public DecorationProvider {
       : document_(std::move(doc)), type_(type), full_(full), types_(std::move(types)) {}
 
   std::set<DecorationType> GetCapabilities() const override { return {type_}; }
+
+  bool Invalidate(DecorationType type) {
+    if (type != type_) return false;
+    covered_ = {};
+    return true;
+  }
 
   Task<void> ProvideDecorations(DecorationContext context, DecorationReceiver receiver) override {
     const auto doc = document_.lock();
@@ -99,7 +107,9 @@ class ViewportDecorations final : public DecorationProvider {
   LineDecorations<InlayHint> hints_;
 };
 
-std::shared_ptr<DecorationProvider> CreateSemanticProvider(LspDocument& doc) {
+namespace {
+
+std::shared_ptr<ViewportDecorations> CreateSemanticProvider(LspDocument& doc) {
   if (!doc.options.semantic_highlighting || !doc.session->Supports("semanticTokensProvider")) return {};
   const auto& provider = doc.session->Capabilities().at("semanticTokensProvider");
   const bool range = Enabled(provider, "range");
@@ -193,6 +203,19 @@ void LspDocument::InstallDecorations() {
     decorations.push_back(std::make_shared<ViewportDecorations>(weak_from_this(), DecorationType::InlayHint));
   }
   for (const auto& provider : decorations) editor.AddDecorationProvider(provider);
+}
+
+void LspDocument::RefreshDecorations(DecorationType type) {
+  // Indexing may change decorations without changing the text. Only retire
+  // the requested family's cache, keeping the other valid for the next frame.
+  for (const auto& provider : decorations) {
+    if (provider->Invalidate(type)) editor.RequestDecorationRefresh();
+  }
+}
+
+void LspDocument::RemoveDecorations() {
+  for (const auto& provider : decorations) editor.RemoveDecorationProvider(provider);
+  decorations.clear();
 }
 
 }  // namespace huxerui::codeeditor::detail

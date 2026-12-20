@@ -12,6 +12,7 @@
 namespace huxerui::codeeditor::detail {
 
 using Json = nlohmann::json;
+class ViewportDecorations;
 
 /// Protocol state lives on the application thread. Only owned payloads cross the worker boundary.
 class LspSession : public std::enable_shared_from_this<LspSession> {
@@ -70,6 +71,8 @@ class LspDocument final : public CompletionProvider, public std::enable_shared_f
   void ClearDiagnostics();
   void Publish(const Json& params);
   void InstallDecorations();
+  void RefreshDecorations(DecorationType type);
+  void RemoveDecorations();
 
   bool IsTriggerCharacter(std::string_view character) const override;
   bool NeedsLineText() const noexcept override { return false; }
@@ -78,7 +81,7 @@ class LspDocument final : public CompletionProvider, public std::enable_shared_f
   std::shared_ptr<LspSession> session;
   EditorController editor;
   LspEditorOptions options;
-  std::vector<std::shared_ptr<DecorationProvider>> decorations;
+  std::vector<std::shared_ptr<ViewportDecorations>> decorations;
   std::optional<Document> active;
   std::string uri;
   int version = 0;
