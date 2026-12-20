@@ -99,6 +99,23 @@ void LspDemo::GoToDefinition() {
   });
 }
 
+void LspDemo::Format(bool selection_only) {
+  if (!IsReady()) return;
+  const auto range = selection_only ? editor_.GetSelection() : std::nullopt;
+  if (selection_only && !range) return;
+  command_.Cancel();
+  command_ = tasks_.Launch([self = shared_from_this(), range]() -> Task<void> {
+    try {
+      const bool applied = range ? co_await self->binding_->FormatRangeAsync(*range, 2)
+                                 : co_await self->binding_->FormatAsync(2);
+      if (applied) self->status_ = range ? "Selection formatted" : "Document formatted";
+      else self->status_ = "No formatting changes";
+    } catch (const std::exception& error) {
+      self->status_ = error.what();
+    }
+  });
+}
+
 void LspDemo::NextDiagnostic() {
   if (!binding_ || !binding_->IsOpen()) return;
   const auto& diagnostics = binding_->GetDiagnostics();
@@ -237,6 +254,9 @@ View LanguageServerStatus(std::shared_ptr<LspDemo> server) {
         menu.Show(anchor, {
           MenuItem("Go to definition (F12)", [server] { server->GoToDefinition(); }).Enabled(server->IsReady()),
           MenuItem("Next diagnostic (F8)", [server] { server->NextDiagnostic(); }).Enabled(server->IsReady()),
+          MenuItem("Format document", [server] { server->Format(false); }).Enabled(server->IsReady()),
+          MenuItem("Format selection", [server] { server->Format(true); })
+              .Enabled(server->IsReady() && server->HasSelection()),
           MenuSection{},
           MenuItem("Configure clangd path...", [dialogs, server] {
             dialogs.Show([server](DialogContext dialog) { return PathDialog(dialog, server); });

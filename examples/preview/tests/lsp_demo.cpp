@@ -125,6 +125,28 @@ int main() try {
       definition->selection.active - definition->selection.anchor != 13) {
     throw std::runtime_error("Definition did not select squaredLength");
   }
+
+  ui.PressKey(Key::A, {.control = true});
+  Input(ui, {.kind = TextInputCommandKind::CommitText, .text = "int     a=1;\nint     b=2;"});
+  Input(ui, {.selection_after = TextSelection{0, 12}});
+  Click(ui, "clangd ready");
+  Click(ui, "Format selection");
+  Wait(ui, "Selection formatted");
+  const auto partial = ui.CaptureSnapshot().ToString();
+  if (partial.find("int a = 1;") == std::string::npos || partial.find("int     b=2;") == std::string::npos) {
+    throw std::runtime_error("Selection formatting changed the wrong range");
+  }
+  Click(ui, "clangd ready");
+  Click(ui, "Format document");
+  Wait(ui, "Document formatted");
+  if (ui.CaptureSnapshot().ToString().find("int b = 2;") == std::string::npos) {
+    throw std::runtime_error("Document not formatted");
+  }
+  editor.Tap();
+  ui.PressKey(Key::Z, {.control = true});
+  if (ui.CaptureSnapshot().ToString().find("int     b=2;") == std::string::npos) {
+    throw std::runtime_error("Document formatting was not undone in one step");
+  }
   return 0;
 } catch (const std::exception& error) {
   std::cerr << error.what() << '\n';

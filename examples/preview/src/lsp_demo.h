@@ -17,6 +17,8 @@ class LspDemo : public std::enable_shared_from_this<LspDemo> {
   void NextDiagnostic();
   bool IsReady() const { return binding_ && binding_->IsOpen(); }
   void GoToDefinition();
+  bool HasSelection() const { return editor_.GetSelection().has_value(); }
+  void Format(bool selection_only);
   void Hover(const huxerui::HoverEvent& event, huxerui::ViewHandle anchor);
   void HideHover();
   void OnTextChanged(const huxerui::codeeditor::TextChangedEvent& event);
