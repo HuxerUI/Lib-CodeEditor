@@ -40,6 +40,13 @@ if mode == "disconnect":
 sync = 1 if mode == "full" else 2
 capabilities = {"positionEncoding": "utf-8" if mode == "encoding" else "utf-16",
                 "textDocumentSync": sync if sync == 1 else {"openClose": True, "change": sync}}
+if mode.startswith("tokens-"):
+    semantic = init["params"]["capabilities"]["textDocument"]["semanticTokens"]
+    assert "keyword" in semantic["tokenTypes"] and semantic["formats"] == ["relative"]
+    assert semantic["requests"]["range"] and semantic["requests"]["full"]
+    capabilities["semanticTokensProvider"] = {
+        "range": mode == "tokens-range", "full": {"delta": True},
+        "legend": {"tokenTypes": ["keyword"], "tokenModifiers": []}}
 if mode.startswith("save-"):
     assert init["params"]["capabilities"]["textDocument"]["synchronization"]["didSave"]
     capabilities["textDocumentSync"]["save"] = {
@@ -55,6 +62,7 @@ assert receive()["method"] == "initialized"
 
 documents = {}
 saved = []
+token_requests = 0
 origin = {"line": 0, "character": 0}
 first = {"start": origin, "end": {"line": 0, "character": 1}}
 while True:
@@ -82,6 +90,20 @@ while True:
         documents[uri] = (file["version"], text)
         publish(uri, file["version"], text)
         publish(uri, version, "stale")
+    if method.startswith("textDocument/semanticTokens/"):
+        token_requests += 1
+        version, text = documents[uri]
+        if mode == "tokens-range":
+            assert method.endswith("/range")
+            start, end = params["range"]["start"], params["range"]["end"]
+            assert start["character"] == 0 and end["character"] == len(text.split("\n")[end["line"]])
+            line = 0 if token_requests == 1 else 800
+            assert start["line"] <= line <= end["line"] and end["line"] - start["line"] < 500
+        else:
+            assert method.endswith("/full") and "range" not in params and len(text) <= 7001
+            line = 0
+        send(id=message["id"], result={"data": [line, 0, 3, 0, 0]})
+        publish(uri, version, f"tokens {token_requests}")
     if method == "textDocument/didSave":
         assert mode in ("save-uri", "save-text")
         assert file == {"uri": uri}

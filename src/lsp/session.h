@@ -62,13 +62,14 @@ class LspSession : public std::enable_shared_from_this<LspSession> {
 
 class LspDocument final : public CompletionProvider, public std::enable_shared_from_this<LspDocument> {
  public:
-  LspDocument(std::shared_ptr<LspSession> connection, EditorController controller)
-      : session(std::move(connection)), editor(std::move(controller)) {}
+  LspDocument(std::shared_ptr<LspSession> connection, EditorController controller, LspEditorOptions options)
+      : session(std::move(connection)), editor(std::move(controller)), options(options) {}
 
   bool Current() const;
   void Close();
   void ClearDiagnostics();
   void Publish(const Json& params);
+  void InstallDecorations();
 
   bool IsTriggerCharacter(std::string_view character) const override;
   bool NeedsLineText() const noexcept override { return false; }
@@ -76,12 +77,27 @@ class LspDocument final : public CompletionProvider, public std::enable_shared_f
 
   std::shared_ptr<LspSession> session;
   EditorController editor;
+  LspEditorOptions options;
+  std::vector<std::shared_ptr<DecorationProvider>> decorations;
   std::optional<Document> active;
   std::string uri;
   int version = 0;
   int sync_kind = 0;
   std::vector<LspDiagnostic> diagnostics;
 };
+
+// A lazy task can start after a document switch, and the same binding can reopen
+// the same URI while awaiting a reply. Capture the version when creating the task.
+struct DocumentRequest {
+  std::shared_ptr<LspDocument> doc;
+  int version = doc->version;
+
+  bool Current() const { return doc->version == version && doc->Current(); }
+  Task<Json> Send(const char* capability, const char* method, Json params) const;
+};
+
+Json SemanticTokenCapabilities();
+LineDecorations<StyleSpan> DecodeSemanticTokens(const DocumentSnapshot& snapshot, const Json& types, const Json& reply);
 
 Json Position(TextPosition pos);
 Json Range(TextRange range);

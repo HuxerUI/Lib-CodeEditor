@@ -43,6 +43,8 @@ void LspDocument::ClearDiagnostics() {
 void LspDocument::Close() {
   if (!active) return;
   ClearDiagnostics();
+  for (const auto& provider : decorations) editor.RemoveDecorationProvider(provider);
+  decorations.clear();
   if (session->Supports("completionProvider")) editor.RemoveCompletionProvider(shared_from_this());
   active.reset();
   session->documents.erase(uri);
@@ -75,9 +77,9 @@ void LspDocument::Publish(const Json& params) {
 
 }  // namespace detail
 
-LspEditorBinding::LspEditorBinding(LspClient& client, EditorController editor) {
+LspEditorBinding::LspEditorBinding(LspClient& client, EditorController editor, LspEditorOptions options) {
   if (!client.IsRunning()) throw std::logic_error("Start the LSP client before binding an editor");
-  document_ = std::make_shared<detail::LspDocument>(client.session_, std::move(editor));
+  document_ = std::make_shared<detail::LspDocument>(client.session_, std::move(editor), options);
 }
 
 LspEditorBinding::~LspEditorBinding() { CloseDocument(); }
@@ -104,6 +106,7 @@ bool LspEditorBinding::OpenDocument(Uri uri, std::string language_id) {
                         {"params", {{"textDocument", std::move(file)}}}};
   });
   if (session.Supports("completionProvider")) doc.editor.AddCompletionProvider(document_);
+  doc.InstallDecorations();
   return true;
 }
 

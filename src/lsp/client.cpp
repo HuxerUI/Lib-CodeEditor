@@ -48,6 +48,7 @@ Task<void> LspSession::Start() {
 
   Json text_document = {
       {"synchronization", {{"didSave", true}}},
+      {"semanticTokens", SemanticTokenCapabilities()},
       {"publishDiagnostics", {{"versionSupport", true}}},
       {"completion", {{"contextSupport", true}, {"completionItem", {{"snippetSupport", true}}}}},
       {"hover", {{"contentFormat", {"plaintext", "markdown"}}}},

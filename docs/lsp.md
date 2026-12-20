@@ -60,6 +60,10 @@ When a pane changes files, call `OpenDocument(new_uri, language_id)` on the curr
 
 ## Editor behavior
 
+Optional editor decorations are disabled by default. Pass `ce::LspEditorOptions{.semantic_highlighting = true}` as the third binding argument to enable the semantic layer. Keep syntax highlighting in its own layer. The provider maps the server's token legend to the current theme's standard `EditorStyle` IDs.
+
+Range requests cover the viewport and its overscan. The binding reuses the last window while it covers the viewport and the document version is unchanged. For servers that only support full semantic tokens, the binding caches one revision and limits requests to 1 MiB by default. Set `max_full_semantic_bytes` to zero to disable the fallback.
+
 | Feature | Integration |
 | --- | --- |
 | Saving | Capture `binding.GetVersion()` alongside the snapshot you write. After a successful write, call `binding.OnDocumentSaved(saved_version)` on the application thread. A stale save is ignored. The server receives text only when requested. |

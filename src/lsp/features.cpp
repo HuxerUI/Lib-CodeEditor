@@ -5,24 +5,16 @@
 
 namespace huxerui::codeeditor {
 namespace detail {
+
+Task<Json> DocumentRequest::Send(const char* capability, const char* method, Json params) const {
+  if (!Current() || !doc->session->Supports(capability)) co_return Json(nullptr);
+  params["textDocument"] = {{"uri", doc->uri}};
+  auto reply = co_await doc->session->Request(method, std::move(params));
+  if (!Current()) co_return Json(nullptr);
+  co_return std::move(reply);
+}
+
 namespace {
-
-// Capture the version when the host creates the task. A lazy task can start after a
-// document switch, and the same binding can reopen the same URI while awaiting a reply.
-struct DocumentRequest {
-  std::shared_ptr<LspDocument> doc;
-  int version = doc->version;
-
-  bool Current() const { return doc->version == version && doc->Current(); }
-
-  Task<Json> Send(const char* capability, const char* method, Json params) const {
-    if (!Current() || !doc->session->Supports(capability)) co_return Json(nullptr);
-    params["textDocument"] = {{"uri", doc->uri}};
-    auto reply = co_await doc->session->Request(method, std::move(params));
-    if (!Current()) co_return Json(nullptr);
-    co_return std::move(reply);
-  }
-};
 
 CompletionItemKind CompletionKind(int kind) {
   using Kind = CompletionItemKind;

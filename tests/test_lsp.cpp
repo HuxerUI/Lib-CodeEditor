@@ -8,7 +8,7 @@
 #include <filesystem>
 #include <thread>
 
-#include "lsp/transport.h"
+#include "lsp/session.h"
 
 namespace {
 
@@ -110,6 +110,23 @@ TEST_CASE("LSP rejects invalid lengths and truncated messages", "[lsp]") {
   REQUIRE_THROWS_AS(reader.Read(pipe), std::runtime_error);
 }
 
+TEST_CASE("Semantic tokens use the server legend and document-relative UTF-16 offsets", "[lsp][semantic]") {
+  using ce::detail::DecodeSemanticTokens;
+  using ce::detail::Json;
+  const auto document = ce::Document("zero\r\n\xF0\x9F\x99\x82" "foo(x)\r\nint").CreateSnapshot();
+  const Json types = {"variable", "custom", "function", "keyword"};
+  const Json reply = {{"data", {1, 2, 3, 2, 0, 0, 3, 1, 1, 0, 0, 1, 1, 0, 0,
+                                1, 0, 9, 3, 0, 0, 1, 2, 7, 0, 1, 0, 1, 0, 0}}};
+  const auto spans = DecodeSemanticTokens(document, types, reply);
+  REQUIRE(spans.size() == 2);
+  CHECK(spans.at(1) == std::vector<ce::StyleSpan>{{2, 3, static_cast<unsigned>(ce::EditorStyle::Function)},
+                                                {6, 1, static_cast<unsigned>(ce::EditorStyle::Variable)}});
+  CHECK(spans.at(2) == std::vector<ce::StyleSpan>{{0, 3, static_cast<unsigned>(ce::EditorStyle::Keyword)}});
+  CHECK(DecodeSemanticTokens(document, types, nullptr).empty());
+  CHECK_THROWS_AS(DecodeSemanticTokens(document, types, {{"data", {0, 0, 1}}}), std::runtime_error);
+  CHECK_THROWS_AS(DecodeSemanticTokens(document, types, {{"data", {0, -1, 1, 0, 0}}}), std::runtime_error);
+}
+
 TEST_CASE("A failed language server launch leaves the client stopped", "[lsp]") {
   Run([]() -> Task<void> {
     ce::LspClient client({.executable = "nonexistent-codeeditor-test-server-4ec1d"});
@@ -184,6 +201,41 @@ TEST_CASE("Save notifications use the negotiated payload and the version written
     CHECK_FALSE(binding.OnDocumentSaved(current));
     binding.CloseDocument();
     CHECK_FALSE(binding.OnDocumentSaved(0));
+    co_await client.StopAsync();
+  }, &view);
+}
+
+TEST_CASE("Semantic requests follow viewport coverage and edit versions", "[lsp][semantic]") {
+  const std::string mode = GENERATE("tokens-range", "tokens-full");
+  const bool range = mode == "tokens-range";
+  CAPTURE(mode);
+  Editor view;
+  Run([&]() -> Task<void> {
+    ce::LspClient client({.executable = CODEEDITOR_PYTHON, .arguments = {CODEEDITOR_LSP_SERVER, mode}});
+    co_await client.StartAsync();
+    std::string text;
+    for (int i = 0; i < 1000; ++i) text += "int x;\n";
+    REQUIRE(view.controller.LoadDocument(ce::Document(text)));
+    auto& binding = view.binding.emplace(client, view.controller,
+        ce::LspEditorOptions{.semantic_highlighting = true, .max_full_semantic_bytes = range ? 0u : 7001u});
+    REQUIRE(binding.OpenDocument(Uri("file:///tokens.cpp"), "cpp"));
+    co_await view.ExpectDiagnostic("tokens 1");
+    co_await Delay(40ms);
+    REQUIRE(view.controller.SetCursorPosition({0, 1}));
+    REQUIRE(view.controller.RequestDecorationRefresh());
+    co_await Delay(40ms);
+    REQUIRE(view.controller.GotoPosition({800, 2}));
+    if (range) co_await view.ExpectDiagnostic("tokens 2");
+    co_await Delay(40ms);
+    REQUIRE(view.controller.InsertText("a"));
+    co_await view.ExpectDiagnostic(range ? "tokens 3" : "tokens 2");
+    if (!range) {
+      REQUIRE(view.controller.InsertText("over budget"));
+      co_await Delay(60ms);
+      REQUIRE(view.controller.Undo());
+      co_await view.ExpectDiagnostic("tokens 3");
+    }
+    CHECK(binding.IsOpen());
     co_await client.StopAsync();
   }, &view);
 }
@@ -422,7 +474,7 @@ TEST_CASE("clangd diagnoses and resolves symbols in an unsaved buffer", "[lsp][c
     co_await client.StartAsync();
     REQUIRE(view.controller.LoadDocument(ce::Document("int x = missing_symbol;\nint foo = 1;\nint bar = foo;\n")));
     const auto uri = File((std::filesystem::temp_directory_path() / "codeeditor_lsp_test.cpp").u8string()).ToUri();
-    view.binding.emplace(client, view.controller);
+    view.binding.emplace(client, view.controller, ce::LspEditorOptions{.semantic_highlighting = true});
     REQUIRE(view.binding->OpenDocument(uri, "cpp"));
     for (int i = 0; i < 1000 && view.binding->GetDiagnostics().empty(); ++i) co_await Delay(5ms);
     CAPTURE(uri.ToString(), client.IsRunning());

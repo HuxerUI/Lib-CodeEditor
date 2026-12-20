@@ -33,7 +33,7 @@ if (HUXERUI_CODEEDITOR_BUILD_LSP)
         message(FATAL_ERROR "CodeEditorLSP currently requires Windows, Linux or macOS for stdio")
     endif ()
     huxerui_add_library(codeeditor_lsp SOURCES
-            src/lsp/client.cpp src/lsp/editor.cpp src/lsp/features.cpp
+            src/lsp/client.cpp src/lsp/editor.cpp src/lsp/features.cpp src/lsp/decorations.cpp
             src/lsp/transport.cpp ${CODEEDITOR_PROCESS_SOURCE})
     add_library(HuxerUI::CodeEditorLSP ALIAS codeeditor_lsp)
     huxerui_use_library(codeeditor_lsp TARGET HuxerUI::CodeEditor PUBLIC)
@@ -156,7 +156,8 @@ if (HUXERUI_CODEEDITOR_BUILD_TESTS)
     if (HUXERUI_CODEEDITOR_BUILD_LSP)
         add_executable(codeeditor_lsp_tests tests/test_main.cpp tests/test_lsp.cpp)
         target_include_directories(codeeditor_lsp_tests PRIVATE src)
-        target_link_libraries(codeeditor_lsp_tests PRIVATE HuxerUI::CodeEditorLSP HuxerUI::testing Catch2::Catch2)
+        target_link_libraries(codeeditor_lsp_tests PRIVATE HuxerUI::CodeEditorLSP HuxerUI::testing
+                Catch2::Catch2 nlohmann_json::nlohmann_json)
         add_test(NAME codeeditor_lsp_tests COMMAND codeeditor_lsp_tests)
         find_package(Python3 QUIET COMPONENTS Interpreter)
         if (Python3_Interpreter_FOUND)

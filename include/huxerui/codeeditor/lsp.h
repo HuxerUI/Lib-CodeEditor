@@ -79,6 +79,14 @@ struct LspFileEdits {
   std::vector<TextEdit> edits;
 };
 
+/// @brief Optional decoration families owned by this binding while a document is open.
+struct LspEditorOptions {
+  /// Use the editor's semantic layer and standard theme styles. Syntax spans remain independent.
+  bool semantic_highlighting = false;
+  /// Limit the fallback for servers that only support full semantic tokens. Zero disables that fallback.
+  std::size_t max_full_semantic_bytes = 1024 * 1024;
+};
+
 /// @brief Binds one mounted editor to an initialized client session on the application thread.
 /// The binding owns the editor's diagnostics while open. Keep one binding per open URI.
 /// Opening registers a completion provider when supported. Closing removes it.
@@ -86,7 +94,7 @@ struct LspFileEdits {
 /// Queries return empty results for unsupported features or a changed document.
 class LspEditorBinding {
  public:
-  LspEditorBinding(LspClient& client, EditorController editor);
+  LspEditorBinding(LspClient& client, EditorController editor, LspEditorOptions options = {});
   ~LspEditorBinding();
   LspEditorBinding(const LspEditorBinding&) = delete;
   LspEditorBinding& operator=(const LspEditorBinding&) = delete;
