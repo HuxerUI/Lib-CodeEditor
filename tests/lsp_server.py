@@ -43,7 +43,7 @@ capabilities = {"positionEncoding": "utf-8" if mode == "encoding" else "utf-16",
 if mode == "features":
     assert init["params"]["capabilities"]["textDocument"]["completion"]["completionItem"]["snippetSupport"]
     capabilities.update(completionProvider={"triggerCharacters": ["."]}, hoverProvider=True,
-                        definitionProvider=True, referencesProvider=True)
+                        definitionProvider=True, referencesProvider=True, documentFormattingProvider=True)
 send(id=init["id"], result={"capabilities": capabilities})
 assert receive()["method"] == "initialized"
 
@@ -103,6 +103,14 @@ while True:
         if params["context"]["includeDeclaration"]:
             locations.append({"uri": "file:///header.h", "range": first})
         send(id=message["id"], result=locations)
+    if method == "textDocument/formatting":
+        assert params["options"] == {"tabSize": 2, "insertSpaces": False}
+        text = documents[uri][1]
+        if text == "late":
+            time.sleep(0.08)
+        at = {"line": 0, "character": 90 if text == "outside" else 2}
+        send(id=message["id"], result=[{"range": first, "newText": "\t"},
+                                        {"range": {"start": at, "end": at}, "newText": " "}])
     if method == "shutdown":
         send(id=message["id"], result=None)
         assert receive()["method"] == "exit"

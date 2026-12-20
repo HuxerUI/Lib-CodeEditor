@@ -108,6 +108,9 @@ class LspEditorBinding {
   /// Finds workspace references, optionally including the symbol's declaration.
   Task<std::vector<LspLocation>> ReferencesAsync(TextPosition position, bool include_declaration = true) const;
 
+  /// Formats the active document in one undoable batch. Returns false if no edits were applied.
+  Task<bool> FormatAsync(unsigned tab_size = 4, bool insert_spaces = true) const;
+
  private:
   std::shared_ptr<detail::LspDocument> document_;
 };

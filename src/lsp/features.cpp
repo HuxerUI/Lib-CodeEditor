@@ -45,9 +45,12 @@ TextEdit ReadEdit(const Json& edit) {
 // The editor normally clamps out-of-bounds positions. Never redirect a server
 // edit to a different line or column when its coordinates do not match.
 bool FitsDocument(const Document& document, TextRange range) {
-  return range.end.line < document.GetLineCount() &&
-         range.start.column <= document.GetLineColumns(range.start.line) &&
-         range.end.column <= document.GetLineColumns(range.end.line);
+  // Slice endpoints round down to a code point boundary. The preceding unit
+  // is empty past the end of the line or halfway through a surrogate pair.
+  auto valid = [&](TextPosition pos) {
+    return pos.column == 0 || !document.GetLineSlice(pos.line, pos.column - 1, 1).empty();
+  };
+  return range.end.line < document.GetLineCount() && valid(range.start) && valid(range.end);
 }
 
 Task<std::string> Hover(DocumentRequest request, TextPosition position) {
@@ -82,6 +85,21 @@ Task<std::vector<LspLocation>> Locations(DocumentRequest request, const char* ca
     append(reply);
   }
   co_return targets;
+}
+
+Task<bool> Format(DocumentRequest request, unsigned tab_size, bool insert_spaces) {
+  if (!tab_size) throw std::invalid_argument("Formatting requires a positive tab size");
+  Json params = {{"options", {{"tabSize", tab_size}, {"insertSpaces", insert_spaces}}}};
+  const auto reply = co_await request.Send("documentFormattingProvider", "textDocument/formatting", std::move(params));
+  if (!request.Current() || reply.empty()) co_return false;
+  std::vector<TextEdit> edits;
+  edits.reserve(reply.size());
+  for (const auto& entry : reply) {
+    auto edit = ReadEdit(entry);
+    if (!FitsDocument(*request.doc->active, edit.range)) co_return false;
+    edits.push_back(std::move(edit));
+  }
+  co_return request.doc->editor.ApplyTextEdits(std::move(edits));
 }
 
 }  // namespace
@@ -159,7 +177,12 @@ Task<std::vector<LspLocation>> LspEditorBinding::DefinitionAsync(TextPosition po
 
 Task<std::vector<LspLocation>> LspEditorBinding::ReferencesAsync(TextPosition position, bool include_declaration) const {
   return detail::Locations({document_}, "referencesProvider", "textDocument/references",
-                           {{"position", detail::Position(position)}, {"context", {{"includeDeclaration", include_declaration}}}});
+                           {{"position", detail::Position(position)},
+                            {"context", {{"includeDeclaration", include_declaration}}}});
+}
+
+Task<bool> LspEditorBinding::FormatAsync(unsigned tab_size, bool insert_spaces) const {
+  return detail::Format({document_}, tab_size, insert_spaces);
 }
 
 }  // namespace huxerui::codeeditor

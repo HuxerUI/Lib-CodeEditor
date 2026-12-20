@@ -251,6 +251,42 @@ TEST_CASE("Navigation preserves selection and hover rejects old versions of the 
   }, &view);
 }
 
+TEST_CASE("Formatting is one undoable edit and rejects stale or invalid batches", "[lsp][format]") {
+  Editor view;
+  Run([&]() -> Task<void> {
+    ce::LspClient client({.executable = CODEEDITOR_PYTHON, .arguments = {CODEEDITOR_LSP_SERVER, "features"}});
+    co_await client.StartAsync();
+    view.binding.emplace(client, view.controller);
+    const auto open = [&](const std::string& text) {
+      REQUIRE(view.controller.LoadDocument(ce::Document(text)));
+      REQUIRE(view.binding->OpenDocument(Uri("file:///test.cpp"), "cpp"));
+    };
+    open(" ab");
+    auto applied = co_await view.binding->FormatAsync(2, false);
+    REQUIRE(applied);
+    CHECK(view.controller.GetDocument()->GetText() == "\ta b");
+    co_await view.ExpectDiagnostic("\ta b");
+    REQUIRE(view.controller.Undo());
+    CHECK(view.controller.GetDocument()->GetText() == " ab");
+    for (const auto* text : {"outside", "a\xF0\x9F\x99\x82"}) {
+      open(text);
+      applied = co_await view.binding->FormatAsync(2, false);
+      CHECK_FALSE(applied);
+      CHECK(view.controller.GetDocument()->GetText() == text);
+      CHECK_FALSE(view.controller.CanUndo());
+    }
+    open("late");
+    UseApplicationTaskScope().Launch([&]() -> Task<void> {
+      co_await Delay(10ms);
+      view.controller.InsertText("!");
+    });
+    applied = co_await view.binding->FormatAsync(2, false);
+    CHECK_FALSE(applied);
+    CHECK(view.controller.GetDocument()->GetText() == "!late");
+    co_await client.StopAsync();
+  }, &view);
+}
+
 TEST_CASE("Initialization cannot hang on a stalled or disconnected language server", "[lsp]") {
   const std::string mode = GENERATE("stall", "disconnect", "encoding");
   CAPTURE(mode);
