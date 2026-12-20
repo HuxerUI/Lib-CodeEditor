@@ -93,9 +93,18 @@ while True:
                     "additionalTextEdits": [{"range": {"start": origin, "end": origin}, "newText": "import\n"}]}
             send(id=message["id"], result={"isIncomplete": True, "items": [item]})
     if method == "textDocument/hover":
+        if documents[uri][1] == "cancel" and params["position"] == origin:
+            pending = message["id"], uri
+            publish(uri, documents[uri][0], "pending")
+            continue
         if params["position"] == origin:
             time.sleep(0.08)
         send(id=message["id"], result={"contents": {"kind": "plaintext", "value": documents[uri][1]}})
+    if method == "$/cancelRequest":
+        request_id, name = pending
+        assert params["id"] == request_id
+        send(id=request_id, result={"contents": "too late"})
+        publish(name, documents[name][0], "cancelled")
     if method == "textDocument/definition":
         send(id=message["id"], result=[{"targetUri": "file:///header.h", "targetRange": first,
                                         "targetSelectionRange": {"start": origin, "end": origin}}])

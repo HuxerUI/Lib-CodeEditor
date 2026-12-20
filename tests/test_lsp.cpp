@@ -46,7 +46,11 @@ struct Editor {
   }
 
   Task<void> ExpectDiagnostic(std::string message) {
-    for (int i = 0; i < 500 && binding->GetDiagnostics().empty(); ++i) co_await Delay(5ms);
+    for (int i = 0; i < 500; ++i) {
+      const auto& diagnostics = binding->GetDiagnostics();
+      if (!diagnostics.empty() && diagnostics.front().message == message) break;
+      co_await Delay(5ms);
+    }
     REQUIRE(binding->GetDiagnostics().size() == 1);
     CHECK(binding->GetDiagnostics().front().message == message);
     CHECK(binding->GetDiagnostics().front().severity == ce::DiagnosticSeverity::DIAG_WARNING);
@@ -320,6 +324,45 @@ TEST_CASE("Rename returns complete workspace proposals without touching document
     co_await client.StopAsync();
     CHECK(view.binding->GetVersion() == 0);
   }, &view);
+}
+
+TEST_CASE("Cancelling a pending request ignores its late reply and keeps the connection usable", "[lsp]") {
+  Editor view;
+  Run([&]() -> Task<void> {
+    ce::LspClient client({.executable = CODEEDITOR_PYTHON, .arguments = {CODEEDITOR_LSP_SERVER, "features"}});
+    co_await client.StartAsync();
+    REQUIRE(view.controller.LoadDocument(ce::Document("cancel")));
+    view.binding.emplace(client, view.controller);
+    REQUIRE(view.binding->OpenDocument(Uri("file:///test.cpp"), "cpp"));
+    co_await view.ExpectDiagnostic("cancel");
+    bool resumed = false;
+    auto task = UseApplicationTaskScope().Launch([&]() -> Task<void> {
+      co_await view.binding->HoverAsync({0, 0});
+      resumed = true;
+    });
+    co_await view.ExpectDiagnostic("pending");
+    task.Cancel();
+    auto next = co_await view.binding->HoverAsync({0, 1});
+    co_await view.ExpectDiagnostic("cancelled");
+    CHECK(next == "cancel");
+    CHECK_FALSE(resumed);
+    co_await client.StopAsync();
+  }, &view);
+}
+
+TEST_CASE("An application closing without StopAsync releases its active server and binding", "[lsp]") {
+  ce::LspClient client({.executable = CODEEDITOR_PYTHON, .arguments = {CODEEDITOR_LSP_SERVER, "features"}});
+  Editor view;
+  Run([&]() -> Task<void> {
+    co_await client.StartAsync();
+    REQUIRE(view.controller.LoadDocument(ce::Document("closing")));
+    view.binding.emplace(client, view.controller);
+    REQUIRE(view.binding->OpenDocument(Uri("file:///test.cpp"), "cpp"));
+    co_await view.ExpectDiagnostic("closing");
+  }, &view);
+  CHECK_FALSE(client.IsRunning());
+  CHECK_NOTHROW(view.binding->CloseDocument());
+  CHECK(view.binding->GetDiagnostics().empty());
 }
 
 TEST_CASE("Initialization cannot hang on a stalled or disconnected language server", "[lsp]") {

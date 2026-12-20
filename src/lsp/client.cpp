@@ -28,19 +28,21 @@ Task<void> LspSession::Start() {
   auto process = co_await io_.Run(ServerProcess::Launch, options_.executable, options_.arguments);
   if (Closed()) throw std::runtime_error("LSP start cancelled");
   process_ = process;
-  tasks_.Launch([weak = weak_from_this(), process, io = io_]() -> Task<void> {
+  tasks_.Launch([session = shared_from_this(), process]() -> Task<void> {
+    // The application scope can end before the host releases its bindings.
+    // Cancelling the reader must also stop the process and detach its documents.
+    CloseOnExit cleanup{session.get()};
     auto reader = std::make_shared<MessageReader>();
     try {
-      for (;;) {
-        auto message = co_await io.Run([reader, process] { return Json::parse(reader->Read(*process)); });
-        auto session = weak.lock();
-        if (!session || session->Closed()) co_return;
+      while (!session->Closed()) {
+        auto message = co_await session->io_.Run([reader, process] { return Json::parse(reader->Read(*process)); });
+        if (session->Closed()) co_return;
         session->Dispatch(std::move(message));
       }
     } catch (...) {
-      if (auto session = weak.lock(); session && session->phase_ != Phase::Exiting) {
-        session->Close(std::current_exception());
-      }
+      // A graceful exit owns the final close until WaitForExit finishes.
+      if (session->phase_ == Phase::Exiting) cleanup.session = nullptr;
+      else session->Close(std::current_exception());
     }
   });
 
