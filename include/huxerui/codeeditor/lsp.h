@@ -105,6 +105,9 @@ class LspEditorBinding {
   /// Returns possible definitions without changing the selection or opening files.
   Task<std::vector<LspLocation>> DefinitionAsync(TextPosition position) const;
 
+  /// Finds workspace references, optionally including the symbol's declaration.
+  Task<std::vector<LspLocation>> ReferencesAsync(TextPosition position, bool include_declaration = true) const;
+
  private:
   std::shared_ptr<detail::LspDocument> document_;
 };

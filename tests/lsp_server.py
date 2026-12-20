@@ -42,7 +42,8 @@ capabilities = {"positionEncoding": "utf-8" if mode == "encoding" else "utf-16",
                 "textDocumentSync": sync if sync == 1 else {"openClose": True, "change": sync}}
 if mode == "features":
     assert init["params"]["capabilities"]["textDocument"]["completion"]["completionItem"]["snippetSupport"]
-    capabilities.update(completionProvider={"triggerCharacters": ["."]}, hoverProvider=True, definitionProvider=True)
+    capabilities.update(completionProvider={"triggerCharacters": ["."]}, hoverProvider=True,
+                        definitionProvider=True, referencesProvider=True)
 send(id=init["id"], result={"capabilities": capabilities})
 assert receive()["method"] == "initialized"
 
@@ -97,6 +98,11 @@ while True:
     if method == "textDocument/definition":
         send(id=message["id"], result=[{"targetUri": "file:///header.h", "targetRange": first,
                                         "targetSelectionRange": {"start": origin, "end": origin}}])
+    if method == "textDocument/references":
+        locations = [{"uri": uri, "range": first}]
+        if params["context"]["includeDeclaration"]:
+            locations.append({"uri": "file:///header.h", "range": first})
+        send(id=message["id"], result=locations)
     if method == "shutdown":
         send(id=message["id"], result=None)
         assert receive()["method"] == "exit"

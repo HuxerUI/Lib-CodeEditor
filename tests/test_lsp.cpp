@@ -228,6 +228,13 @@ TEST_CASE("Navigation preserves selection and hover rejects old versions of the 
     REQUIRE(locations.size() == 1);
     CHECK(locations.front().uri.ToString() == "file:///header.h");
     CHECK(locations.front().range == ce::TextRange{{0, 0}, {0, 0}});
+    auto references = co_await view.binding->ReferencesAsync({0, 0});
+    REQUIRE(references.size() == 2);
+    CHECK(references[1].uri.ToString() == "file:///header.h");
+    auto uses = co_await view.binding->ReferencesAsync({0, 0}, false);
+    REQUIRE(uses.size() == 1);
+    CHECK(uses.front().uri.ToString() == uri.ToString());
+    CHECK(uses.front().range == ce::TextRange{{0, 0}, {0, 1}});
     auto deferred = view.binding->HoverAsync({0, 1});
     UseApplicationTaskScope().Launch([&]() -> Task<void> {
       co_await Delay(10ms);
@@ -285,6 +292,10 @@ TEST_CASE("clangd diagnoses and resolves symbols in an unsaved buffer", "[lsp][c
     CHECK(definitions.front().range == ce::TextRange{{1, 4}, {1, 7}});
     auto hover = co_await view.binding->HoverAsync({2, 11});
     CHECK(hover.find("foo") != std::string::npos);
+    auto uses = co_await view.binding->ReferencesAsync({1, 5}, false);
+    CHECK(std::ranges::any_of(uses, [](const auto& item) {
+      return item.range == ce::TextRange{{2, 10}, {2, 13}};
+    }));
     co_await client.StopAsync();
     CHECK_FALSE(view.binding->IsOpen());
   }, &view);

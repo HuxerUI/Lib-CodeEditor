@@ -68,9 +68,8 @@ Task<std::string> Hover(DocumentRequest request, TextPosition position) {
   co_return text;
 }
 
-Task<std::vector<LspLocation>> Locations(DocumentRequest request, TextPosition position) {
-  Json params = {{"position", Position(position)}};
-  const auto reply = co_await request.Send("definitionProvider", "textDocument/definition", std::move(params));
+Task<std::vector<LspLocation>> Locations(DocumentRequest request, const char* capability, const char* method, Json params) {
+  const auto reply = co_await request.Send(capability, method, std::move(params));
   std::vector<LspLocation> targets;
   auto append = [&](const Json& entry) {
     const bool link = entry.contains("targetUri");
@@ -154,7 +153,13 @@ Task<std::string> LspEditorBinding::HoverAsync(TextPosition position) const {
 }
 
 Task<std::vector<LspLocation>> LspEditorBinding::DefinitionAsync(TextPosition position) const {
-  return detail::Locations({document_}, position);
+  return detail::Locations({document_}, "definitionProvider", "textDocument/definition",
+                           {{"position", detail::Position(position)}});
+}
+
+Task<std::vector<LspLocation>> LspEditorBinding::ReferencesAsync(TextPosition position, bool include_declaration) const {
+  return detail::Locations({document_}, "referencesProvider", "textDocument/references",
+                           {{"position", detail::Position(position)}, {"context", {{"includeDeclaration", include_declaration}}}});
 }
 
 }  // namespace huxerui::codeeditor
