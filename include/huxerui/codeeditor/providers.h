@@ -257,7 +257,7 @@ struct CompletionContext {
   std::string trigger_character;
   /// Active caret position.
   TextPosition cursor_position;
-  /// Contents of the caret's logical line as UTF-8.
+  /// UTF-8 contents of the caret line, omitted if no provider needs them.
   std::string line_text;
   /// Word boundary range at the caret.
   TextRange word_range;
@@ -290,6 +290,10 @@ class CompletionProvider {
   /// @param context Owned snapshot for the request.
   /// @return A task yielding items on the UI thread. Superseded results are discarded.
   virtual Task<CompletionResult> ProvideCompletions(CompletionContext context) = 0;
+
+  /// Return false for providers that already synchronize document text.
+  /// When all providers opt out, completion skips copying the entire logical line.
+  virtual bool NeedsLineText() const noexcept { return true; }
 };
 
 /// Builds the content of one completion row on the UI thread.

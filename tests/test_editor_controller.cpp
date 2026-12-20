@@ -1041,6 +1041,42 @@ TEST_CASE("Loading an equal-length document starts a new decoration generation w
   REQUIRE(initial.document.GetText() == "source");
 }
 
+TEST_CASE("Completion skips long line copies only when every provider opts out", "[ui][completion][long_line]") {
+  class SyncedProvider final : public ce::CompletionProvider {
+   public:
+    bool IsTriggerCharacter(std::string_view) const override { return false; }
+
+    bool NeedsLineText() const noexcept override { return false; }
+
+    Task<ce::CompletionResult> ProvideCompletions(ce::CompletionContext context) override {
+      received = std::move(context);
+      co_return ce::CompletionResult{};
+    }
+
+    std::optional<ce::CompletionContext> received;
+  };
+
+  const ce::EditorController editor;
+  const std::string line(100'000, 'x');
+  const auto synced = std::make_shared<SyncedProvider>();
+  const TestApplication app([&] {
+    return ce::CodeEditor(editor, {.document = line, .completion_providers = {synced}});
+  });
+  UiTest ui(app.app);
+  ui.Pump();
+  REQUIRE(editor.SetCursorPosition({0, 50000}));
+  REQUIRE(editor.TriggerCompletion());
+  ui.PumpUntil([&] { return synced->received.has_value(); });
+  CHECK(synced->received->line_text.empty());
+  CHECK(synced->received->cursor_position.column == 50000);
+
+  auto local = std::make_shared<PendingCompletionSource>();
+  REQUIRE(editor.AddCompletionProvider(local));
+  REQUIRE(editor.TriggerCompletion());
+  ui.PumpUntil([&] { return !local->requests.empty(); });
+  CHECK(local->requests.front().context.line_text == line);
+}
+
 TEST_CASE("CodeEditor merges Task completions and applies the selected item as one edit batch") {
   const ce::EditorController editor;
   ce::CompletionItem slow{.label = "chosen", .insert_text = "ignored",

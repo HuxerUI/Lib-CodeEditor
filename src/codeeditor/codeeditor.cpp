@@ -1451,7 +1451,11 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     ResetCompletionRequest();
     if (completion_presentation_) Invalidate();
     const auto cursor = core_->getCursorPosition();
-    const CompletionContext context{kind, std::move(character), cursor, document_handle_.GetLineText(cursor.line),
+    const bool needs_line = std::ranges::any_of(completion_providers_, [](const auto& provider) {
+      return provider->NeedsLineText();
+    });
+    const CompletionContext context{kind, std::move(character), cursor,
+                                    needs_line ? document_handle_.GetLineText(cursor.line) : std::string{},
                                     core_->getWordRangeAtCursor(), language_, metadata_};
     completion_.requested = true;
     completion_.pending = completion_providers_.size();
