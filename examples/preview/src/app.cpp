@@ -147,10 +147,12 @@ class DemoCompletionProvider final : public ce::CompletionProvider {
 ce::CompletionItemRenderer DemoCompletionRows(const ce::EditorTheme& theme) {
   return [label = theme.completion_label_color, detail = theme.completion_detail_color, accent = theme.cursor_color](
              const CompletionItem& item, bool selected) {
-    return Column {
+    View row = Column {
       Text(item.label).Style({Font::Monospace(12.0F), selected ? accent : label}),
       item.detail.empty() ? View{} : Text(item.detail).Style({Font::System(10.0F), detail}),
     }.With(Padding(EdgeInsets::Symmetric(12.0F, 0.0F)), Spacing(1.0F), ClipChildren());
+    if (item.documentation.empty()) return row;
+    return std::move(row).With(Tooltip(item.documentation));
   };
 }
 
@@ -1341,10 +1343,10 @@ View EditorWorkbench(State<DemoSettings> settings, DemoSearch search, State<bool
       });
   options.document = sample->document;
 
-  const auto renderer = settings->custom_completion_rows ? DemoCompletionRows(*options.theme)
-                                                         : ce::CompletionItemRenderer{};
+  const bool custom_rows = settings->custom_completion_rows;
+  const auto renderer = custom_rows ? DemoCompletionRows(*options.theme) : ce::CompletionItemRenderer{};
   Lifecycle([editor, renderer] { editor.SetCompletionItemRenderer(renderer); },
-            settings->custom_completion_rows, settings->dark);
+            custom_rows, settings->dark, editor_mount_id.Get());
 
   const auto text_changed = [editor, history, document_revision, live_line_count, live_byte_length] {
     history = EditHistory{editor.CanUndo(), editor.CanRedo()};

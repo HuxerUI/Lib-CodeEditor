@@ -87,7 +87,11 @@ void LspDemo::NextDiagnostic() {
 }
 
 void LspDemo::OnTextChanged(const ce::TextChangedEvent& event) {
-  if (binding_) binding_->OnTextChanged(event);
+  if (!binding_) return;
+  for (const auto& diagnostic : binding_->GetDiagnostics()) {
+    if (status_.Get() == diagnostic.message) status_ = "C++ language server connected";
+  }
+  binding_->OnTextChanged(event);
 }
 
 namespace {

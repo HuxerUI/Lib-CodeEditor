@@ -5,6 +5,7 @@ struct Point {
   double x;
   double y;
 
+  /// Returns the squared distance from the origin without a square root.
   double squaredLength() const {
     return x * x + y * y;
   }
@@ -21,7 +22,7 @@ Point translate(Point point, Point offset) {
 int main() {
   Point origin{3, 4};
   auto target = translate(origin, 2, 1);
-  // Press F8 to inspect this typo, then change it to squaredLength.
+  // Press F8, type "squ", then use Ctrl+Space to complete squaredLength.
   auto distance = target.squaredLenght();
   return distance > 25 ? 0 : 1;
 }

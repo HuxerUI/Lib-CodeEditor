@@ -23,13 +23,17 @@ class PackageResources final : public PlatformResources {
   }
 };
 
-void Wait(UiTest& ui, const std::string& text) {
+void WaitUntil(UiTest& ui, const std::function<bool()>& ready, std::string message) {
   const auto deadline = std::chrono::steady_clock::now() + 8s;
-  while (!ui.Find(UiSelector::Text(text)).Exists()) {
-    if (std::chrono::steady_clock::now() >= deadline) throw std::runtime_error("Expected " + text);
+  while (!ready()) {
+    if (std::chrono::steady_clock::now() >= deadline) throw std::runtime_error(message);
     ui.Pump(16ms);
     std::this_thread::sleep_for(2ms);
   }
+}
+
+void Wait(UiTest& ui, const std::string& text) {
+  WaitUntil(ui, [&] { return ui.Find(UiSelector::Text(text)).Exists(); }, "Expected " + text);
 }
 
 bool HasText(UiTest& ui, std::string_view part) {
@@ -80,15 +84,24 @@ int main() try {
   Click(ui, "language_server.cpp");
   Wait(ui, "clangd ready");
   ui.Find(UiSelector::Key("preview-editor-0")).Tap();
-  const auto deadline = std::chrono::steady_clock::now() + 8s;
-  while (!HasText(ui, "squaredLenght")) {
-    if (std::chrono::steady_clock::now() >= deadline) throw std::runtime_error("Missing clangd diagnostic");
+  WaitUntil(ui, [&] {
     ui.PressKey(Key::F8);
-    ui.Pump(16ms);
-    std::this_thread::sleep_for(5ms);
-  }
+    return HasText(ui, "squaredLenght");
+  }, "Missing clangd diagnostic");
   const auto input = ui.ActiveTextInput();
   if (!input || input->selection.anchor == input->selection.active) throw std::runtime_error("No diagnostic selection");
+  TextInputCommand prefix{.kind = TextInputCommandKind::CommitText, .text = "squ"};
+  if (ui.SendTextInput({input->session_id, {prefix}}).result_code != TextInputResultCode::Ok) {
+    throw std::runtime_error("Unable to type completion prefix");
+  }
+  ui.Pump();
+  ui.PressKey(Key::Space, {.control = true});
+  WaitUntil(ui, [&] { return HasText(ui, "squaredLength"); }, "Missing member completion");
+  ui.PressKey(Key::Enter);
+  WaitUntil(ui, [&] {
+    const auto after = ui.ActiveTextInput();
+    return after && after->selection.active >= input->selection.anchor + std::string_view("squaredLength").size();
+  }, "Completion not applied");
   return 0;
 } catch (const std::exception& error) {
   std::cerr << error.what() << '\n';
