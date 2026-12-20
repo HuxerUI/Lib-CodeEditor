@@ -408,6 +408,80 @@ TEST_CASE("Signature help preserves overloads, parameter offsets and retrigger c
   }, &view);
 }
 
+TEST_CASE("Quick fixes preserve diagnostic data, resolve on demand and apply in one undo", "[lsp][actions]") {
+  Editor view;
+  Run([&]() -> Task<void> {
+    ce::LspClient client({.executable = CODEEDITOR_PYTHON, .arguments = {CODEEDITOR_LSP_SERVER, "actions"}});
+    co_await client.StartAsync();
+    REQUIRE(view.controller.LoadDocument(ce::Document("bad(x)")));
+    auto& binding = view.binding.emplace(client, view.controller);
+    const Uri uri("file:///a.cpp");
+    REQUIRE(binding.OpenDocument(uri, "cpp"));
+    for (int i = 0; i < 500 && binding.GetDiagnostics().empty(); ++i) co_await Delay(5ms);
+    REQUIRE(binding.GetDiagnostics().size() == 2);
+    auto fixes = co_await binding.CodeActionsAsync({{0, 3}, {0, 3}}, "quickfix");
+    REQUIRE(fixes.size() == 2);
+    CHECK(fixes[0].title == "Replace");
+    CHECK(fixes[0].is_preferred);
+    CHECK_FALSE(fixes[0].NeedsResolve());
+    CHECK(fixes[1].kind == "quickfix.import");
+    CHECK(fixes[1].NeedsResolve());
+    CHECK_FALSE(binding.ApplyCodeAction(fixes[1]));
+    auto resolved = co_await binding.ResolveCodeActionAsync(fixes[1]);
+    REQUIRE(resolved);
+    CHECK_FALSE(resolved->NeedsResolve());
+    REQUIRE(resolved->edits.size() == 1);
+    REQUIRE(resolved->edits.front().edits.size() == 1);
+    CHECK(resolved->edits.front().edits.front().new_text == "resolved");
+    CHECK_FALSE(view.controller.CanUndo());
+    REQUIRE(binding.ApplyCodeAction(fixes[0]));
+    CHECK(view.controller.GetDocument()->GetText() == "good(y)");
+    co_await view.ExpectDiagnostic("good(y)");
+    REQUIRE(view.controller.Undo());
+    CHECK(view.controller.GetDocument()->GetText() == "bad(x)");
+    CHECK_FALSE(binding.ApplyCodeAction(fixes[0]));
+    CHECK_FALSE(binding.ApplyCodeAction(*resolved));
+    auto stale = co_await binding.ResolveCodeActionAsync(fixes[1]);
+    CHECK_FALSE(stale);
+    REQUIRE(binding.OpenDocument(uri, "cpp"));
+    CHECK_FALSE(binding.ApplyCodeAction(fixes[0]));
+    for (int i = 0; i < 500 && binding.GetDiagnostics().size() != 2; ++i) co_await Delay(5ms);
+    auto fresh = co_await binding.CodeActionsAsync({{0, 3}, {0, 3}}, "quickfix");
+    REQUIRE(fresh.size() == 2);
+    auto selected = co_await binding.ResolveCodeActionAsync(fresh[1]);
+    REQUIRE(selected);
+    REQUIRE(binding.ApplyCodeAction(*selected));
+    CHECK(view.controller.GetDocument()->GetText() == "resolved(x)");
+    co_await client.StopAsync();
+  }, &view);
+}
+
+TEST_CASE("Unsafe code actions cannot partially modify the active document", "[lsp][actions]") {
+  Editor view;
+  Run([&]() -> Task<void> {
+    ce::LspClient client({.executable = CODEEDITOR_PYTHON, .arguments = {CODEEDITOR_LSP_SERVER, "actions"}});
+    co_await client.StartAsync();
+    REQUIRE(view.controller.LoadDocument(ce::Document("bad(x)")));
+    auto& binding = view.binding.emplace(client, view.controller);
+    REQUIRE(binding.OpenDocument(Uri("file:///a.cpp"), "cpp"));
+    for (int i = 0; i < 500 && binding.GetDiagnostics().empty(); ++i) co_await Delay(5ms);
+    auto actions = co_await binding.CodeActionsAsync({{0, 3}, {0, 0}});
+    REQUIRE(actions.size() == 7);
+    CHECK(actions[0].disabled_reason == "Unavailable");
+    CHECK(actions[1].command == "mock.run");
+    CHECK(actions[2].command == "mock.run");
+    CHECK(actions[3].edits.size() == 2);
+    CHECK(actions[4].disabled_reason.has_value());
+    for (const auto& action : actions) {
+      CAPTURE(action.title);
+      CHECK_FALSE(binding.ApplyCodeAction(action));
+    }
+    CHECK_FALSE(view.controller.CanUndo());
+    CHECK(view.controller.GetDocument()->GetText() == "bad(x)");
+    co_await client.StopAsync();
+  }, &view);
+}
+
 TEST_CASE("An oversized document stays editable without language services", "[lsp][sync]") {
   Editor view;
   Run([&]() -> Task<void> {
@@ -675,6 +749,29 @@ TEST_CASE("clangd diagnoses and resolves symbols in an unsaved buffer", "[lsp][c
     CHECK(view.controller.GetDocument()->GetLineText(1) == "int foo = 1;");
     co_await client.StopAsync();
     CHECK_FALSE(view.binding->IsOpen());
+  }, &view);
+}
+
+TEST_CASE("clangd repairs a missing semicolon in an unsaved document", "[lsp][clangd][actions]") {
+  Editor view;
+  Run([&]() -> Task<void> {
+    ce::LspClient client({.executable = CODEEDITOR_CLANGD, .arguments = {"--background-index=false", "--clang-tidy=false"}});
+    co_await client.StartAsync();
+    const auto uri = File((std::filesystem::temp_directory_path() / "codeeditor_lsp_fix.cpp").u8string()).ToUri();
+    REQUIRE(view.controller.LoadDocument(ce::Document("int number = 42\n")));
+    auto& binding = view.binding.emplace(client, view.controller);
+    REQUIRE(binding.OpenDocument(uri, "cpp"));
+    for (int i = 0; i < 1000 && binding.GetDiagnostics().empty(); ++i) co_await Delay(5ms);
+    REQUIRE_FALSE(binding.GetDiagnostics().empty());
+    auto fixes = co_await binding.CodeActionsAsync(binding.GetDiagnostics().front().range, "quickfix");
+    REQUIRE_FALSE(fixes.empty());
+    auto fix = co_await binding.ResolveCodeActionAsync(fixes.front());
+    REQUIRE(fix);
+    REQUIRE(binding.ApplyCodeAction(*fix));
+    CHECK(view.controller.GetDocument()->GetText() == "int number = 42;\n");
+    REQUIRE(view.controller.Undo());
+    CHECK(view.controller.GetDocument()->GetText() == "int number = 42\n");
+    co_await client.StopAsync();
   }, &view);
 }
 

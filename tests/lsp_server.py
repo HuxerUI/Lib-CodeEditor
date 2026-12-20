@@ -59,6 +59,11 @@ if mode.startswith("save-"):
     capabilities["textDocumentSync"]["save"] = {
         "save-uri": True, "save-text": {"includeText": True}, "save-off": False
     }[mode]
+if mode == "actions":
+    client = init["params"]["capabilities"]["textDocument"]
+    assert client["publishDiagnostics"]["dataSupport"]
+    assert client["codeAction"]["resolveSupport"]["properties"] == ["edit"]
+    capabilities["codeActionProvider"] = {"resolveProvider": True}
 if mode == "signatures":
     help_options = init["params"]["capabilities"]["textDocument"]["signatureHelp"]
     assert help_options["contextSupport"] and help_options["signatureInformation"]["activeParameterSupport"]
@@ -82,6 +87,10 @@ hint_requests = 0
 highlight_requests = 0
 origin = {"line": 0, "character": 0}
 first = {"start": origin, "end": {"line": 0, "character": 1}}
+bad = {"start": origin, "end": {"line": 0, "character": 3}}
+argument = {"start": {"line": 0, "character": 4}, "end": {"line": 0, "character": 5}}
+problem = {"range": bad, "severity": 1, "source": "mock", "code": "unknown",
+           "data": {"symbol": 17}, "message": "bad name"}
 while True:
     message = receive()
     method = message["method"]
@@ -91,6 +100,10 @@ while True:
     if method == "textDocument/didOpen":
         assert uri not in documents
         documents[uri] = (file["version"], file["text"])
+        if mode == "actions":
+            send(method="textDocument/publishDiagnostics", params={"uri": uri, "version": file["version"],
+                 "diagnostics": [problem, {"range": argument, "message": "other"}]})
+            continue
         publish(uri, file["version"], file["text"])
     if method == "textDocument/didChange":
         version, text = documents[uri]
@@ -178,6 +191,34 @@ while True:
         assert params["id"] == request_id
         send(id=request_id, result={"contents": "too late"})
         publish(name, documents[name][0], "cancelled")
+    if method == "textDocument/codeAction":
+        version, text = documents[uri]
+        assert params["context"]["diagnostics"] == [problem]
+        assert params["range"] in (bad, {"start": bad["end"], "end": bad["end"]})
+        local = [{"range": bad, "newText": "good"}, {"range": argument, "newText": "y"}]
+        change = {"textDocument": {"uri": uri, "version": version}, "edits": local}
+        fix = {"title": "Replace", "kind": "quickfix", "isPreferred": True,
+               "edit": {"documentChanges": [change]}}
+        if "only" in params["context"]:
+            assert params["context"]["only"] == ["quickfix"]
+            send(id=message["id"], result=[fix, {"title": "Lazy", "kind": "quickfix.import",
+                 "data": {"uri": uri, "id": 7}}, {"title": "Other", "kind": "refactor"}])
+        else:
+            changes = {"changes": {uri: local}}
+            stale = {"textDocument": {"uri": uri, "version": version - 1}, "edits": local}
+            outside = {"range": {"start": origin, "end": {"line": 4, "character": 0}}, "newText": ""}
+            send(id=message["id"], result=[
+                {"title": "Disabled", "disabled": {"reason": "Unavailable"}, "edit": changes},
+                {"title": "Legacy", "command": "mock.run", "arguments": [1]},
+                {"title": "Command", "command": {"title": "Run", "command": "mock.run"}, "edit": changes},
+                {"title": "Multi", "edit": {"changes": {uri: local, "file:///b.cpp": local}}},
+                {"title": "File", "edit": {"documentChanges": [change, {"kind": "delete", "uri": uri}]}},
+                {"title": "Stale", "edit": {"documentChanges": [stale]}},
+                {"title": "Bounds", "edit": {"changes": {uri: [local[0], outside]}}}])
+    if method == "codeAction/resolve":
+        assert params["data"]["id"] == 7 and params["title"] == "Lazy"
+        params["edit"] = {"changes": {params["data"]["uri"]: [{"range": bad, "newText": "resolved"}]}}
+        send(id=message["id"], result=params)
     if method == "textDocument/signatureHelp":
         context = params["context"]
         kind = context["triggerKind"]

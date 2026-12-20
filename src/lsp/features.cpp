@@ -31,21 +31,6 @@ CompletionItemKind CompletionKind(int kind) {
   }
 }
 
-TextEdit ReadEdit(const Json& edit) {
-  return {ReadRange(edit.at("range")), edit.at("newText").get<std::string>()};
-}
-
-// The editor normally clamps out-of-bounds positions. Never redirect a server
-// edit to a different line or column when its coordinates do not match.
-bool FitsDocument(const Document& document, TextRange range) {
-  // Slice endpoints round down to a code point boundary. The preceding unit
-  // is empty past the end of the line or halfway through a surrogate pair.
-  auto valid = [&](TextPosition pos) {
-    return pos.column == 0 || !document.GetLineSlice(pos.line, pos.column - 1, 1).empty();
-  };
-  return range.end.line < document.GetLineCount() && valid(range.start) && valid(range.end);
-}
-
 bool HasTrigger(const Json& provider, const char* key, std::string_view character) {
   const auto triggers = provider.find(key);
   if (triggers == provider.end()) return false;
@@ -137,47 +122,6 @@ Task<std::vector<LspLocation>> Locations(DocumentRequest request, const char* ca
   co_return targets;
 }
 
-Task<bool> Format(DocumentRequest request, unsigned tab_size, bool insert_spaces) {
-  if (!tab_size) throw std::invalid_argument("Formatting requires a positive tab size");
-  Json params = {{"options", {{"tabSize", tab_size}, {"insertSpaces", insert_spaces}}}};
-  const auto reply = co_await request.Send("documentFormattingProvider", "textDocument/formatting", std::move(params));
-  if (!request.Current() || reply.empty()) co_return false;
-  std::vector<TextEdit> edits;
-  edits.reserve(reply.size());
-  for (const auto& entry : reply) {
-    auto edit = ReadEdit(entry);
-    if (!FitsDocument(*request.doc->active, edit.range)) co_return false;
-    edits.push_back(std::move(edit));
-  }
-  co_return request.doc->editor.ApplyTextEdits(std::move(edits));
-}
-
-Task<std::vector<LspFileEdits>> Rename(DocumentRequest request, TextPosition position, std::string new_name) {
-  Json params = {{"position", Position(position)}, {"newName", std::move(new_name)}};
-  const auto reply = co_await request.Send("renameProvider", "textDocument/rename", std::move(params));
-  std::vector<LspFileEdits> files;
-  auto append = [&](const std::string& uri, std::optional<int> version, const Json& edits) {
-    LspFileEdits file{Uri(uri), version, {}};
-    file.edits.reserve(edits.size());
-    for (const auto& edit : edits) file.edits.push_back(ReadEdit(edit));
-    files.push_back(std::move(file));
-  };
-  if (reply.contains("documentChanges")) {
-    for (const auto& change : reply.at("documentChanges")) {
-      // Resource operations are not negotiated. Reject the entire result if
-      // applying only the text edits would lose part of the proposed rename.
-      if (change.contains("kind")) throw std::runtime_error("Unsupported LSP file operation");
-      const auto& file = change.at("textDocument");
-      std::optional<int> version;
-      if (file.contains("version") && !file.at("version").is_null()) version = file.at("version").get<int>();
-      append(file.at("uri").get<std::string>(), version, change.at("edits"));
-    }
-  } else if (reply.contains("changes")) {
-    for (const auto& [uri, edits] : reply.at("changes").items()) append(uri, std::nullopt, edits);
-  }
-  co_return files;
-}
-
 }  // namespace
 
 bool LspDocument::IsTriggerCharacter(std::string_view character) const {
@@ -262,14 +206,6 @@ Task<std::vector<LspLocation>> LspEditorBinding::ReferencesAsync(TextPosition po
   return detail::Locations({document_}, "referencesProvider", "textDocument/references",
                            {{"position", detail::Position(position)},
                             {"context", {{"includeDeclaration", include_declaration}}}});
-}
-
-Task<bool> LspEditorBinding::FormatAsync(unsigned tab_size, bool insert_spaces) const {
-  return detail::Format({document_}, tab_size, insert_spaces);
-}
-
-Task<std::vector<LspFileEdits>> LspEditorBinding::RenameAsync(TextPosition position, std::string new_name) const {
-  return detail::Rename({document_}, position, std::move(new_name));
 }
 
 }  // namespace huxerui::codeeditor

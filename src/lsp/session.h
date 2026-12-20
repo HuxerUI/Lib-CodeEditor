@@ -69,7 +69,7 @@ class LspDocument final : public CompletionProvider, public std::enable_shared_f
   bool Current() const;
   void Close();
   void ClearDiagnostics();
-  void Publish(const Json& params);
+  void Publish(Json& params);
   void InstallDecorations();
   void RefreshDecorations(DecorationType type);
   void RemoveDecorations();
@@ -88,6 +88,7 @@ class LspDocument final : public CompletionProvider, public std::enable_shared_f
   int version = 0;
   int sync_kind = 0;
   std::vector<LspDiagnostic> diagnostics;
+  Json diagnostic_items;
 };
 
 // A lazy task can start after a document switch, and the same binding can reopen
@@ -103,6 +104,9 @@ struct DocumentRequest {
 Json SemanticTokenCapabilities();
 LineDecorations<StyleSpan> DecodeSemanticTokens(const DocumentSnapshot& snapshot, const Json& types, const Json& reply);
 LineDecorations<InlayHint> DecodeInlayHints(const DocumentSnapshot& snapshot, const Json& reply);
+
+TextEdit ReadEdit(const Json& edit);
+bool FitsDocument(const Document& document, TextRange range);
 
 Json Position(TextPosition pos);
 Json Range(TextRange range);

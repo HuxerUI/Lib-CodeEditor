@@ -34,6 +34,7 @@ struct LspClientOptions {
 namespace detail {
 class LspSession;
 class LspDocument;
+struct CodeActionState;
 }
 
 /// @brief One workspace connection. Use on the HuxerUI application thread.
@@ -104,6 +105,25 @@ struct LspFileEdits {
   Uri uri;
   std::optional<int> version;
   std::vector<TextEdit> edits;
+};
+
+/// @brief One proposed code action. Inspect edits before applying. Commands are never executed.
+struct LspCodeAction {
+  std::string title;
+  std::string kind;
+  bool is_preferred = false;
+  std::optional<std::string> disabled_reason;
+  /// Server command identifier, if this action requires a command.
+  std::optional<std::string> command;
+  std::vector<LspFileEdits> edits;
+
+  /// Whether the server deferred computing this action's edits.
+  bool NeedsResolve() const;
+
+ private:
+  friend struct detail::CodeActionState;
+  friend class LspEditorBinding;
+  std::shared_ptr<const detail::CodeActionState> state_;
 };
 
 /// @brief Optional decoration families owned by this binding while a document is open.
@@ -179,6 +199,16 @@ class LspEditorBinding {
   /// Preserves the order of versioned document changes.
   /// Check versions and review unversioned changes before applying a workspace edit.
   Task<std::vector<LspFileEdits>> RenameAsync(TextPosition position, std::string new_name) const;
+
+  /// Query a selection or collapsed caret range. Pass "quickfix" to request only fixes.
+  Task<std::vector<LspCodeAction>> CodeActionsAsync(TextRange range, std::string only = {}) const;
+
+  /// Fetch a deferred edit for review. Returns no action if the document changed.
+  Task<std::optional<LspCodeAction>> ResolveCodeActionAsync(LspCodeAction action) const;
+
+  /// Apply a selected local text edit in one undo step. Rejects stale, disabled, unresolved,
+  /// command-bearing and cross-file actions without applying any part of them.
+  bool ApplyCodeAction(const LspCodeAction& action) const;
 
  private:
   std::shared_ptr<detail::LspDocument> document_;

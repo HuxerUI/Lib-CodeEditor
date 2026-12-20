@@ -35,6 +35,7 @@ bool LspDocument::Current() const {
 }
 
 void LspDocument::ClearDiagnostics() {
+  diagnostic_items = nullptr;
   if (diagnostics.empty()) return;
   diagnostics.clear();
   if (editor.GetDocument() == active) editor.ClearDiagnostics();
@@ -50,7 +51,7 @@ void LspDocument::Close() {
   if (session->Running()) session->Notify("textDocument/didClose", {{"textDocument", {{"uri", uri}}}});
 }
 
-void LspDocument::Publish(const Json& params) {
+void LspDocument::Publish(Json& params) {
   if (!Current() || (params.contains("version") && params["version"] != version)) return;
   std::vector<LspDiagnostic> next;
   LineDecorations<Diagnostic> lines;
@@ -71,6 +72,8 @@ void LspDocument::Publish(const Json& params) {
   // Each publication replaces the previous diagnostics, including an empty publication.
   ClearDiagnostics();
   diagnostics = std::move(next);
+  // Some servers identify fixes through opaque diagnostic data and source codes.
+  if (session->Supports("codeActionProvider")) diagnostic_items = std::move(params.at("diagnostics"));
   if (!lines.empty()) editor.SetBatchLineDiagnostics(std::move(lines));
 }
 

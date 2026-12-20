@@ -46,12 +46,17 @@ Task<void> LspSession::Start() {
     }
   });
 
+  Json action_kinds = {"", "quickfix", "refactor", "refactor.extract", "refactor.inline", "refactor.rewrite",
+                       "source", "source.organizeImports", "source.fixAll"};
   Json text_document = {
       {"synchronization", {{"didSave", true}}},
       {"semanticTokens", SemanticTokenCapabilities()},
       {"inlayHint", Json::object()},
       {"documentHighlight", Json::object()},
-      {"publishDiagnostics", {{"versionSupport", true}}},
+      {"publishDiagnostics", {{"versionSupport", true}, {"dataSupport", true}}},
+      {"codeAction", {{"codeActionLiteralSupport", {{"codeActionKind", {{"valueSet", std::move(action_kinds)}}}}},
+                      {"isPreferredSupport", true}, {"disabledSupport", true}, {"dataSupport", true},
+                      {"resolveSupport", {{"properties", {"edit"}}}}}},
       {"completion", {{"contextSupport", true}, {"completionItem", {{"snippetSupport", true}}}}},
       {"signatureHelp", {{"contextSupport", true},
                          {"signatureInformation", {{"documentationFormat", {"plaintext", "markdown"}},
@@ -174,7 +179,7 @@ void LspSession::Dispatch(Json message) {
   if (message.at("jsonrpc") != "2.0") throw std::runtime_error("Invalid JSON-RPC version");
   if (message.contains("method")) {
     if (message["method"] == "textDocument/publishDiagnostics" && Running()) {
-      const auto& params = message.at("params");
+      auto& params = message.at("params");
       auto it = documents.find(params.at("uri").get<std::string>());
       if (it != documents.end()) {
         if (auto document = it->second.lock()) document->Publish(params);

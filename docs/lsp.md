@@ -80,6 +80,22 @@ For servers that only support full semantic tokens, the binding caches one revis
 | Navigation | Await `DefinitionAsync(position)` or `ReferencesAsync(position, include_declaration)`. The host chooses a location, opens its URI and moves the caret. |
 | Formatting | Await `FormatAsync(tab_size, insert_spaces)` to apply the current result as one undoable edit. |
 | Rename | Await `RenameAsync(position, new_name)` to preview changes. Check each supplied version against the corresponding binding's `GetVersion()` in the same session. Review unversioned files and apply approved changes in the host. File operations are unsupported. |
+| Code actions | Await `CodeActionsAsync(range)` for all actions or `CodeActionsAsync(range, "quickfix")` for fixes. A collapsed range queries the caret. The binding includes relevant server diagnostics. |
+
+### Reviewing a quick fix
+
+Show the returned titles in the host's menu. Use `is_preferred` to identify the server's recommendation and `disabled_reason` to explain unavailable actions. Once the user selects an action, call `ResolveCodeActionAsync` to fetch any deferred edits. An action that already contains its edits needs no extra server request.
+
+```cpp
+Task<bool> ApplySelectedFix(ce::LspEditorBinding& binding, ce::LspCodeAction selected) {
+  auto action = co_await binding.ResolveCodeActionAsync(std::move(selected));
+  co_return action && binding.ApplyCodeAction(*action);
+}
+```
+
+The binding checks the originating editor and document version again at application time. It applies a single local edit batch with one undo step. Inspect `edits` in the host for cross-file proposals. Actions that also require a server command are identified by `command` and cannot be partially applied through this API. The client does not run commands or create, rename or delete files.
+
+### Result handling
 
 Use `signatures[active_signature]` to show the active overload. Its optional `active_parameter` identifies the argument. A parameter label is either a string or a pair of half-open UTF-16 offsets in the signature label. Convert offsets before slicing UTF-8 text.
 

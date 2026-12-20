@@ -24,6 +24,10 @@ Controller 和文档句柄在 UI 线程使用。行列从 0 开始，列和平�
 
 转发文本变化后，通过 `IsSignatureHelpTrigger(input, popup_open)` 判断是否触发参数提示。调用 `SignatureHelpAsync(caret, input, popup_open)` 获取重载和当前参数，也可以用 `SignatureHelpAsync(caret)` 手动查询。应用负责显示提示，空结果时关闭弹窗。参数标签可能是文本，也可能是签名字符串中的 UTF-16 左闭右开偏移，不能直接作为 UTF-8 字节下标。
 
+调用 `CodeActionsAsync(range)` 获取代码操作，传入 `"quickfix"` 作为第二个参数可筛选快速修复。选区为空时查询光标位置。绑定会附带相关诊断。用户选中操作后，调用 `ResolveCodeActionAsync(action)` 补齐延迟返回的编辑，确认后用 `ApplyCodeAction(*resolved)` 一次应用到当前文档。解析结果为空时应放弃本次操作。
+
+同一文档的多处修改可一次撤销。已过期、已禁用、涉及其他文件或需要执行命令的操作不会被部分应用。跨文件建议可通过 `edits` 审阅，客户端不会执行服务器命令或直接改写磁盘文件。
+
 ## 挂载和文档
 
 在 composition 中调用 `UseCodeEditor()` 创建稳定句柄，并传给 `CodeEditor(controller, options)`。Controller 和它的副本共享一次绑定。从首次 `DocumentLoaded` 事件起可以发送命令。首次事件前和卸载后，写入返回 `false`，查询返回空值。再次挂载时创建新的 Controller。
