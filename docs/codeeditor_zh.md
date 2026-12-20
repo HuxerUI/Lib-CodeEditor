@@ -6,6 +6,10 @@ Controller 和文档句柄在 UI 线程使用。行列从 0 开始，列和平�
 
 ## 桌面端语言服务
 
+桌面版 Preview 默认编译 LSP 示例。打开 `language_server.cpp` 后才启动本机的 clangd，切换示例时停止服务。点击状态栏中的 clangd，选择 **Configure clangd path...**，可输入或浏览可信的可执行文件绝对路径。点击 **Apply** 保存并重新连接。点击 **Reset** 后再应用即可恢复系统查找。
+
+按 F8 定位示例中故意写错的方法名，输入 `squ`，按 Ctrl+Space 触发补全并回车确认。鼠标悬停可查看诊断或符号信息，按 F12 可跳转到当前示例中的定义。状态栏菜单提供选区和全文格式化。语义高亮、内联提示和引用高亮随服务端能力自动启用。
+
 首次引入 Lib-CodeEditor 前设置 `HUXERUI_CODEEDITOR_BUILD_LSP=ON`，应用链接 `HuxerUI::CodeEditorLSP` 并包含 `<huxerui/codeeditor/lsp.h>`。该目标默认关闭。Windows、Linux 和 macOS 通过标准输入输出与应用指定的语言服务器通信。详见[接入示例](lsp.md)和[公开接口](../include/huxerui/codeeditor/lsp.h)。
 
 工作区共用一个 `LspClient`。等待 `StartAsync()` 完成后，为每个已挂载的编辑器创建 `LspEditorBinding`，通过 `OpenDocument(uri, language_id)` 打开文档。同一会话的每个 URI 只绑定一次。将每个 `TextChanged` 事件按顺序转发给 `OnTextChanged`，切换文件时在 `DocumentLoaded` 中重新打开，退出前等待 `StopAsync()` 完成。超过默认 8 MiB 限制的文档仍可本地编辑。

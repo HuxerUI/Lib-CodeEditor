@@ -48,6 +48,8 @@ huxerui_use_library(your_app
 
 Run `huxerui build <platform>` or `huxerui package <platform>` from `examples/preview`.
 
+The desktop preview enables [language services](docs/lsp.md) by default. Open `language_server.cpp` to start a locally installed clangd. Select its status in the bottom bar to configure a trusted executable, restart or stop the server, or format code. Clearing the saved path restores system lookup. Switching samples disconnects clangd. To build the preview without LSP, configure it with `-DHUXERUI_CODEEDITOR_BUILD_LSP=OFF`.
+
 Standalone desktop builds enable the Catch2 v3 test and benchmark suites by default (`codeeditor_core_tests`, `codeeditor_ui_tests`, and `codeeditor_benchmarks`). Use an SDK with `HuxerUI::testing`, run `ctest --test-dir <build-dir> --output-on-failure` for core and windowless UI tests, and run `<build-dir>/codeeditor_benchmarks` for performance benchmarks.
 
 CTest includes a small, fixed-seed sample of editing and undo/redo scenarios. Run the extended checks and editing benchmarks separately from the build directory.
