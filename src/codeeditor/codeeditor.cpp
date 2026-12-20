@@ -1181,8 +1181,12 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
       else RefreshCompletion(result);
     }
     if (active_) {
-      if (defer_events_) pending_events_.push_back(result);
-      else PublishAction(result);
+      if (defer_events_) {
+        pending_events_.push_back(result);
+        if (suppress_scroll_event_) pending_events_.back().scroll_changed = false;
+      } else {
+        PublishAction(result);
+      }
     }
     return result.handled;
   }
@@ -1707,7 +1711,16 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
   bool RebuildModel() {
     const bool changed = std::exchange(model_dirty_, false);
     if (changed) {
-      core_->buildRenderModel(cached_model_);
+      const bool scroll_corrected = core_->buildRenderModel(cached_model_);
+      if (scroll_corrected && active_ && !suppress_scroll_event_) {
+        // A late height correction must reach scroll listeners outside layout and paint.
+        const auto view = core_->getViewState();
+        auto& correction = pending_events_.emplace_back();
+        correction.scroll_changed = true;
+        correction.scroll_x_after = view.scroll_x;
+        correction.scroll_y_after = view.scroll_y;
+        if (geometry_change_handler_) geometry_change_handler_();
+      }
       const auto visible = core_->getVisibleLineRange();
       if (visible.start != last_visible_range_.start || visible.end != last_visible_range_.end) {
         last_visible_range_ = visible;

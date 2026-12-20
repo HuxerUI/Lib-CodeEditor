@@ -386,7 +386,7 @@ namespace huxerui::codeeditor {
     float inlay_hint_margin{0};
     /// Fold arrow display mode (AUTO=show when fold regions exist, ALWAYS=always reserve, HIDDEN=always hide)
     FoldArrowMode fold_arrow_mode{FoldArrowMode::AUTO};
-    /// Whether fold regions exist (auto-updated by EditorCore in setFoldRegions, used in AUTO mode)
+    /// Whether the document has fold regions, used in AUTO mode
     bool has_fold_regions{false};
     /// Whether gutter stays fixed during horizontal scroll
     bool gutter_sticky{true};

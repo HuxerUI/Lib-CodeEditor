@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <iterator>
+#include <type_traits>
 
 namespace huxerui::codeeditor {
 namespace detail {
@@ -86,17 +87,27 @@ DecorationUpdate<Data> Merge(const std::vector<DecorationResult>& results, Decor
   return merged;
 }
 
-template <class T, class Read, class Clear, class Write>
+template <class T, class Read, class Replace, class Write>
 void ApplyLines(const std::vector<DecorationResult>& results, DecorationUpdate<LineDecorations<T>> DecorationResult::*member,
                 DecorationResult& base, DecorationResult& published, std::size_t count, IntRange visible,
-                Read read, Clear clear, Write write) {
+                Read read, Replace replace, Write write) {
   auto update = Merge(results, member);
   auto& previous = published.*member;
   auto& baseline = (base.*member).values;
   auto& values = update.values;
   std::erase_if(values, [count](const auto& entry) { return entry.first >= count; });
 
-  if (update.mode == ApplyMode::ReplaceAll && previous.mode != ApplyMode::ReplaceAll) clear();
+  if (update.mode == ApplyMode::ReplaceAll) {
+    // Height-changing decorations consume the snapshot in one action, with no intermediate scroll event.
+    if constexpr (std::is_invocable_v<Replace, LineDecorations<T>&&>) {
+      replace(std::move(values));
+      return;
+    } else if (previous.mode != ApplyMode::ReplaceAll) {
+      replace();
+    } else {
+      for (const auto& [line, items] : previous.values) values.try_emplace(line);
+    }
+  }
 
   // An empty replacement removes the previous snapshot's entries as well.
   if (update.mode == ApplyMode::ReplaceRange && !visible.isEmpty()) {
@@ -104,9 +115,6 @@ void ApplyLines(const std::vector<DecorationResult>& results, DecorationUpdate<L
          line < count && InRange(visible, line); ++line) {
       values.try_emplace(line);
     }
-  }
-  if (update.mode == ApplyMode::ReplaceAll && previous.mode == ApplyMode::ReplaceAll) {
-    for (const auto& [line, items] : previous.values) values.try_emplace(line);
   }
 
   std::vector<std::pair<std::size_t, std::vector<T>>> entries;
@@ -223,13 +231,13 @@ void DecorationBatch::Apply(EditorCore& core, const CoreDocument& document, cons
     case DecorationType::PhantomText:
       ApplyLines(results_, &DecorationResult::phantom_texts, base_, published_, count, visible_,
                  [&](std::size_t line) -> const auto& { return decorations.getLinePhantomTexts(line); },
-                 [&] { dispatch(core.clearPhantomTexts()); },
+                 [&](auto values) { dispatch(core.replaceAllPhantomTexts(std::move(values))); },
                  [&](auto entries) { dispatch(core.setBatchLinePhantomTexts(std::move(entries))); });
       break;
     case DecorationType::CodeLens:
       ApplyLines(results_, &DecorationResult::code_lens_items, base_, published_, count, visible_,
                  [&](std::size_t line) -> const auto& { return decorations.getLineCodeLens(line); },
-                 [&] { dispatch(core.clearCodeLens()); },
+                 [&](auto values) { dispatch(core.replaceAllCodeLens(std::move(values))); },
                  [&](auto entries) { dispatch(core.setBatchLineCodeLens(std::move(entries))); });
       break;
     case DecorationType::Link:

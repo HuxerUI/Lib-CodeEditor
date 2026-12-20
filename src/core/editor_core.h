@@ -16,6 +16,7 @@
 #include "core/linked_editing.h"
 #include "core/search.h"
 #include <atomic>
+#include <map>
 
 namespace huxerui::codeeditor {
 
@@ -178,9 +179,9 @@ namespace huxerui::codeeditor {
 
 #pragma region[Rendering & Input]
 
-    /// Build editor render model
-    /// @param model Input EditorRenderModel
-    void buildRenderModel(EditorRenderModel& model);
+    /// Build the render model for the current viewport.
+    /// @return True only if layout corrected an out-of-bounds scroll position during this call.
+    bool buildRenderModel(EditorRenderModel& model);
 
     /// Get current editor state, including scale, scroll, and more
     ViewState getViewState() const;
@@ -552,15 +553,6 @@ namespace huxerui::codeeditor {
     /// @param entries Array of line->hint list pairs
     EditorActionResult setBatchLineInlayHints(Vector<std::pair<size_t, Vector<InlayHint>>>&& entries);
 
-    /// Set phantom texts for given line (replace whole line, already sorted by column ascending)
-    /// @param line Line number
-    /// @param phantoms Phantom text list
-    EditorActionResult setLinePhantomTexts(size_t line, Vector<PhantomText>&& phantoms);
-
-    /// Batch set phantom texts for multiple lines (loop setLinePhantomTexts + mark dirty once)
-    /// @param entries Array of line->phantom list pairs
-    EditorActionResult setBatchLinePhantomTexts(Vector<std::pair<size_t, Vector<PhantomText>>>&& entries);
-
     /// Set gutter icons for given line (replace whole line)
     /// @param line Line number
     /// @param icons Icon list
@@ -574,16 +566,34 @@ namespace huxerui::codeeditor {
     /// @param count Max icon count (0=no reserved space, default 0)
     EditorActionResult setMaxGutterIcons(uint32_t count);
 
-    /// Set CodeLens items for given line (replace whole line)
+    /// Replace all phantom text on one line.
+    /// @param line Line number
+    /// @param phantoms Phantom text items sorted by ascending column.
+    EditorActionResult setLinePhantomTexts(size_t line, Vector<PhantomText>&& phantoms);
+
+    /// Replace phantom text on the supplied lines only.
+    /// @param entries Each pair supplies a line number and its replacement list. An empty list clears that line.
+    EditorActionResult setBatchLinePhantomTexts(Vector<std::pair<size_t, Vector<PhantomText>>>&& entries);
+
+    /// Apply the full phantom text snapshot in one action. Omitted lines lose their phantom text.
+    EditorActionResult replaceAllPhantomTexts(std::map<size_t, Vector<PhantomText>>&& entries);
+
+    /// Clear phantom text and its continuation rows throughout the document.
+    EditorActionResult clearPhantomTexts();
+
+    /// Replace all CodeLens items on one line.
     /// @param line Line number
     /// @param items CodeLens item list
     EditorActionResult setLineCodeLens(size_t line, Vector<CodeLensItem>&& items);
 
-    /// Batch set CodeLens items for multiple lines
-    /// @param entries Array of line->items pairs
+    /// Replace CodeLens items on the supplied lines only.
+    /// @param entries Each pair supplies a line number and its replacement list. An empty list clears that line.
     EditorActionResult setBatchLineCodeLens(Vector<std::pair<size_t, Vector<CodeLensItem>>>&& entries);
 
-    /// Clear all CodeLens items
+    /// Apply the full CodeLens snapshot in one action. Omitted lines lose their CodeLens items.
+    EditorActionResult replaceAllCodeLens(std::map<size_t, Vector<CodeLensItem>>&& entries);
+
+    /// Clear CodeLens items and their extra rows throughout the document.
     EditorActionResult clearCodeLens();
 
     /// Set link ranges for a given line (replace whole line)
@@ -665,16 +675,13 @@ namespace huxerui::codeeditor {
     /// Clear all inlay hints (affects layout, mark dirty)
     EditorActionResult clearInlayHints();
 
-    /// Clear all phantom texts (affects layout, mark dirty)
-    EditorActionResult clearPhantomTexts();
-
     /// Clear all gutter icons (mark dirty)
     EditorActionResult clearGutterIcons();
 
     /// Clear all code structure guides (indent lines, bracket pair lines, control flow arrows, separators)
     EditorActionResult clearGuides();
 
-    /// Clear all decoration data (highlights, inlay hints, phantom texts, icons, guide lines)
+    /// Clear all decorations, including fold regions, while keeping the active diff presentation.
     EditorActionResult clearAllDecorations();
 
     /// Set bracket pair list (override default (){}[])
@@ -783,13 +790,18 @@ namespace huxerui::codeeditor {
 
 #pragma region[Setup & View State Internals]
 
-    /// Mark all logical lines as layout dirty
-    void markAllLinesDirty(bool reset_heights = false);
+    /// Preserve the reading position when gutter changes affect the available text width.
+    void applyGutterMetrics(const LayoutMetrics& metrics);
+
+    /// Clamp the editor scroll position and synchronize it with the layout.
     void normalizeScrollState();
 
 #pragma endregion
 
 #pragma region[Rendering & Input Internals]
+
+    /// Compose one pass. The caller handles any scroll correction after measuring visible lines.
+    void composeRenderModel(EditorRenderModel& model);
 
     /// Presentation-state helpers for clickable decoration hot targets.
     void clearHoverHitTarget();
@@ -879,19 +891,31 @@ namespace huxerui::codeeditor {
 
 #pragma region[Navigation & Decorations Internals]
 
+    /// Apply all row changes in one action. The callback returns true to restore the viewport
+    /// and request a redraw, or false when the decorations are unchanged.
+    EditorActionResult applyDecorationLayoutChange(auto&& update);
+
+    /// Update one line and report whether it changed. The caller restores the viewport.
+    bool setLinePhantomTextsInternal(size_t line, Vector<PhantomText>&& items);
+
+    /// Update one line and report whether it changed. All commands on the line share one row.
     bool setLineCodeLensInternal(size_t line, Vector<CodeLensItem>&& items);
+
     bool foldAtInternal(size_t line);
     bool unfoldAtInternal(size_t line);
     bool toggleFoldAtInternal(size_t line);
     void foldAllInternal();
     void unfoldAllInternal();
-    /// Sync fold visibility state in Decorations to TextLayout's LineHeightTree.
-    void syncFoldState();
+
+    /// Pass the old hidden intervals when an update can reveal lines. Folding alone needs none.
+    void syncFoldState(const Vector<CollapsedFoldInterval>& previously_hidden = {});
 
     /// Edits can open a fold at its header. Navigation only reveals hidden lines.
     bool unfoldRange(const TextRange& range, bool include_headers);
+
     /// Place cursor by screen coordinates
     void placeCursorAt(const PointF& screen_point);
+
     /// Select word at screen coordinates
     void selectWordAt(const PointF& screen_point);
 

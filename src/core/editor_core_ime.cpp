@@ -1596,6 +1596,7 @@ namespace huxerui::codeeditor {
     }
     transaction.history_changes = std::move(normalized_changes);
 
+    // The edit batch already updates folds and line heights. Composition styling is applied at render time.
     result = applyEditBatch(transaction.document_edits);
 
     if (transaction.update_composition) {
@@ -1630,12 +1631,6 @@ namespace huxerui::codeeditor {
 
     if (!transaction.history_changes.empty()) {
       recordHistory(transaction.history_changes, transaction.caret_before, transaction.caret_after);
-      syncFoldState();
-    } else if (!transaction.document_edits.empty() || transaction.update_composition) {
-      syncFoldState();
-    }
-    if (!transaction.document_edits.empty() || transaction.update_composition) {
-      markAllLinesDirty(true);
     }
 
     if (transaction.break_history_merge) {

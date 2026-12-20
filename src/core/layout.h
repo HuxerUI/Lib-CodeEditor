@@ -209,6 +209,12 @@ namespace huxerui::codeeditor {
 
     LayoutMetrics& getLayoutMetrics();
 
+    /// Invalidate wrapped geometry if the new gutter changes the available text width.
+    void setGutterMetrics(const LayoutMetrics& metrics);
+
+    /// Refresh derived gutter columns after a change to line count or fold regions.
+    void syncGutter();
+
     // --- Layout & render ---
 
     /// Ensure logical line `index` is laid out in the hot-line LRU cache and return a stable reference to it.
@@ -242,11 +248,24 @@ namespace huxerui::codeeditor {
 
     double getMaxLineWidth();
 
+    ScrollBounds getScrollBounds();
+
     void clampScroll(double& scroll_x, double& scroll_y);
 
     void normalizeViewState(ViewState& view_state);
 
-    ScrollBounds getScrollBounds();
+    // A passive update restores this position once, without constraining subsequent user scrolling.
+    struct ViewportAnchor {
+      size_t line{0};
+      double offset{0};
+      size_t chunk_cols{0};
+    };
+
+    /// Record the top logical line and the viewport's offset into it before a layout change.
+    ViewportAnchor captureViewportAnchor() const;
+
+    /// Restore the anchor using the new line heights and clamp both scroll axes.
+    void restoreViewportAnchor(ViewState& view_state, const ViewportAnchor& anchor);
 
     /// Get exact start y of a logical line in document coordinates via LineHeightTree in O(log K).
     double getLineStartY(size_t line) const;
@@ -262,20 +281,33 @@ namespace huxerui::codeeditor {
 
     // --- Cache & edit synchronization ---
 
-    /// Invalidate cached layout for a single logical line and optionally refresh its default height estimate.
-    void invalidateLine(size_t line, bool refresh_height = false);
+    /// Drop a line's cached geometry and retain its height until the next measurement.
+    void invalidateLine(size_t line);
 
-    /// Clear all cached line layouts and optionally reset the height tree from fold/CodeLens/Diff metadata.
-    void invalidateAllLines(bool reset_heights = false);
+    /// Drop cached line geometry and reset the maximum width while keeping the current row counts.
+    void invalidateAllLines();
+
+    /// Discard measured heights too, rebuilding estimates from the current document and presentation.
+    void resetLayout();
+
+    /// Replace one decoration's contribution to a line's height, in visual rows.
+    void adjustDecorationRows(size_t line, uint32_t before, uint32_t after);
+
+    /// Replace phantom continuation rows. The first segment wraps with the document text.
+    void adjustPhantomTextRows(size_t line, const Vector<PhantomText>& before, const Vector<PhantomText>& after);
+
+    /// Remove continuation heights before clearing the document's phantom text.
+    void removePhantomTextRows();
+
+    /// Remove the extra row on each decorated line before clearing the document's CodeLens items.
+    void removeCodeLensRows();
 
     /// Adjust layout cache and height tree for a document edit.
     void adjustForEdit(const TextRange& old_range, const TextPosition& new_end);
 
-    /// Synchronize height tree with current fold hidden intervals and invalidate affected lines.
-    void syncFoldHiddenRanges();
-
-    /// Legacy compatibility alias for invalidating content metrics.
-    void invalidateContentMetrics(size_t from_line = 0);
+    /// Restore the old hidden ranges before applying the current folds. Other visible lines
+    /// retain their measured wrap heights even when their cached geometry has been evicted.
+    void syncFoldHiddenRanges(const Vector<CollapsedFoldInterval>& previously_hidden);
 
     // --- Fold tail projection ---
 
@@ -313,7 +345,23 @@ namespace huxerui::codeeditor {
 
     void clearLayoutCache_();
 
+    /// Derive gutter widths without triggering a separate layout update.
+    void updateGutterMetrics_();
+
+    /// Invalidate wrapped geometry when the viewport or gutter changes the text width.
+    void onTextAreaWidthChanged_();
+
+    /// Recompute known virtual line heights from column counts without measuring text.
+    void refreshVirtualRows_();
+
+    /// Use measured continuation rows when available. Otherwise count the explicit continuation lines.
+    uint32_t phantomRows_(size_t line, const Vector<PhantomText>& items) const;
+
+    /// Rebuild the height tree from a uniform one-row baseline.
     void syncNonDefaultRows_();
+
+    /// Apply folds, diff rows and decoration heights to a fresh tree or a fold update.
+    void applyRowEstimates_(bool preserve_measured);
 
     void recomputeMaxWidthFromCache_();
 
@@ -423,7 +471,11 @@ namespace huxerui::codeeditor {
 
     // Run-length visual-row height tree (exact integer rows -> double Y).
     LineHeightTree m_height_tree_;
-    // Lines known to exceed kLongLineColumnThreshold so syncNonDefaultRows_() stays O(1) on 1M-line docs.
+
+    // A continuation can wrap independently of the text. Its height must outlive the drawing cache.
+    SparseLineTree<uint32_t> m_phantom_rows_;
+
+    // Track known long lines so large documents can refresh virtual heights without a full scan.
     HashSet<size_t> m_known_long_lines_;
 
     // Bounded reference-stable LRU cache of laid-out logical lines.

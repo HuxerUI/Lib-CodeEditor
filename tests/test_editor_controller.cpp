@@ -1874,6 +1874,132 @@ TEST_CASE("Custom bracket matching and automatic closing can be toggled independ
   REQUIRE(editor.GetCursorPosition() == ce::TextPosition{0, 3});
 }
 
+TEST_CASE("ReplaceAll publishes only the net scroll change for a decoration family", "[ui][decoration][scroll]") {
+  struct Provider final : ce::DecorationProvider {
+    std::optional<ce::DecorationReceiver> latest;
+    std::set<ce::DecorationType> GetCapabilities() const override {
+      return {ce::DecorationType::CodeLens, ce::DecorationType::PhantomText, ce::DecorationType::Link};
+    }
+    Task<void> ProvideDecorations(ce::DecorationContext context, ce::DecorationReceiver receiver) override {
+      if (context.visible_line_range.contains(50)) latest = std::move(receiver);
+      co_return;
+    }
+  };
+  const auto provider = std::make_shared<Provider>();
+  const bool lens = GENERATE(true, false);
+  const ce::EditorController editor;
+  std::vector<double> events;
+  const TestApplication app([&] {
+    return ce::CodeEditor(editor, {.document = "abc" + std::string(99, '\n'), .decoration_providers = {provider}})
+        .On<ce::EditorEvents::ScrollChanged>([&](const auto& event) { events.push_back(event.scroll_y); });
+  });
+  UiTest ui(app.app, {.viewport = {360, 180}});
+  ui.Pump();
+  if (lens) REQUIRE(editor.SetLineCodeLens(0, {{0, "run", "Run"}}));
+  else REQUIRE(editor.SetLinePhantomTexts(0, {{0, "a\nb"}}));
+  ui.Pump();
+  REQUIRE(editor.ScrollToLine(50, ce::ScrollBehavior::GOTO_TOP));
+  ui.PumpUntil([&] { return provider->latest.has_value(); });
+  const auto before = editor.GetScrollMetrics();
+  const auto row = editor.GetPositionRect({50, 0});
+  REQUIRE(before);
+  REQUIRE(row);
+  auto publish = [&](const std::string& name, std::initializer_list<size_t> lines) {
+    events.clear();
+    auto update = LinkUpdate(name);
+    if (lens) {
+      update.code_lens_items.mode = ce::ApplyMode::ReplaceAll;
+      for (auto line : lines) update.code_lens_items.values[line].push_back({0, "run", "Run"});
+    } else {
+      update.phantom_texts.mode = ce::ApplyMode::ReplaceAll;
+      for (auto line : lines) update.phantom_texts.values[line].push_back({0, "a\nb"});
+    }
+    REQUIRE(provider->latest->Accept(std::move(update)));
+    ui.PumpUntil([&] { return editor.GetLinkTargetAt({0, 0}) == name; });
+    CHECK(editor.GetPositionRect({50, 0})->y == Catch::Approx(row->y).margin(0.01));
+  };
+  publish("same", {0});
+  CHECK(events.empty());
+  publish("move", {4});
+  CHECK(events.empty());
+  publish("add", {4, 8});
+  REQUIRE(events.size() == 1);
+  CHECK(events.back() == Catch::Approx(before->scroll_y + row->height));
+  publish("empty", {});
+  REQUIRE(events.size() == 1);
+  CHECK(events.back() == Catch::Approx(before->scroll_y - row->height));
+}
+
+TEST_CASE("CodeLens updates preserve visible text and report the adjusted scroll once", "[ui][layout][scroll]") {
+  const ce::EditorController editor;
+  std::vector<double> events;
+  const TestApplication app([&] {
+    return ce::CodeEditor(editor, {.document = std::string(99, '\n')})
+        .On<ce::EditorEvents::ScrollChanged>([&](const auto& event) { events.push_back(event.scroll_y); });
+  });
+  UiTest ui(app.app, {.viewport = {360, 180}});
+  ui.Pump();
+  REQUIRE(editor.ScrollToLine(50, ce::ScrollBehavior::GOTO_TOP));
+  ui.Pump();
+  const auto before = editor.GetScrollMetrics();
+  const auto row = editor.GetPositionRect({50, 0});
+  REQUIRE(before);
+  REQUIRE(row);
+  events.clear();
+  REQUIRE(editor.SetLineCodeLens(5, {{0, "test", "Test"}}));
+  ui.Pump();
+  REQUIRE(events.size() == 1);
+  CHECK(events.front() == Catch::Approx(before->scroll_y + row->height));
+  CHECK(editor.GetPositionRect({50, 0})->y == Catch::Approx(row->y).margin(0.01));
+  REQUIRE(editor.ClearAllDecorations());
+  ui.Pump();
+  ui.Pump();
+  REQUIRE(events.size() == 2);
+  CHECK(events.back() == Catch::Approx(before->scroll_y));
+  CHECK(editor.GetScrollMetrics()->scroll_y == events.back());
+}
+
+TEST_CASE("A late wrap measurement publishes the corrected end position only once", "[ui][layout][scroll]") {
+  const ce::EditorController editor;
+  std::vector<double> events;
+  std::string text;
+  for (int i = 0; i < 20; ++i) text += std::string(400, 'W') + "\n";
+  text += std::string(80, '\n');
+  const TestApplication app([&] {
+    return ce::CodeEditor(editor, {
+        .document = text,
+        .settings = {.fold_arrow_mode = ce::FoldArrowMode::AUTO, .wrap_mode = ce::WrapMode::CHAR_BREAK},
+    })
+        .On<ce::EditorEvents::ScrollChanged>([&](const auto& event) { events.push_back(event.scroll_y); });
+  });
+  UiTest ui(app.app, {.viewport = {260, 180}});
+  ui.Pump();
+  REQUIRE(editor.SetFoldRegions({{60, 70, false}}));
+  for (size_t line = 0; line < 20; ++line) REQUIRE(editor.GetPositionRect({line, 0}));
+  REQUIRE(editor.SetCursorPosition({99, 0}));
+  const double end = editor.GetScrollMetrics()->max_scroll_y;
+  REQUIRE(editor.SetScroll(0, end));
+  ui.Pump();
+  events.clear();
+  REQUIRE(editor.ClearAllDecorations());
+  ui.Pump();
+  for (size_t line = 0; line < 20; ++line) REQUIRE(editor.GetPositionRect({line, 0}));
+  REQUIRE(editor.GetScrollMetrics()->max_scroll_y < end);
+  CHECK(events.empty());
+  REQUIRE(editor.ClearGuides());
+  ui.Pump();
+  ui.Pump();
+  REQUIRE(events.size() == 1);
+  // Force another model rebuild at the corrected limit.
+  REQUIRE(editor.ClearGuides());
+  ui.Pump();
+  ui.Pump();
+  REQUIRE(events.size() == 1);
+  CHECK(events.front() == editor.GetScrollMetrics()->max_scroll_y);
+  CHECK(editor.GetScrollMetrics()->scroll_y == events.front());
+  CHECK_FALSE(editor.GetVisibleLineRange().isEmpty());
+}
+
 TEST_CASE("ScrollToLine aligns a target row and clamps lines past the document end", "[ui][navigation]") {
   const ce::EditorController editor;
   std::string text = "row";

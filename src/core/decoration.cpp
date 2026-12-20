@@ -1114,7 +1114,8 @@ namespace huxerui::codeeditor {
     return false;
   }
 
-  bool Decorations::unfoldRegionsOverlapping(size_t start_line, size_t end_line, bool include_headers) {
+  bool Decorations::unfoldRegionsOverlapping(size_t start_line, size_t end_line, bool include_headers,
+                                              Vector<CollapsedFoldInterval>* previously_hidden) {
     if (m_fold_regions_.empty() || m_collapsed_intervals_.empty()) {
       return false;
     }
@@ -1136,6 +1137,8 @@ namespace huxerui::codeeditor {
       }
     }
     if (unfolded) {
+      // Ordinary edits check for enclosing folds too. Transfer intervals only when a fold actually opens.
+      if (previously_hidden) *previously_hidden = std::move(m_collapsed_intervals_);
       rebuildFoldIndices_();
     }
     return unfolded;

@@ -180,13 +180,10 @@ namespace huxerui::codeeditor {
     m_search_match_indices_by_line_.clear();
     clearPendingSearchResult();
     m_diff_state_.clear();
-    m_text_layout_->setDiffPresentation(nullptr);
     publishSearchState(m_search_state_);
 
     m_document_ = document;
     m_text_layout_->loadDocument(document);
-    m_text_layout_->getLayoutMetrics().has_fold_regions = !m_document_->getDecorations().getFoldRegions().empty();
-    syncFoldState();
     m_caret_ = {};
     setCursorPositionInternal({});
     m_view_state_.scroll_x = 0.0f;
@@ -208,9 +205,6 @@ namespace huxerui::codeeditor {
     m_text_layout_->setViewport(viewport);
     if (viewport_changed) {
       m_interaction_->onViewportChanged();
-    }
-    if (width_changed) {
-      markAllLinesDirty();
     }
     normalizeScrollState();
     LOGD("EditorCore::setViewport, viewport = %s", m_viewport_.dump().c_str());
@@ -247,7 +241,7 @@ namespace huxerui::codeeditor {
 
     const bool use_wrap_scale_anchor =
         scale_anchor.active && m_settings_.wrap_mode != WrapMode::NONE && m_document_ != nullptr;
-    markAllLinesDirty(!use_wrap_scale_anchor);
+    if (!use_wrap_scale_anchor) m_text_layout_->resetLayout();
 
     if (scale_anchor.active) {
       CursorRect anchor_rect = getPositionScreenRect(scale_anchor.anchor_position);
@@ -293,7 +287,6 @@ namespace huxerui::codeeditor {
     const ActionSnapshot before = captureActionSnapshot();
     m_settings_.wrap_mode = mode;
     m_text_layout_->setWrapMode(mode);
-    markAllLinesDirty();
     normalizeScrollState();
     return finishAction(before, EditorActionSource::SETUP, true, {}, true);
   }
@@ -319,9 +312,9 @@ namespace huxerui::codeeditor {
     if (m_text_layout_->getLayoutMetrics().fold_arrow_mode == mode) {
       return finishAction(before, EditorActionSource::SETUP, true);
     }
-    m_text_layout_->getLayoutMetrics().fold_arrow_mode = mode;
-    markAllLinesDirty();
-    normalizeScrollState();
+    auto metrics = m_text_layout_->getLayoutMetrics();
+    metrics.fold_arrow_mode = mode;
+    applyGutterMetrics(metrics);
     return finishAction(before, EditorActionSource::SETUP, true, {}, true);
   }
 
@@ -334,7 +327,7 @@ namespace huxerui::codeeditor {
     params.line_spacing_add = add;
     params.line_spacing_mult = mult;
     // After line height changes, all lines must be relaid out
-    markAllLinesDirty();
+    m_text_layout_->invalidateAllLines();
     normalizeScrollState();
     return finishAction(before, EditorActionSource::SETUP, true, {}, true);
   }
@@ -342,14 +335,13 @@ namespace huxerui::codeeditor {
   EditorActionResult EditorCore::setContentStartPadding(float padding) {
     const ActionSnapshot before = captureActionSnapshot();
     padding = std::max(0.0f, padding);
-    auto& params = m_text_layout_->getLayoutMetrics();
+    auto params = m_text_layout_->getLayoutMetrics();
     if (params.content_start_padding == padding) {
       return finishAction(before, EditorActionSource::SETUP, true);
     }
     params.content_start_padding = padding;
     m_settings_.content_start_padding = padding;
-    markAllLinesDirty();
-    normalizeScrollState();
+    applyGutterMetrics(params);
     return finishAction(before, EditorActionSource::SETUP, true, {}, true);
   }
 
@@ -409,7 +401,6 @@ namespace huxerui::codeeditor {
     }
     m_settings_.gutter_sticky = sticky;
     m_text_layout_->getLayoutMetrics().gutter_sticky = sticky;
-    markAllLinesDirty();
     normalizeScrollState();
     return finishAction(before, EditorActionSource::SETUP, true, {}, true);
   }
@@ -420,9 +411,9 @@ namespace huxerui::codeeditor {
       return finishAction(before, EditorActionSource::SETUP, true);
     }
     m_settings_.gutter_visible = visible;
-    m_text_layout_->getLayoutMetrics().gutter_visible = visible;
-    markAllLinesDirty();
-    normalizeScrollState();
+    auto metrics = m_text_layout_->getLayoutMetrics();
+    metrics.gutter_visible = visible;
+    applyGutterMetrics(metrics);
     return finishAction(before, EditorActionSource::SETUP, true, {}, true);
   }
 
@@ -430,10 +421,24 @@ namespace huxerui::codeeditor {
 
 #pragma region[Rendering & Input]
 
-  void EditorCore::buildRenderModel(EditorRenderModel& model) {
-    model.clearForReuse();
-    drainPendingSearchResult();
+  bool EditorCore::buildRenderModel(EditorRenderModel& model) {
     PERF_TIMER("buildRenderModel");
+    drainPendingSearchResult();
+    model.clearForReuse();
+    composeRenderModel(model);
+    // Lazy measurements can shrink the document, including queries made between frames.
+    // Recompose once only if the authoritative scroll position is now past the end.
+    if (m_settings_.wrap_mode != WrapMode::NONE && m_view_state_.scroll_y > 0
+        && m_view_state_.scroll_y > m_text_layout_->getScrollBounds().max_scroll_y && isValidViewportSize(m_viewport_)) {
+      normalizeScrollState();
+      model.clearForReuse();
+      composeRenderModel(model);
+      return true;
+    }
+    return false;
+  }
+
+  void EditorCore::composeRenderModel(EditorRenderModel& model) {
     PERF_BEGIN(compose);
     m_visible_line_range_ = {};
     VisibleLineInfo visible_line_info = m_text_layout_->layoutVisibleLines(model);
@@ -1666,8 +1671,7 @@ namespace huxerui::codeeditor {
     const DiffResult diff = computeDocumentDiff(original_text, *m_document_, options.compare);
     const Vector<U8String> original_lines = splitDiffLinesUtf8(original_text);
     m_diff_state_ = buildUnifiedDiffPresentation(diff, original_lines, m_document_->getLineCount(), options);
-    m_text_layout_->setDiffPresentation(m_diff_state_.empty() ? nullptr : &m_diff_state_);
-    markAllLinesDirty(true);
+    m_text_layout_->setDiffPresentation(getDiffPresentation());
     normalizeScrollState();
     return finishAction(before, EditorActionSource::DECORATION, true, {}, true, true);
   }
@@ -1678,8 +1682,7 @@ namespace huxerui::codeeditor {
       return finishAction(before, EditorActionSource::DECORATION, false);
     }
     m_diff_state_ = std::move(presentation);
-    m_text_layout_->setDiffPresentation(m_diff_state_.empty() ? nullptr : &m_diff_state_);
-    markAllLinesDirty(true);
+    m_text_layout_->setDiffPresentation(getDiffPresentation());
     normalizeScrollState();
     return finishAction(before, EditorActionSource::DECORATION, true, {}, true, true);
   }
@@ -1687,10 +1690,9 @@ namespace huxerui::codeeditor {
   EditorActionResult EditorCore::clearDiff() {
     const ActionSnapshot before = captureActionSnapshot();
     const bool had_diff = !m_diff_state_.empty();
-    m_diff_state_.clear();
-    m_text_layout_->setDiffPresentation(nullptr);
     if (had_diff) {
-      markAllLinesDirty(true);
+      m_diff_state_.clear();
+      m_text_layout_->setDiffPresentation(nullptr);
       normalizeScrollState();
     }
     return finishAction(before, EditorActionSource::DECORATION, true, {}, had_diff, had_diff);
@@ -1822,7 +1824,7 @@ namespace huxerui::codeeditor {
   EditorActionResult EditorCore::registerTextStyle(uint32_t style_id, CoreTextStyle&& style) {
     const ActionSnapshot before = captureActionSnapshot();
     m_text_styles_.registerTextStyle(style_id, std::move(style));
-    markAllLinesDirty();
+    m_text_layout_->invalidateAllLines();
     return finishAction(before, EditorActionSource::DECORATION, true, {}, true, true);
   }
 
@@ -1832,7 +1834,7 @@ namespace huxerui::codeeditor {
     for (auto& [style_id, style] : entries) {
       m_text_styles_.registerTextStyle(style_id, std::move(style));
     }
-    markAllLinesDirty();
+    m_text_layout_->invalidateAllLines();
     return finishAction(before, EditorActionSource::DECORATION, true, {}, true, true);
   }
 
@@ -1844,11 +1846,7 @@ namespace huxerui::codeeditor {
       return finishAction(before, EditorActionSource::DECORATION, true);
     }
     decorations.setLineSpans(line, layer, std::move(spans));
-    if (hasComposition()) {
-      markAllLinesDirty();
-      return finishAction(before, EditorActionSource::DECORATION, true, {}, true, true);
-    }
-    m_text_layout_->invalidateLine(line, false);
+    m_text_layout_->invalidateLine(line);
     return finishAction(before, EditorActionSource::DECORATION, true, {}, true, true);
   }
 
@@ -1863,67 +1861,35 @@ namespace huxerui::codeeditor {
         continue;
       }
       decorations.setLineSpans(line, layer, std::move(spans));
-      m_text_layout_->invalidateLine(line, false);
+      m_text_layout_->invalidateLine(line);
       any_changed = true;
     }
     if (!any_changed) {
       return finishAction(before, EditorActionSource::DECORATION, true);
-    }
-    if (hasComposition()) {
-      markAllLinesDirty();
-      return finishAction(before, EditorActionSource::DECORATION, true, {}, true, true);
     }
     return finishAction(before, EditorActionSource::DECORATION, true, {}, true, true);
   }
 
   EditorActionResult EditorCore::setLineInlayHints(size_t line, Vector<InlayHint>&& hints) {
     const ActionSnapshot before = captureActionSnapshot();
-    m_document_->getDecorations().setLineInlayHints(line, std::move(hints));
-    if (hasComposition()) {
-      markAllLinesDirty();
-      return finishAction(before, EditorActionSource::DECORATION, true, {}, true, true);
-    }
-    m_text_layout_->invalidateLine(line, false);
+    auto& decorations = m_document_->getDecorations();
+    if (decorations.getLineInlayHints(line) == hints) return finishAction(before, EditorActionSource::DECORATION, true);
+    decorations.setLineInlayHints(line, std::move(hints));
+    m_text_layout_->invalidateLine(line);
     return finishAction(before, EditorActionSource::DECORATION, true, {}, true, true);
   }
 
   EditorActionResult EditorCore::setBatchLineInlayHints(Vector<std::pair<size_t, Vector<InlayHint>>>&& entries) {
     const ActionSnapshot before = captureActionSnapshot();
-    if (entries.empty()) return finishAction(before, EditorActionSource::DECORATION, true);
+    auto& decorations = m_document_->getDecorations();
+    bool changed = false;
     for (auto& [line, hints] : entries) {
-      m_document_->getDecorations().setLineInlayHints(line, std::move(hints));
-      m_text_layout_->invalidateLine(line, false);
+      if (decorations.getLineInlayHints(line) == hints) continue;
+      decorations.setLineInlayHints(line, std::move(hints));
+      m_text_layout_->invalidateLine(line);
+      changed = true;
     }
-    if (hasComposition()) {
-      markAllLinesDirty();
-      return finishAction(before, EditorActionSource::DECORATION, true, {}, true, true);
-    }
-    return finishAction(before, EditorActionSource::DECORATION, true, {}, true, true);
-  }
-
-  EditorActionResult EditorCore::setLinePhantomTexts(size_t line, Vector<PhantomText>&& phantoms) {
-    const ActionSnapshot before = captureActionSnapshot();
-    m_document_->getDecorations().setLinePhantomTexts(line, std::move(phantoms));
-    if (hasComposition()) {
-      markAllLinesDirty();
-      return finishAction(before, EditorActionSource::DECORATION, true, {}, true, true);
-    }
-    m_text_layout_->invalidateLine(line, true);
-    return finishAction(before, EditorActionSource::DECORATION, true, {}, true, true);
-  }
-
-  EditorActionResult EditorCore::setBatchLinePhantomTexts(Vector<std::pair<size_t, Vector<PhantomText>>>&& entries) {
-    const ActionSnapshot before = captureActionSnapshot();
-    if (entries.empty()) return finishAction(before, EditorActionSource::DECORATION, true);
-    for (auto& [line, phantoms] : entries) {
-      m_document_->getDecorations().setLinePhantomTexts(line, std::move(phantoms));
-      m_text_layout_->invalidateLine(line, true);
-    }
-    if (hasComposition()) {
-      markAllLinesDirty();
-      return finishAction(before, EditorActionSource::DECORATION, true, {}, true, true);
-    }
-    return finishAction(before, EditorActionSource::DECORATION, true, {}, true, true);
+    return finishAction(before, EditorActionSource::DECORATION, true, {}, changed, changed);
   }
 
   EditorActionResult EditorCore::setLineGutterIcons(size_t line, Vector<GutterIcon>&& icons) {
@@ -1945,43 +1911,95 @@ namespace huxerui::codeeditor {
     const ActionSnapshot before = captureActionSnapshot();
     if (m_text_layout_->getLayoutMetrics().max_gutter_icons == count)
       return finishAction(before, EditorActionSource::DECORATION, true);
-    m_text_layout_->getLayoutMetrics().max_gutter_icons = count;
-    markAllLinesDirty();
-    normalizeScrollState();
+    auto metrics = m_text_layout_->getLayoutMetrics();
+    metrics.max_gutter_icons = count;
+    applyGutterMetrics(metrics);
     return finishAction(before, EditorActionSource::DECORATION, true, {}, true, true);
+  }
+
+  EditorActionResult EditorCore::applyDecorationLayoutChange(auto&& update) {
+    const ActionSnapshot before = captureActionSnapshot();
+    // Removals and additions can cancel out. Restore the viewport only after both have finished.
+    const auto anchor = m_text_layout_->captureViewportAnchor();
+    const bool changed = update();
+    if (changed) m_text_layout_->restoreViewportAnchor(m_view_state_, anchor);
+    return finishAction(before, EditorActionSource::DECORATION, true, {}, changed, changed);
+  }
+
+  EditorActionResult EditorCore::setLinePhantomTexts(size_t line, Vector<PhantomText>&& phantoms) {
+    return applyDecorationLayoutChange([&] { return setLinePhantomTextsInternal(line, std::move(phantoms)); });
+  }
+
+  EditorActionResult EditorCore::setBatchLinePhantomTexts(Vector<std::pair<size_t, Vector<PhantomText>>>&& entries) {
+    return applyDecorationLayoutChange([&] {
+      bool changed = false;
+      for (auto& [line, items] : entries) {
+        if (setLinePhantomTextsInternal(line, std::move(items))) changed = true;
+      }
+      return changed;
+    });
+  }
+
+  EditorActionResult EditorCore::replaceAllPhantomTexts(std::map<size_t, Vector<PhantomText>>&& entries) {
+    return applyDecorationLayoutChange([&] {
+      return m_document_->getDecorations().replacePhantomTexts(
+          std::move(entries), [&](size_t line, const auto& before, const auto& after) {
+            m_text_layout_->adjustPhantomTextRows(line, before, after);
+            m_text_layout_->invalidateLine(line);
+          });
+    });
+  }
+
+  EditorActionResult EditorCore::clearPhantomTexts() {
+    return applyDecorationLayoutChange([&] {
+      auto& decorations = m_document_->getDecorations();
+      if (!decorations.hasPhantomTexts()) return false;
+      m_text_layout_->removePhantomTextRows();
+      decorations.clearPhantomTexts();
+      m_text_layout_->invalidateAllLines();
+      return true;
+    });
   }
 
   EditorActionResult EditorCore::setLineCodeLens(size_t line, Vector<CodeLensItem>&& items) {
-    const ActionSnapshot before = captureActionSnapshot();
-    const bool changed = setLineCodeLensInternal(line, std::move(items));
-    return finishAction(before, EditorActionSource::DECORATION, true, {}, changed, changed);
+    return applyDecorationLayoutChange([&] { return setLineCodeLensInternal(line, std::move(items)); });
   }
 
   EditorActionResult EditorCore::setBatchLineCodeLens(Vector<std::pair<size_t, Vector<CodeLensItem>>>&& entries) {
-    const ActionSnapshot before = captureActionSnapshot();
-    bool changed = false;
-    for (auto& [line, items] : entries) {
-      if (setLineCodeLensInternal(line, std::move(items))) changed = true;
-    }
-    return finishAction(before, EditorActionSource::DECORATION, true, {}, changed, changed);
+    return applyDecorationLayoutChange([&] {
+      bool changed = false;
+      for (auto& [line, items] : entries) {
+        if (setLineCodeLensInternal(line, std::move(items))) changed = true;
+      }
+      return changed;
+    });
+  }
+
+  EditorActionResult EditorCore::replaceAllCodeLens(std::map<size_t, Vector<CodeLensItem>>&& entries) {
+    return applyDecorationLayoutChange([&] {
+      return m_document_->getDecorations().replaceCodeLens(
+          std::move(entries), [&](size_t line, const auto& before, const auto& after) {
+            m_text_layout_->adjustDecorationRows(line, !before.empty(), !after.empty());
+            m_text_layout_->invalidateLine(line);
+          });
+    });
   }
 
   EditorActionResult EditorCore::clearCodeLens() {
-    const ActionSnapshot before = captureActionSnapshot();
-    m_document_->getDecorations().clearCodeLens();
-    markAllLinesDirty(true);
-    normalizeScrollState();
-    return finishAction(before, EditorActionSource::DECORATION, true, {}, true, true);
+    return applyDecorationLayoutChange([&] {
+      auto& decorations = m_document_->getDecorations();
+      if (!decorations.hasCodeLens()) return false;
+      m_text_layout_->removeCodeLensRows();
+      decorations.clearCodeLens();
+      m_text_layout_->invalidateAllLines();
+      return true;
+    });
   }
 
   EditorActionResult EditorCore::setLineLinks(size_t line, Vector<LinkSpan>&& links) {
     const ActionSnapshot before = captureActionSnapshot();
     m_document_->getDecorations().setLineLinks(line, std::move(links));
-    if (hasComposition()) {
-      markAllLinesDirty();
-      return finishAction(before, EditorActionSource::DECORATION, true, {}, true, true);
-    }
-    m_text_layout_->invalidateLine(line, false);
+    m_text_layout_->invalidateLine(line);
     return finishAction(before, EditorActionSource::DECORATION, true, {}, true, true);
   }
 
@@ -1990,11 +2008,7 @@ namespace huxerui::codeeditor {
     if (entries.empty()) return finishAction(before, EditorActionSource::DECORATION, true);
     for (auto& [line, links] : entries) {
       m_document_->getDecorations().setLineLinks(line, std::move(links));
-      m_text_layout_->invalidateLine(line, false);
-    }
-    if (hasComposition()) {
-      markAllLinesDirty();
-      return finishAction(before, EditorActionSource::DECORATION, true, {}, true, true);
+      m_text_layout_->invalidateLine(line);
     }
     return finishAction(before, EditorActionSource::DECORATION, true, {}, true, true);
   }
@@ -2002,7 +2016,7 @@ namespace huxerui::codeeditor {
   EditorActionResult EditorCore::clearLinks() {
     const ActionSnapshot before = captureActionSnapshot();
     m_document_->getDecorations().clearLinks();
-    markAllLinesDirty();
+    m_text_layout_->invalidateAllLines();
     normalizeScrollState();
     return finishAction(before, EditorActionSource::DECORATION, true, {}, true, true);
   }
@@ -2081,22 +2095,17 @@ namespace huxerui::codeeditor {
 
   EditorActionResult EditorCore::setFoldRegions(Vector<FoldRegion>&& regions) {
     const ActionSnapshot before = captureActionSnapshot();
-    const bool had_fold_regions = m_text_layout_->getLayoutMetrics().has_fold_regions;
-    const FoldRegionsChange change = m_document_->getDecorations().setFoldRegions(std::move(regions));
-    const bool now_has_fold_regions = !m_document_->getDecorations().getFoldRegions().empty();
-    m_text_layout_->getLayoutMetrics().has_fold_regions = now_has_fold_regions;
-    const bool fold_gutter_changed = (had_fold_regions != now_has_fold_regions);
-    // Only resync hidden fold rows when collapsed intervals actually changed, and only relayout
-    // all lines when fold gutter visibility toggled; avoids resetting wrapped scroll on no-op refreshes.
-    if (!change.regions_changed && !fold_gutter_changed) {
-      return finishAction(before, EditorActionSource::FOLDING, true);
-    }
+    auto& decorations = m_document_->getDecorations();
+    const auto hidden = decorations.getCollapsedIntervals();
+    const FoldRegionsChange change = decorations.setFoldRegions(std::move(regions));
+    if (!change.regions_changed) return finishAction(before, EditorActionSource::FOLDING, true);
+    const auto anchor = m_text_layout_->captureViewportAnchor();
     if (change.collapsed_changed) {
-      syncFoldState();
-    } else if (fold_gutter_changed) {
-      markAllLinesDirty(m_settings_.wrap_mode != WrapMode::NONE);
-      normalizeScrollState();
+      m_text_layout_->syncFoldHiddenRanges(hidden);
+    } else {
+      m_text_layout_->syncGutter();
     }
+    m_text_layout_->restoreViewportAnchor(m_view_state_, anchor);
     return finishAction(before, EditorActionSource::FOLDING, true, {}, true, true);
   }
 
@@ -2137,29 +2146,21 @@ namespace huxerui::codeeditor {
   EditorActionResult EditorCore::clearHighlights(SpanLayer layer) {
     const ActionSnapshot before = captureActionSnapshot();
     m_document_->getDecorations().clearHighlights(layer);
-    markAllLinesDirty();
+    m_text_layout_->invalidateAllLines();
     return finishAction(before, EditorActionSource::DECORATION, true, {}, true, true);
   }
 
   EditorActionResult EditorCore::clearHighlights() {
     const ActionSnapshot before = captureActionSnapshot();
     m_document_->getDecorations().clearHighlights();
-    markAllLinesDirty();
+    m_text_layout_->invalidateAllLines();
     return finishAction(before, EditorActionSource::DECORATION, true, {}, true, true);
   }
 
   EditorActionResult EditorCore::clearInlayHints() {
     const ActionSnapshot before = captureActionSnapshot();
     m_document_->getDecorations().clearInlayHints();
-    markAllLinesDirty();
-    normalizeScrollState();
-    return finishAction(before, EditorActionSource::DECORATION, true, {}, true, true);
-  }
-
-  EditorActionResult EditorCore::clearPhantomTexts() {
-    const ActionSnapshot before = captureActionSnapshot();
-    m_document_->getDecorations().clearPhantomTexts();
-    markAllLinesDirty();
+    m_text_layout_->invalidateAllLines();
     normalizeScrollState();
     return finishAction(before, EditorActionSource::DECORATION, true, {}, true, true);
   }
@@ -2167,22 +2168,31 @@ namespace huxerui::codeeditor {
   EditorActionResult EditorCore::clearGutterIcons() {
     const ActionSnapshot before = captureActionSnapshot();
     m_document_->getDecorations().clearGutterIcons();
-    markAllLinesDirty();
     return finishAction(before, EditorActionSource::DECORATION, true, {}, true, true);
   }
 
   EditorActionResult EditorCore::clearGuides() {
     const ActionSnapshot before = captureActionSnapshot();
     m_document_->getDecorations().clearGuides();
-    markAllLinesDirty();
     return finishAction(before, EditorActionSource::DECORATION, true, {}, true, true);
   }
 
   EditorActionResult EditorCore::clearAllDecorations() {
-    const ActionSnapshot before = captureActionSnapshot();
-    m_document_->getDecorations().clearAll();
-    markAllLinesDirty();
-    return finishAction(before, EditorActionSource::DECORATION, true, {}, true, true);
+    return applyDecorationLayoutChange([&] {
+      auto& decorations = m_document_->getDecorations();
+      // Clearing the stores would lose the hidden ranges and the lines that contributed extra rows.
+      const auto hidden = decorations.getCollapsedIntervals();
+      m_text_layout_->removePhantomTextRows();
+      m_text_layout_->removeCodeLensRows();
+      decorations.clearAll();
+      if (hidden.empty()) {
+        m_text_layout_->syncGutter();
+        m_text_layout_->invalidateAllLines();
+      } else {
+        m_text_layout_->syncFoldHiddenRanges(hidden);
+      }
+      return true;
+    });
   }
 
   EditorActionResult EditorCore::setBracketPairs(Vector<BracketPair>&& pairs) {
@@ -2217,10 +2227,10 @@ namespace huxerui::codeeditor {
 
 #pragma region[Setup & View State Internals]
 
-  void EditorCore::markAllLinesDirty(bool reset_heights) {
-    if (m_text_layout_ != nullptr) {
-      m_text_layout_->invalidateAllLines(reset_heights);
-    }
+  void EditorCore::applyGutterMetrics(const LayoutMetrics& metrics) {
+    const auto anchor = m_text_layout_->captureViewportAnchor();
+    m_text_layout_->setGutterMetrics(metrics);
+    m_text_layout_->restoreViewportAnchor(m_view_state_, anchor);
   }
 
   void EditorCore::normalizeScrollState() {
@@ -3547,7 +3557,6 @@ namespace huxerui::codeeditor {
     Vector<TextEdit> document_edits;
     document_edits.reserve(pending.size());
     result.changes.reserve(pending.size());
-    size_t first_affected_line = line_count;
 
     // Changes are published in the same descending order used for physical writes, so consumers can replay them.
     for (auto it = pending.rbegin(); it != pending.rend(); ++it) {
@@ -3559,7 +3568,6 @@ namespace huxerui::codeeditor {
       change.new_text = item.edit.new_text;
       result.changes.push_back(std::move(change));
       document_edits.push_back(item.edit);
-      first_affected_line = std::min(first_affected_line, range.start.line);
 
       if (range.isCollapsed()) {
         result.markHandled(TextChangeKind::INSERTION);
@@ -3579,9 +3587,14 @@ namespace huxerui::codeeditor {
       if (m_text_layout_ != nullptr) {
         m_text_layout_->adjustForEdit(it->edit.range, new_end);
         if (it->keep_fold_collapsed) {
-          m_text_layout_->invalidateLine(it->fold_tail_owner_line, false);
+          m_text_layout_->invalidateLine(it->fold_tail_owner_line);
         }
       }
+    }
+    // The document already contains the entire batch. Update derived columns once, after row shifts.
+    if (line_count != m_document_->getLineCount()
+        || (m_text_layout_->getLayoutMetrics().has_fold_regions && m_document_->getDecorations().getFoldRegions().empty())) {
+      m_text_layout_->syncGutter();
     }
     return result;
   }
@@ -3679,15 +3692,25 @@ namespace huxerui::codeeditor {
 
 #pragma region[Navigation & Decorations Internals]
 
+  bool EditorCore::setLinePhantomTextsInternal(size_t line, Vector<PhantomText>&& items) {
+    auto& decorations = m_document_->getDecorations();
+    const auto& current = decorations.getLinePhantomTexts(line);
+    if (current == items) return false;
+    m_text_layout_->adjustPhantomTextRows(line, current, items);
+    decorations.setLinePhantomTexts(line, std::move(items));
+    m_text_layout_->invalidateLine(line);
+    return true;
+  }
+
   bool EditorCore::setLineCodeLensInternal(size_t line, Vector<CodeLensItem>&& items) {
     auto& decorations = m_document_->getDecorations();
     const auto& current = decorations.getLineCodeLens(line);
     if (current == items) return false;
 
     // All lenses on a line share one row. Keep measured wraps when only the commands change.
-    const bool height_changed = current.empty() != items.empty();
+    m_text_layout_->adjustDecorationRows(line, !current.empty(), !items.empty());
     decorations.setLineCodeLens(line, std::move(items));
-    m_text_layout_->invalidateLine(line, height_changed);
+    m_text_layout_->invalidateLine(line);
     return true;
   }
 
@@ -3698,14 +3721,18 @@ namespace huxerui::codeeditor {
   }
 
   bool EditorCore::unfoldAtInternal(size_t line) {
-    bool result = m_document_->getDecorations().unfoldAt(line);
-    if (result) syncFoldState();
+    auto& decorations = m_document_->getDecorations();
+    const auto hidden = decorations.getCollapsedIntervals();
+    const bool result = decorations.unfoldAt(line);
+    if (result) syncFoldState(hidden);
     return result;
   }
 
   bool EditorCore::toggleFoldAtInternal(size_t line) {
-    bool result = m_document_->getDecorations().toggleFoldAt(line);
-    if (result) syncFoldState();
+    auto& decorations = m_document_->getDecorations();
+    const auto hidden = decorations.getCollapsedIntervals();
+    const bool result = decorations.toggleFoldAt(line);
+    if (result) syncFoldState(hidden);
     return result;
   }
 
@@ -3715,20 +3742,24 @@ namespace huxerui::codeeditor {
   }
 
   void EditorCore::unfoldAllInternal() {
-    m_document_->getDecorations().unfoldAll();
-    syncFoldState();
+    auto& decorations = m_document_->getDecorations();
+    const auto hidden = decorations.getCollapsedIntervals();
+    decorations.unfoldAll();
+    syncFoldState(hidden);
   }
 
-  void EditorCore::syncFoldState() {
+  void EditorCore::syncFoldState(const Vector<CollapsedFoldInterval>& previously_hidden) {
     if (m_document_ == nullptr || m_text_layout_ == nullptr) return;
-    m_text_layout_->syncFoldHiddenRanges();
-    normalizeScrollState();
+    const auto anchor = m_text_layout_->captureViewportAnchor();
+    m_text_layout_->syncFoldHiddenRanges(previously_hidden);
+    m_text_layout_->restoreViewportAnchor(m_view_state_, anchor);
   }
 
   bool EditorCore::unfoldRange(const TextRange& range, bool include_headers) {
     auto& decorations = m_document_->getDecorations();
-    if (!decorations.unfoldRegionsOverlapping(range.start.line, range.end.line, include_headers)) return false;
-    syncFoldState();
+    Vector<CollapsedFoldInterval> hidden;
+    if (!decorations.unfoldRegionsOverlapping(range.start.line, range.end.line, include_headers, &hidden)) return false;
+    syncFoldState(hidden);
     return true;
   }
 

@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <utility>
 
@@ -102,6 +103,18 @@ class Decorations {
 
   const Vector<PhantomText>& getLinePhantomTexts(size_t line) const;
 
+  template <typename Fn>
+  void forEachPhantomText(Fn&& fn) const {
+    m_phantom_texts_.forEach(std::forward<Fn>(fn));
+  }
+
+  bool hasPhantomTexts() const { return !m_phantom_texts_.empty(); }
+
+  /// Report changed lines with their old and new phantom text before replacing the snapshot.
+  bool replacePhantomTexts(std::map<size_t, Vector<PhantomText>>&& entries, auto on_change) {
+    return replaceLines_(m_phantom_texts_, std::move(entries), on_change);
+  }
+
   void clearPhantomTexts();
 
   // --- Diagnostics & document highlights ---
@@ -133,6 +146,13 @@ class Decorations {
   template <typename Fn>
   void forEachCodeLens(Fn&& fn) const {
     m_codelens_items_.forEach(std::forward<Fn>(fn));
+  }
+
+  bool hasCodeLens() const { return !m_codelens_items_.empty(); }
+
+  /// Report changed lines with their old and new CodeLens items before replacing the snapshot.
+  bool replaceCodeLens(std::map<size_t, Vector<CodeLensItem>>&& entries, auto on_change) {
+    return replaceLines_(m_codelens_items_, std::move(entries), on_change);
   }
 
   void clearCodeLens();
@@ -175,7 +195,10 @@ class Decorations {
 
   bool toggleFoldAt(size_t line);
 
-  bool unfoldRegionsOverlapping(size_t start_line, size_t end_line, bool include_headers = true);
+  /// If any fold opens, pass the old hidden intervals to the caller for height restoration.
+  /// Leave previously_hidden untouched when no fold changes.
+  bool unfoldRegionsOverlapping(size_t start_line, size_t end_line, bool include_headers = true,
+                                Vector<CollapsedFoldInterval>* previously_hidden = nullptr);
 
   void foldAll();
 
@@ -224,6 +247,36 @@ class Decorations {
   void adjustForEdit(const TextRange& old_range, const TextPosition& new_end);
 
  private:
+  // Both sources are ordered by line. Report omissions first, then compare incoming entries
+  // against the intact tree so unchanged lines keep their measured heights.
+  template <class T>
+  static bool replaceLines_(SparseLineTree<Vector<T>>& tree, std::map<size_t, Vector<T>>&& entries,
+                            auto on_change) {
+    const Vector<T> empty;
+    bool changed = false;
+    auto next = entries.begin();
+    tree.forEach([&](size_t line, const auto& items) {
+      while (next != entries.end() && next->first < line) ++next;
+      if (next != entries.end() && next->first == line) return;
+      on_change(line, items, empty);
+      changed = true;
+    });
+    for (const auto& [line, items] : entries) {
+      const auto* old = tree.find(line);
+      const auto& before = old ? *old : empty;
+      if (before == items) continue;
+      on_change(line, before, items);
+      changed = true;
+    }
+    if (!changed) return false;
+
+    tree.clear();
+    for (auto& [line, items] : entries) {
+      if (!items.empty()) tree.set(line, std::move(items));
+    }
+    return true;
+  }
+
   /// Per-line highlight layer payload paired with precomputed indexing hints.
   struct SpanLineEntry {
     /// Spans stored in exact caller order so getLineSpans() / tie-breaking remain stable.

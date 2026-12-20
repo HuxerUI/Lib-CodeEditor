@@ -5,6 +5,7 @@
 #include "core/undo.h"
 #include "core/utility.h"
 
+#include <algorithm>
 #include <chrono>
 #include <memory>
 #include <string>
@@ -1821,8 +1822,7 @@ TEST_CASE("Clearing all decorations removes offscreen CodeLens data with or with
   ClearOffscreenCodeLens(folded);
 }
 
-// Clearing the decoration data currently leaves the automatic gutter and cached row heights in place.
-TEST_CASE("Clearing all decorations releases the automatic fold gutter", "[core][decoration][fold][!shouldfail]") {
+TEST_CASE("Clearing all decorations releases the automatic fold gutter", "[core][decoration][fold]") {
   const bool collapsed = GENERATE(false, true);
   CAPTURE(collapsed);
   const auto [baseline, restored] = ClearFoldDecorations(collapsed);
@@ -1830,14 +1830,14 @@ TEST_CASE("Clearing all decorations releases the automatic fold gutter", "[core]
   CHECK(restored.text_area_width == Catch::Approx(baseline.text_area_width));
 }
 
-TEST_CASE("Clearing all decorations restores the height of folded lines", "[core][decoration][fold][!shouldfail]") {
+TEST_CASE("Clearing all decorations restores the height of folded lines", "[core][decoration][fold]") {
   const auto [baseline, restored] = ClearFoldDecorations(true);
   CHECK(restored.content_height == Catch::Approx(baseline.content_height));
   CHECK(restored.max_scroll_y == Catch::Approx(baseline.max_scroll_y));
 }
 
 TEST_CASE("Clearing all decorations removes offscreen CodeLens height at the bottom of the document",
-          "[core][decoration][layout][!shouldfail]") {
+          "[core][decoration][layout]") {
   const auto [baseline, restored] = ClearOffscreenCodeLens(false);
   CHECK(restored.content_height == Catch::Approx(baseline.content_height));
   CHECK(restored.max_scroll_y == Catch::Approx(baseline.max_scroll_y));
@@ -1845,7 +1845,7 @@ TEST_CASE("Clearing all decorations removes offscreen CodeLens height at the bot
 }
 
 TEST_CASE("Clearing all decorations restores document height after both folding and adding CodeLens",
-          "[core][decoration][layout][fold][!shouldfail]") {
+          "[core][decoration][layout][fold]") {
   const auto [baseline, restored] = ClearOffscreenCodeLens(true);
   CHECK(restored.content_height == Catch::Approx(baseline.content_height));
   CHECK(restored.max_scroll_y == Catch::Approx(baseline.max_scroll_y));
@@ -1895,6 +1895,458 @@ TEST_CASE("Clearing all decorations keeps a scrolled long line in view", "[core]
   CHECK(after.scroll_x == Catch::Approx(before.scroll_x));
   CHECK(after.scroll_x <= after.max_scroll_x);
   CHECK(h.editor.getCursorScreenRect().x == Catch::Approx(caret.x));
+}
+
+TEST_CASE("Virtual rows follow the available text width before an offscreen line is rendered",
+          "[core][layout][wrap][long_line]") {
+  EditHarness h(std::string(98, '\n') + std::string(65'536, 'x'), {620.0F, 120.0F});
+  h.editor.setWrapMode(ce::WrapMode::CHAR_BREAK);
+  const auto before = h.editor.getScrollMetrics();
+  const auto row = h.editor.getPositionScreenRect({0, 0}).height;
+  SECTION("Padding") { h.editor.setContentStartPadding(40); }
+  SECTION("Gutter icons") { h.editor.setMaxGutterIcons(2); }
+  SECTION("Fold arrows") { h.editor.setFoldArrowMode(ce::FoldArrowMode::ALWAYS); }
+  SECTION("Gutter visibility") { h.editor.setGutterVisible(false); }
+  SECTION("Resize") { h.editor.setViewport({530.0F, 120.0F}); }
+  SECTION("Line numbers grow to three digits") {
+    REQUIRE(h.editor.insertText("\n").handled);
+    REQUIRE(h.doc->getLineCount() == 100);
+  }
+  const auto after = h.editor.getScrollMetrics();
+  REQUIRE(after.text_area_width != before.text_area_width);
+  const auto columns = static_cast<size_t>(after.text_area_width / 8);
+  const auto rows = h.doc->getLineCount() - 1 + (65'536 + columns - 1) / columns;
+  CHECK(after.content_height == Catch::Approx(rows * row));
+  h.editor.buildRenderModel(h.model);
+  CHECK(h.editor.getScrollMetrics().content_height == after.content_height);
+}
+
+TEST_CASE("Removing the final fold by editing releases only the automatic gutter",
+          "[core][layout][fold][editing]") {
+  EditHarness h("a\nb\nc\nd\ne");
+  const auto mode = GENERATE(ce::FoldArrowMode::AUTO, ce::FoldArrowMode::ALWAYS, ce::FoldArrowMode::HIDDEN);
+  h.editor.setFoldArrowMode(mode);
+  const auto x = h.editor.getScrollMetrics().text_area_x;
+  h.editor.setFoldRegions({{1, 3, false}});
+  REQUIRE(h.editor.replaceText({{1, 0}, {4, 0}}, "").handled);
+  REQUIRE(h.doc->getDecorations().getFoldRegions().empty());
+  CHECK_FALSE(h.editor.getLayoutMetrics().has_fold_regions);
+  CHECK(h.editor.getScrollMetrics().text_area_x == x);
+}
+
+TEST_CASE("Invalidating line geometry retains horizontal scroll while the text is still wide",
+          "[core][layout][scroll]") {
+  EditHarness h(std::string(9000, 'x'), {240.0F, 120.0F});
+  h.editor.setLineLinks(0, {{6000, 4, "url"}});
+  h.editor.gotoPosition(0, 6000);
+  h.editor.buildRenderModel(h.model);
+  const auto before = h.editor.getScrollMetrics();
+  REQUIRE(before.scroll_x > 1000);
+  SECTION("Viewport resize") { h.editor.setViewport({300.0F, 120.0F}); }
+  SECTION("Link removal") { h.editor.clearLinks(); }
+  SECTION("Unchanged wrapping") { h.editor.setWrapMode(ce::WrapMode::NONE); }
+  h.editor.buildRenderModel(h.model);
+  CHECK(h.model.scroll_x == Catch::Approx(before.scroll_x));
+  CHECK(h.model.scroll_x <= h.editor.getScrollMetrics().max_scroll_x);
+}
+
+TEST_CASE("Clearing all decorations keeps the visible text when the fold gutter widens virtual rows",
+          "[core][decoration][wrap][long_line]") {
+  EditHarness h(std::string(65'536, 'x') + "\nhead\nbody\ntail", {620.0F, 140.0F});
+  h.editor.setWrapMode(ce::WrapMode::CHAR_BREAK);
+  h.editor.setFoldArrowMode(ce::FoldArrowMode::AUTO);
+  h.editor.setFoldRegions({{1, 3, false}});
+  REQUIRE(h.editor.gotoPosition(0, 60'000).handled);
+  h.editor.buildRenderModel(h.model);
+  const auto before = h.editor.getScrollMetrics();
+  REQUIRE(before.scroll_y > 1000);
+
+  const auto cleared = h.editor.clearAllDecorations();
+  h.editor.buildRenderModel(h.model);
+  CHECK(h.editor.getScrollMetrics().text_area_width > before.text_area_width);
+  CHECK(h.editor.getCursorPosition() == ce::TextPosition{0, 60'000});
+  CHECK(h.editor.getCursorScreenRect().y >= 0);
+  CHECK(h.editor.getCursorScreenRect().y < before.viewport_size.height);
+  CHECK(h.model.scroll_y == cleared.scroll_y_after);
+}
+
+TEST_CASE("Clearing folded rows above the viewport preserves the first visible line and its offset",
+          "[core][decoration][wrap][fold]") {
+  const auto mode = GENERATE(ce::WrapMode::NONE, ce::WrapMode::CHAR_BREAK);
+  CAPTURE(mode);
+  EditHarness h(std::string(100, '\n'), {240.0F, 120.0F});
+  h.editor.setWrapMode(mode);
+  h.editor.setFoldArrowMode(ce::FoldArrowMode::HIDDEN);
+  h.editor.setFoldRegions({{1, 10, true}, {20, 30, true}, {80, 90, true}});
+  REQUIRE(h.editor.scrollToLine(50, ce::ScrollBehavior::GOTO_TOP).handled);
+  h.editor.setScroll(0, h.editor.getScrollMetrics().scroll_y + 4);
+  h.editor.buildRenderModel(h.model);
+  REQUIRE(h.editor.getVisibleLineRange().start == 50);
+  const auto row = h.editor.getPositionScreenRect({50, 0});
+
+  const auto cleared = h.editor.clearAllDecorations();
+  h.editor.buildRenderModel(h.model);
+  CHECK(cleared.scroll_y_after == Catch::Approx(cleared.scroll_y_before + 19 * row.height));
+  CHECK(h.editor.getVisibleLineRange().start == 50);
+  CHECK(h.editor.getPositionScreenRect({50, 0}).y == Catch::Approx(row.y).margin(0.01));
+}
+
+TEST_CASE("Clearing decorations retains diff spacers and clearing the diff releases its columns",
+          "[core][layout][diff][decoration]") {
+  EditHarness h(std::string(80, '\n'), {420.0F, 120.0F});
+  const auto before = h.editor.getScrollMetrics();
+  const auto row = h.editor.getPositionScreenRect({0, 0}).height;
+  ce::DiffPresentation diff;
+  diff.active = true;
+  diff.show_dual_line_numbers = true;
+  diff.show_gutter_markers = true;
+  diff.spacers_before_line[40] = 3;
+  h.editor.setDiffPresentation(std::move(diff));
+  const auto diff_width = h.editor.getScrollMetrics().text_area_width;
+  REQUIRE(diff_width < before.text_area_width);
+  h.editor.setLineCodeLens(40, {{0, "test", "Test"}});
+  CHECK(h.editor.getScrollMetrics().content_height == Catch::Approx(before.content_height + 4 * row));
+  h.editor.setFoldRegions({{2, 30, true}});
+  h.editor.clearAllDecorations();
+  CHECK(h.editor.getScrollMetrics().content_height == Catch::Approx(before.content_height + 3 * row));
+  CHECK(h.editor.getScrollMetrics().text_area_width == diff_width);
+  h.editor.clearDiff();
+  CHECK(h.editor.getScrollMetrics().text_area_width == before.text_area_width);
+  CHECK(h.editor.getScrollMetrics().content_height == before.content_height);
+}
+
+TEST_CASE("Clearing an inactive diff preserves measured wrap heights", "[core][layout][diff][wrap]") {
+  EditHarness h(std::string(150, 'a'), {180.0F, 120.0F});
+  h.editor.setWrapMode(ce::WrapMode::CHAR_BREAK);
+  h.editor.buildRenderModel(h.model);
+  const auto height = h.editor.getScrollMetrics().content_height;
+  REQUIRE(height > 120);
+  CHECK_FALSE(h.editor.clearDiff().needs_redraw);
+  CHECK(h.editor.getScrollMetrics().content_height == height);
+}
+
+TEST_CASE("Multiline phantom text and CodeLens can be removed independently offscreen",
+          "[core][decoration][layout]") {
+  EditHarness h("foo" + std::string(60, '\n'));
+  h.editor.setWrapMode(GENERATE(ce::WrapMode::NONE, ce::WrapMode::CHAR_BREAK));
+  h.editor.buildRenderModel(h.model);
+  const auto height = h.editor.getScrollMetrics().content_height;
+  const auto row = h.editor.getPositionScreenRect({0, 0}).height;
+  h.editor.setLineCodeLens(0, {{0, "test", "Test"}});
+  h.editor.setLinePhantomTexts(0, {{3, "x\ny\nz"}});
+  h.editor.buildRenderModel(h.model);
+  REQUIRE(h.editor.getScrollMetrics().content_height == Catch::Approx(height + 3 * row));
+  h.editor.scrollToLine(40, ce::ScrollBehavior::GOTO_TOP);
+  SECTION("All decorations") { h.editor.clearAllDecorations(); }
+  SECTION("Phantom first") {
+    h.editor.clearPhantomTexts();
+    CHECK(h.editor.getScrollMetrics().content_height == Catch::Approx(height + row));
+    h.editor.clearCodeLens();
+  }
+  SECTION("Lens first") {
+    h.editor.clearCodeLens();
+    CHECK(h.editor.getScrollMetrics().content_height == Catch::Approx(height + 2 * row));
+    h.editor.clearPhantomTexts();
+  }
+  CHECK(h.editor.getScrollMetrics().content_height == Catch::Approx(height));
+}
+
+TEST_CASE("Offscreen phantom edits preserve text wraps across later measurements",
+          "[core][layout][wrap][decoration]") {
+  EditHarness h(std::string(600, 'x') + std::string(100, '\n'), {220.0F, 110.0F});
+  h.editor.setWrapMode(ce::WrapMode::CHAR_BREAK);
+  h.editor.buildRenderModel(h.model);
+  const auto row = h.editor.getPositionScreenRect({0, 0}).height;
+  REQUIRE(h.editor.getPositionScreenRect({1, 0}).y > 20 * row);
+  h.editor.setCursorPosition({50, 0});
+  h.editor.scrollToLine(50, ce::ScrollBehavior::GOTO_TOP);
+  const auto before = h.editor.getScrollMetrics();
+  const auto check = [&](int extra) {
+    h.editor.buildRenderModel(h.model);
+    CHECK(h.editor.getScrollMetrics().content_height == Catch::Approx(before.content_height + extra * row));
+    CHECK(h.model.scroll_y == Catch::Approx(before.scroll_y + extra * row));
+    CHECK(h.editor.getPositionScreenRect({50, 0}).y == Catch::Approx(0).margin(0.01));
+    h.editor.getPositionScreenRect({0, 0});
+    h.editor.buildRenderModel(h.model);
+    CHECK(h.editor.getVisibleLineRange().start == 50);
+    CHECK(h.editor.getPositionScreenRect({50, 0}).y == Catch::Approx(0).margin(0.01));
+  };
+  h.editor.setLinePhantomTexts(0, {{1, "a"}});
+  check(0);
+  h.editor.setBatchLinePhantomTexts({{0, {{1, "b\nc\nd\n"}}}});
+  check(2);
+  h.editor.setLinePhantomTexts(0, {{1, "e\nf"}});
+  check(1);
+  SECTION("Remove line") { h.editor.setLinePhantomTexts(0, {}); }
+  SECTION("Clear phantom text") { h.editor.clearPhantomTexts(); }
+  SECTION("Clear all") { h.editor.clearAllDecorations(); }
+  check(0);
+}
+
+TEST_CASE("Wrapped phantom continuation rows survive cache invalidation until removed",
+          "[core][layout][wrap][decoration]") {
+  EditHarness h(std::string(600, 'x') + std::string(120, '\n'), {220.0F, 110.0F});
+  h.editor.setWrapMode(ce::WrapMode::CHAR_BREAK);
+  h.editor.setLineCodeLens(0, {{0, "run", "Run"}});
+  h.editor.buildRenderModel(h.model);
+  const auto row = h.editor.getPositionScreenRect({0, 0}).height;
+  const auto height = h.editor.getScrollMetrics().content_height;
+  h.editor.setLinePhantomTexts(0, {{0, "\n" + std::string(200, 'p')}});
+  h.editor.buildRenderModel(h.model);
+  REQUIRE(h.editor.getScrollMetrics().content_height > height + 2 * row);
+  h.editor.scrollToLine(80, ce::ScrollBehavior::GOTO_TOP);
+  h.editor.clearLinks();
+  SECTION("Replace another line without discarding existing measurements") {
+    const auto before = h.editor.getScrollMetrics();
+    h.editor.replaceAllPhantomTexts({{0, {{0, "\n" + std::string(200, 'p')}}}, {4, {{0, "a\nb"}}}});
+    CHECK(h.editor.getScrollMetrics().content_height == Catch::Approx(before.content_height + row));
+    CHECK(h.editor.getScrollMetrics().scroll_y == Catch::Approx(before.scroll_y + row));
+    CHECK_FALSE(h.editor.replaceAllPhantomTexts({{0, {{0, "\n" + std::string(200, 'p')}}},
+                                                {4, {{0, "a\nb"}}}}).needs_redraw);
+    h.editor.replaceAllPhantomTexts({});
+    CHECK(h.editor.getScrollMetrics().content_height == Catch::Approx(height));
+  }
+  SECTION("Keep CodeLens") {
+    h.editor.clearPhantomTexts();
+    CHECK(h.editor.getScrollMetrics().content_height == Catch::Approx(height));
+    CHECK_FALSE(h.editor.clearPhantomTexts().needs_redraw);
+  }
+  SECTION("Clear both") {
+    h.editor.clearAllDecorations();
+    CHECK(h.editor.getScrollMetrics().content_height == Catch::Approx(height - row));
+    CHECK_FALSE(h.editor.clearCodeLens().needs_redraw);
+  }
+}
+
+TEST_CASE("Measured phantom height follows its line across edits", "[core][layout][wrap][decoration]") {
+  EditHarness h(std::string(100, '\n'), {220.0F, 110.0F});
+  h.editor.setWrapMode(ce::WrapMode::CHAR_BREAK);
+  h.editor.buildRenderModel(h.model);
+  const auto row = h.editor.getPositionScreenRect({0, 0}).height;
+  const auto height = h.editor.getScrollMetrics().content_height;
+  h.editor.setLinePhantomTexts(3, {{0, "\n" + std::string(200, 'p')}});
+  h.editor.buildRenderModel(h.model);
+  REQUIRE(h.editor.getScrollMetrics().content_height > height + 2 * row);
+  REQUIRE(h.editor.replaceText({{0, 0}, {0, 0}}, "\n").handled);
+  h.editor.clearLinks();
+  h.editor.clearPhantomTexts();
+  CHECK(h.editor.getScrollMetrics().content_height == Catch::Approx(height + row));
+}
+
+TEST_CASE("Revealing folded rows restores only the active sources of extra height",
+          "[core][layout][fold][decoration][diff]") {
+  EditHarness h(std::string(80, '\n') + std::string(65536, 'x') + std::string(20, '\n'), {230.0F, 110.0F});
+  h.editor.setWrapMode(ce::WrapMode::CHAR_BREAK);
+  h.editor.setFoldArrowMode(ce::FoldArrowMode::HIDDEN);
+  ce::DiffPresentation diff;
+  diff.active = true;
+  diff.spacers_before_line[75] = 3;
+  h.editor.setDiffPresentation(std::move(diff));
+  h.editor.buildRenderModel(h.model);
+  const auto row = h.editor.getPositionScreenRect({0, 0}).height;
+  const auto height = h.editor.getScrollMetrics().content_height;
+  REQUIRE(height > 1000 * row);
+  h.editor.setFoldRegions({{70, 90, true}});
+  const auto folded = h.editor.getScrollMetrics().content_height;
+  REQUIRE(folded < 100 * row);
+  h.editor.setLineCodeLens(75, {{0, "run", "Run"}});
+  h.editor.setLinePhantomTexts(75, {{0, "hint\nmore"}});
+  CHECK(h.editor.getScrollMetrics().content_height == Catch::Approx(folded));
+  SECTION("Reveal decorations and diff") {
+    h.editor.unfoldAt(70);
+    CHECK(h.editor.getScrollMetrics().content_height == Catch::Approx(height + 2 * row));
+  }
+  SECTION("Keep only diff and virtual rows") {
+    h.editor.clearAllDecorations();
+    CHECK(h.editor.getScrollMetrics().content_height == Catch::Approx(height));
+  }
+}
+
+TEST_CASE("Fold updates preserve offscreen heights after layout cache invalidation",
+          "[core][layout][wrap][fold]") {
+  const auto mode = GENERATE(ce::WrapMode::CHAR_BREAK, ce::WrapMode::NONE);
+  EditHarness h(std::string(600, 'x') + std::string(120, '\n'), {220.0F, 110.0F});
+  h.editor.setWrapMode(mode);
+  h.editor.setFoldArrowMode(ce::FoldArrowMode::HIDDEN);
+  if (mode == ce::WrapMode::NONE) h.editor.setLinePhantomTexts(0, {{0, "a\nb\nc"}});
+  h.editor.setFoldRegions({{70, 90, true}, {75, 80, true}});
+  h.editor.buildRenderModel(h.model);
+  const auto row = h.editor.getPositionScreenRect({0, 0}).height;
+  REQUIRE(h.editor.getPositionScreenRect({1, 0}).y > 2 * row);
+  h.editor.setCursorPosition({50, 0});
+  h.editor.scrollToLine(50, ce::ScrollBehavior::GOTO_TOP);
+  h.editor.clearLinks();
+  const auto before = h.editor.getScrollMetrics();
+  int revealed = 20;
+  int removed = 0;
+  SECTION("Unfold nested regions") { h.editor.unfoldAll(); }
+  SECTION("Unfold the outer region") {
+    h.editor.toggleFoldAt(70);
+    revealed = 15;
+    CHECK_FALSE(h.editor.isLineVisible(76));
+  }
+  SECTION("Replace the fold list") { h.editor.setFoldRegions({}); }
+  SECTION("Clear decorations") {
+    h.editor.clearAllDecorations();
+    if (mode == ce::WrapMode::NONE) removed = 2;
+  }
+  CHECK(h.editor.getScrollMetrics().content_height == Catch::Approx(before.content_height + (revealed - removed) * row));
+  CHECK(h.editor.getScrollMetrics().scroll_y == Catch::Approx(before.scroll_y - removed * row));
+  h.editor.getPositionScreenRect({0, 0});
+  h.editor.buildRenderModel(h.model);
+  CHECK(h.editor.getVisibleLineRange().start == 50);
+  CHECK(h.editor.getPositionScreenRect({50, 0}).y == Catch::Approx(0).margin(0.01));
+}
+
+TEST_CASE("Repeated inline decorations retain measured wraps without requesting a redraw",
+          "[core][decoration][wrap]") {
+  EditHarness h(std::string(150, 'a'), {180.0F, 120.0F});
+  h.editor.setWrapMode(ce::WrapMode::CHAR_BREAK);
+  h.editor.setLineInlayHints(0, {ce::InlayHint::Text(5, "hint")});
+  h.editor.setLinePhantomTexts(0, {{1, "preview"}});
+  h.editor.buildRenderModel(h.model);
+  const auto height = h.editor.getScrollMetrics().content_height;
+  REQUIRE(height > 120);
+  CHECK_FALSE(h.editor.setBatchLinePhantomTexts({{0, {{1, "preview"}}}}).needs_redraw);
+  CHECK_FALSE(h.editor.setLineInlayHints(0, {ce::InlayHint::Text(5, "hint")}).needs_redraw);
+  CHECK(h.editor.getScrollMetrics().content_height == height);
+}
+
+TEST_CASE("Removing CodeLens above the viewport keeps the reading position across update paths",
+          "[core][layout][decoration][codelens]") {
+  const auto mode = GENERATE(ce::WrapMode::NONE, ce::WrapMode::WORD_BREAK);
+  CAPTURE(mode);
+  EditHarness h(std::string(50, '\n') + "target" + std::string(50, '\n'), {240.0F, 120.0F});
+  h.editor.setWrapMode(mode);
+  h.editor.setLineCodeLens(10, {{0, "test", "Test"}});
+  h.editor.scrollToLine(50, ce::ScrollBehavior::GOTO_TOP);
+  h.editor.setScroll(0, h.editor.getScrollMetrics().scroll_y + 5);
+  h.editor.buildRenderModel(h.model);
+  const auto before = h.editor.getPositionScreenRect({50, 0});
+  REQUIRE(before.y == Catch::Approx(-5).margin(0.01));
+  const auto height = h.editor.getScrollMetrics().content_height;
+
+  SECTION("Single line") { h.editor.setLineCodeLens(10, {}); }
+  SECTION("Batch") { h.editor.setBatchLineCodeLens({{10, {}}, {20, {}}}); }
+  SECTION("All lenses") { h.editor.clearCodeLens(); }
+  SECTION("All decorations") { h.editor.clearAllDecorations(); }
+
+  h.editor.buildRenderModel(h.model);
+  CHECK(h.doc->getDecorations().getLineCodeLens(10).empty());
+  CHECK(h.editor.getScrollMetrics().content_height == Catch::Approx(height - before.height));
+  CHECK(h.editor.getVisibleLineRange().start == 50);
+  CHECK(h.editor.getPositionScreenRect({50, 0}).y == Catch::Approx(before.y).margin(0.01));
+  CHECK(h.model.scroll_y == h.editor.getScrollMetrics().scroll_y);
+}
+
+TEST_CASE("Clearing decorations preserves both scroll axes on a wide line below a fold",
+          "[core][layout][scroll][long_line]") {
+  EditHarness h(std::string(50, '\n') + std::string(16'384, 'x') + std::string(50, '\n'), {320, 120});
+  h.editor.setFoldArrowMode(ce::FoldArrowMode::HIDDEN);
+  h.editor.setFoldRegions({{4, 24, true}});
+  h.editor.gotoPosition(50, 6000);
+  h.editor.buildRenderModel(h.model);
+  const auto before = h.editor.getCursorScreenRect();
+  const auto scroll = h.editor.getScrollMetrics();
+  REQUIRE(scroll.scroll_x > 1000);
+  REQUIRE(scroll.scroll_y > 0);
+  h.editor.clearAllDecorations();
+  h.editor.buildRenderModel(h.model);
+  CHECK(h.model.scroll_x == Catch::Approx(scroll.scroll_x));
+  CHECK(h.editor.getCursorScreenRect().x == Catch::Approx(before.x));
+  CHECK(h.editor.getCursorScreenRect().y == Catch::Approx(before.y).margin(0.01));
+}
+
+TEST_CASE("Wrapped highlights cover each visible row once and include the next logical line",
+          "[core][layout][wrap][decoration]") {
+  EditHarness h(std::string(40, 'x') + "\nend", {240.0F, 180.0F});
+  h.editor.setWrapMode(ce::WrapMode::CHAR_BREAK);
+  ce::CoreRenderStyles styles;
+  styles.document_highlight_read.background_color = 0x44FFFFFF;
+  h.editor.setRenderStyles(styles);
+  h.editor.setLineCodeLens(0, {{0, "run", "Run"}});
+  h.editor.setLineDocumentHighlights(0, {{0, 40, ce::DocumentHighlightKind::READ}});
+  h.editor.setLineDocumentHighlights(1, {{0, 3, ce::DocumentHighlightKind::READ}});
+  h.editor.buildRenderModel(h.model);
+  const auto row = h.editor.getPositionScreenRect({0, 0}).height;
+  std::vector<float> tops;
+  for (const auto& effect : h.model.range_effects) {
+    if (effect.kind == ce::RangeEffectKind::DOCUMENT_HIGHLIGHT_READ) tops.push_back(effect.rect.y);
+  }
+  std::sort(tops.begin(), tops.end());
+  REQUIRE(tops.size() == 3);
+  for (size_t i = 0; i < tops.size(); ++i) CHECK(tops[i] == Catch::Approx((i + 1) * row));
+}
+
+TEST_CASE("Passive updates stop affecting the viewport after the next explicit scroll",
+          "[core][layout][scroll][fold]") {
+  EditHarness h(std::string(120, '\n'), {240.0F, 120.0F});
+  h.editor.setFoldRegions({{5, 15, false}});
+  h.editor.scrollToLine(60, ce::ScrollBehavior::GOTO_TOP);
+  const auto before = h.editor.getPositionScreenRect({60, 0});
+  REQUIRE(h.editor.foldAt(5).handled);
+  CHECK(h.editor.getPositionScreenRect({60, 0}).y == Catch::Approx(before.y).margin(0.01));
+  REQUIRE(h.editor.unfoldAll().handled);
+  CHECK(h.editor.getPositionScreenRect({60, 0}).y == Catch::Approx(before.y).margin(0.01));
+  h.editor.setBatchLineCodeLens({{1, {{0, "a", "Run"}}}, {5, {{0, "b", "Debug"}}}});
+  h.editor.setScroll(0, 77);
+  for (int i = 0; i < 3; ++i) {
+    h.editor.buildRenderModel(h.model);
+    CHECK(h.model.scroll_y == Catch::Approx(77));
+  }
+}
+
+TEST_CASE("Building a render model does not report scroll changes already handled by the editor",
+          "[core][layout][scroll]") {
+  EditHarness h(std::string(80, '\n'), {240.0F, 120.0F});
+  h.editor.setWrapMode(GENERATE(ce::WrapMode::NONE, ce::WrapMode::CHAR_BREAK));
+  const double end = h.editor.getScrollMetrics().max_scroll_y;
+  REQUIRE(end > 0);
+  REQUIRE(h.editor.setScroll(0, end + 100).scroll_changed);
+  REQUIRE(h.editor.getViewState().scroll_y == end);
+
+  SECTION("The scroll command already clamped the position to the exact limit") {
+    CHECK_FALSE(h.editor.buildRenderModel(h.model));
+    CHECK(h.model.scroll_y == end);
+    CHECK_FALSE(h.model.lines.empty());
+  }
+  SECTION("A temporarily hidden viewport has no valid scroll bounds") {
+    h.editor.setViewport({240.0F, 0.0F});
+    CHECK_FALSE(h.editor.buildRenderModel(h.model));
+    CHECK(h.editor.getViewState().scroll_y == end);
+    CHECK(h.model.lines.empty());
+  }
+}
+
+TEST_CASE("Remeasuring offscreen wraps after a gutter change leaves a usable viewport",
+          "[core][layout][wrap][scroll]") {
+  std::string text;
+  for (int i = 0; i < 30; ++i) text += std::string(130, 'x') + "\n";
+  EditHarness h(text + std::string(80, '\n'), {220.0F, 110.0F});
+  h.editor.setWrapMode(ce::WrapMode::CHAR_BREAK);
+  h.editor.setFoldRegions({{97, 102, false}});
+  for (size_t i = 0; i < 30; ++i) h.editor.getPositionScreenRect({i, 0});
+  h.editor.setCursorPosition({85, 0});
+  h.editor.scrollToLine(85, ce::ScrollBehavior::GOTO_TOP);
+  CHECK_FALSE(h.editor.buildRenderModel(h.model));
+  const auto before = h.editor.getScrollMetrics();
+  h.editor.clearAllDecorations();
+  CHECK_FALSE(h.editor.buildRenderModel(h.model));
+  CHECK(h.editor.getScrollMetrics().text_area_width > before.text_area_width);
+
+  // Guide and diff queries can measure lines above the viewport after the first frame.
+  for (size_t i = 0; i < 30; ++i) h.editor.getPositionScreenRect({i, 0});
+  const auto stale = h.editor.getScrollMetrics();
+  REQUIRE(stale.scroll_y > stale.max_scroll_y);
+  REQUIRE(h.editor.buildRenderModel(h.model));
+  const auto after = h.editor.getScrollMetrics();
+  CHECK(after.content_height < before.content_height);
+  CHECK(after.scroll_y == after.max_scroll_y);
+  CHECK_FALSE(h.model.lines.empty());
+  CHECK_FALSE(h.editor.getVisibleLineRange().isEmpty());
+  CHECK(h.model.scroll_y == after.scroll_y);
+  CHECK_FALSE(h.editor.buildRenderModel(h.model));
+  CHECK(h.model.scroll_y == after.scroll_y);
 }
 
 namespace {
@@ -1957,6 +2409,19 @@ struct WrappedDecorationHarness : EditHarness {
 };
 
 }  // namespace
+
+TEST_CASE("Adding and removing CodeLens only changes the extra row of a measured wrap",
+          "[core][layout][wrap][codelens]") {
+  WrappedDecorationHarness h;
+  const auto baseline = h.editor.getScrollMetrics().content_height;
+  const auto row = h.editor.getPositionScreenRect({0, 0}).height;
+  h.editor.setLineCodeLens(0, {{0, "run", "Run"}});
+  CHECK(h.editor.getScrollMetrics().content_height == Catch::Approx(baseline + row));
+  h.editor.buildRenderModel(h.model);
+  REQUIRE(h.editor.getScrollMetrics().content_height == Catch::Approx(baseline + row));
+  h.editor.setBatchLineCodeLens({{0, {}}});
+  CHECK(h.editor.getScrollMetrics().content_height == Catch::Approx(baseline));
+}
 
 TEST_CASE("Repeated CodeLens updates preserve measured wraps without requesting a redraw",
           "[core][decoration][codelens][wrap]") {
@@ -2072,7 +2537,7 @@ TEST_CASE("Clearing all decorations below a wrapped line preserves the visible r
 }
 
 TEST_CASE("Clearing all decorations reflows wrapped lines at the original gutter width",
-          "[core][decoration][wrap][fold][!shouldfail]") {
+          "[core][decoration][wrap][fold]") {
   WrappedDecorationHarness h;
   const auto baseline = h.editor.getScrollMetrics();
   const auto second_line_y = h.editor.getPositionScreenRect({1, 0}).y;
@@ -2085,7 +2550,7 @@ TEST_CASE("Clearing all decorations reflows wrapped lines at the original gutter
 }
 
 TEST_CASE("Clearing all decorations removes offscreen CodeLens height below a wrapped line",
-          "[core][decoration][wrap][!shouldfail]") {
+          "[core][decoration][wrap]") {
   WrappedDecorationHarness h;
   const auto [before, after] = h.clearBelowWrappedLine(true);
   CHECK(after.content_height == Catch::Approx(before.content_height));

@@ -149,6 +149,38 @@ TEST_CASE("EditorCore IME session errors cover SESSION_MISMATCH, READ_ONLY, dupl
   REQUIRE(h.editor.getImeState(tu_session.session_id).result_code == ce::ImeResultCode::SESSION_MISMATCH);
 }
 
+TEST_CASE("IME edits retain offscreen wraps and folds while updating inline decorations", "[core][ime][layout]") {
+  ImeHarness h(std::string(900, 'x') + std::string(100, '\n') + "end");
+  h.editor.setWrapMode(ce::WrapMode::CHAR_BREAK);
+  h.editor.setFoldRegions({{30, 40, true}});
+  h.editor.buildRenderModel(h.model);
+  const auto row = h.editor.getPositionScreenRect({0, 0}).height;
+  REQUIRE(h.editor.getPositionScreenRect({1, 0}).y > 10 * row);
+  h.editor.gotoPosition(100, 0);
+  h.editor.buildRenderModel(h.model);
+  const auto before = h.editor.getScrollMetrics();
+  const auto session = h.editor.beginImeSession(ce::ImeMutationModel::COMMAND);
+  ce::ImeCommand cmd;
+  cmd.kind = ce::ImeCommandKind::UPDATE_COMPOSITION;
+  cmd.text = "ni";
+  REQUIRE(h.editor.applyImeCommands({session.session_id, {cmd}}).handled);
+  REQUIRE(h.editor.hasComposition());
+  h.editor.setLineLinks(100, {{2, 3, "url"}});
+  h.editor.setLineInlayHints(100, {ce::InlayHint::Text(2, "hint")});
+  h.editor.buildRenderModel(h.model);
+  CHECK(h.editor.getScrollMetrics().content_height == Catch::Approx(before.content_height));
+  CHECK(h.editor.getScrollMetrics().scroll_y == Catch::Approx(before.scroll_y));
+  CHECK_FALSE(h.editor.isLineVisible(35));
+  CHECK(h.editor.getLinkTargetAt(100, 2) == "url");
+  cmd.kind = ce::ImeCommandKind::CANCEL_COMPOSITION;
+  cmd.text.clear();
+  REQUIRE(h.editor.applyImeCommands({session.session_id, {cmd}}).handled);
+  h.editor.buildRenderModel(h.model);
+  CHECK(h.doc->getLineU8Text(100) == "end");
+  CHECK(h.editor.getScrollMetrics().content_height == Catch::Approx(before.content_height));
+  CHECK_FALSE(h.editor.isLineVisible(35));
+}
+
 TEST_CASE("IME rejects a composition boundary inside a new CRLF before changing text", "[core][ime][eol]") {
   ImeHarness h("a\rb");
   h.editor.setCursorPosition({1, 0});

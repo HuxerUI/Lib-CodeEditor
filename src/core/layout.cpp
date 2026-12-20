@@ -12,6 +12,18 @@
 
 namespace huxerui::codeeditor {
   namespace {
+    uint32_t phantomContinuationRows(const Vector<PhantomText>& items) {
+      uint32_t rows = 0;
+      for (const auto& item : items) {
+        // The renderer emits a continuation only when there is text after the newline.
+        for (size_t pos = item.text.find('\n'); pos != U8String::npos && pos + 1 < item.text.size();
+             pos = item.text.find('\n', pos + 1)) {
+          ++rows;
+        }
+      }
+      return rows;
+    }
+
     bool isSourceTextRun(const VisualRun& run) {
       return run.type == VisualRunType::TEXT || run.type == VisualRunType::LINK || run.type == VisualRunType::TAB;
     }
@@ -30,8 +42,11 @@ namespace huxerui::codeeditor {
 
   void TextLayout::loadDocument(const SharedPtr<CoreDocument>& document) {
     m_document_ = document;
+    m_diff_state_ = nullptr;
+    updateGutterMetrics_();
     clearLayoutCache_();
     m_known_long_lines_.clear();
+    m_phantom_rows_.clear();
     m_max_line_width_ = 0.0;
     m_max_width_line_ = SIZE_MAX;
     m_max_width_dirty_ = false;
@@ -55,23 +70,18 @@ namespace huxerui::codeeditor {
 
   void TextLayout::setDiffPresentation(const DiffPresentation* diff_state) {
     m_diff_state_ = diff_state;
-    clearLayoutCache_();
-    if (m_document_ != nullptr) {
-      syncNonDefaultRows_();
-    }
+    updateGutterMetrics_();
+    resetLayout();
   }
 
   void TextLayout::setViewport(const Size& viewport) {
-    const bool width_changed = (m_viewport_.width != viewport.width);
-    // Update m_viewport_ before invalidating so syncNonDefaultRows_() computes virtual-wrap
-    // heights against the new viewport width rather than the previous one.
+    const bool width_changed = m_viewport_.width != viewport.width;
+    const bool initialized = !isValidViewportSize(m_viewport_) && isValidViewportSize(viewport);
     m_viewport_ = viewport;
-    if (width_changed) {
-      if (m_wrap_mode_ != WrapMode::NONE) {
-        invalidateAllLines(true);
-      } else {
-        clearLayoutCache_();
-      }
+    if (initialized && m_wrap_mode_ != WrapMode::NONE) {
+      resetLayout();
+    } else if (width_changed) {
+      onTextAreaWidthChanged_();
     }
   }
 
@@ -82,7 +92,7 @@ namespace huxerui::codeeditor {
   void TextLayout::setWrapMode(WrapMode mode) {
     if (m_wrap_mode_ != mode) {
       m_wrap_mode_ = mode;
-      invalidateAllLines(true);
+      resetLayout();
     }
   }
 
@@ -97,7 +107,8 @@ namespace huxerui::codeeditor {
     if (tab_size < 1) tab_size = 1;
     if (m_tab_size_ != tab_size) {
       m_tab_size_ = tab_size;
-      invalidateAllLines(m_wrap_mode_ != WrapMode::NONE);
+      if (m_wrap_mode_ == WrapMode::NONE) invalidateAllLines();
+      else resetLayout();
     }
   }
 
@@ -146,11 +157,7 @@ namespace huxerui::codeeditor {
 
   size_t TextLayout::computeVirtualWrapChunkCols_() const {
     const float char_adv = std::max(1.0f, m_number_width_ > 0.0f ? m_number_width_ : 8.0f);
-    LayoutMetrics metrics = m_layout_metrics_;
-    if (metrics.line_number_width <= 0.0f && m_document_ != nullptr) {
-      metrics.line_number_width = computeLineNumberWidth();
-    }
-    const float text_area_w = std::max(char_adv * 16.0f, m_viewport_.width - metrics.textAreaX());
+    const float text_area_w = std::max(char_adv * 16.0f, m_viewport_.width - m_layout_metrics_.textAreaX());
     return std::max<size_t>(32, static_cast<size_t>(std::floor(text_area_w / char_adv)));
   }
 
@@ -173,9 +180,11 @@ namespace huxerui::codeeditor {
         rows = static_cast<uint32_t>(total_chunks);
       }
     }
-    if (!m_document_->getDecorations().getLineCodeLens(line).empty()) {
-      ++rows;
-    }
+    // Virtualized lines render a slice without CodeLens or phantom continuation rows.
+    const auto& decorations = m_document_->getDecorations();
+    uint32_t extra = decorations.getLineCodeLens(line).empty() ? 0 : 1;
+    if (decorations.hasPhantomTexts()) extra += phantomRows_(line, decorations.getLinePhantomTexts(line));
+    if (extra && m_document_->getLineColumns(line) <= kLongLineColumnThreshold) rows += extra;
     if (m_diff_state_ != nullptr) {
       if (const auto it = m_diff_state_->removed_before_line.find(line);
           it != m_diff_state_->removed_before_line.end()) {
@@ -204,46 +213,11 @@ namespace huxerui::codeeditor {
       return;
     }
 
-    const Decorations& decorations = m_document_->getDecorations();
-    for (const CollapsedFoldInterval& iv : decorations.getCollapsedIntervals()) {
-      if (iv.hidden_start < line_count) {
-        const size_t end = std::min(iv.hidden_end, line_count - 1);
-        m_height_tree_.setRangeRows(iv.hidden_start, end - iv.hidden_start + 1, 0);
-      }
-    }
-
-    if (m_diff_state_ != nullptr) {
-      for (const auto& [start_line, banner] : m_diff_state_->collapsed_at_line) {
-        if (banner.end_line > start_line && start_line + 1 < line_count) {
-          const size_t hidden_end = std::min(banner.end_line, line_count - 1);
-          m_height_tree_.setRangeRows(start_line + 1, hidden_end - start_line, 0);
-        }
-      }
-      for (const auto& [line, removed] : m_diff_state_->removed_before_line) {
-        if (line < line_count && !removed.empty()) {
-          m_height_tree_.setLineRows(line, estimateDefaultVisualRows_(line));
-        }
-      }
-      for (const auto& [line, spacers] : m_diff_state_->spacers_before_line) {
-        if (line < line_count && spacers > 0) {
-          m_height_tree_.setLineRows(line, estimateDefaultVisualRows_(line));
-        }
-      }
-      if (m_diff_state_->removed_after_last_line.size() > 0 || m_diff_state_->spacers_after_last_line > 0) {
-        m_height_tree_.setLineRows(line_count - 1, estimateDefaultVisualRows_(line_count - 1));
-      }
-    }
-
-    decorations.forEachCodeLens([&](size_t line, const Vector<CodeLensItem>& items) {
-      if (line < line_count && !items.empty()) {
-        m_height_tree_.setLineRows(line, estimateDefaultVisualRows_(line));
-      }
-    });
+    applyRowEstimates_(false);
 
     if (m_wrap_mode_ != WrapMode::NONE && isValidViewportSize(m_viewport_)) {
-      // Seed virtual-wrap heights for ultra-long lines immediately so scroll bounds are accurate
-      // before first layout. Small/medium docs scan directly; huge docs (e.g. 1M lines) update
-      // only lines tracked in m_known_long_lines_ to stay O(1).
+      // Seed virtual heights before the first frame. For large documents, only revisit known
+      // long lines and discover others as they enter the viewport.
       constexpr size_t kMaxDirectLongLineScan = 4096;
       if (line_count <= kMaxDirectLongLineScan) {
         m_known_long_lines_.clear();
@@ -269,6 +243,49 @@ namespace huxerui::codeeditor {
         }
       }
     }
+  }
+
+  void TextLayout::applyRowEstimates_(bool preserve_measured) {
+    const size_t line_count = m_height_tree_.totalLines();
+    // Newly exposed lines start at one row. During a fold update, skip hidden lines (zero rows)
+    // and preserve any measured heights above that baseline.
+    const auto seed = [&](size_t line) {
+      if (!preserve_measured || m_height_tree_.getLineRows(line) == 1) {
+        m_height_tree_.setLineRows(line, estimateDefaultVisualRows_(line));
+      }
+    };
+    const Decorations& decorations = m_document_->getDecorations();
+    for (const CollapsedFoldInterval& iv : decorations.getCollapsedIntervals()) {
+      if (iv.hidden_start < line_count) {
+        const size_t end = std::min(iv.hidden_end, line_count - 1);
+        m_height_tree_.setRangeRows(iv.hidden_start, end - iv.hidden_start + 1, 0);
+      }
+    }
+
+    if (m_diff_state_ != nullptr) {
+      for (const auto& [start_line, banner] : m_diff_state_->collapsed_at_line) {
+        if (banner.end_line > start_line && start_line + 1 < line_count) {
+          const size_t hidden_end = std::min(banner.end_line, line_count - 1);
+          m_height_tree_.setRangeRows(start_line + 1, hidden_end - start_line, 0);
+        }
+      }
+      for (const auto& [line, removed] : m_diff_state_->removed_before_line) {
+        if (line < line_count && !removed.empty()) {
+          seed(line);
+        }
+      }
+      for (const auto& [line, spacers] : m_diff_state_->spacers_before_line) {
+        if (line < line_count && spacers > 0) {
+          seed(line);
+        }
+      }
+      if (m_diff_state_->removed_after_last_line.size() > 0 || m_diff_state_->spacers_after_last_line > 0) {
+        seed(line_count - 1);
+      }
+    }
+
+    decorations.forEachCodeLens([&](size_t line, const auto&) { seed(line); });
+    decorations.forEachPhantomText([&](size_t line, const auto&) { seed(line); });
   }
 
   void TextLayout::observeLineWidth_(size_t line, double width) {
@@ -331,7 +348,7 @@ namespace huxerui::codeeditor {
     out_cached.total_columns = total_cols;
     out_cached.char_advance = char_adv;
 
-    // Build prefix diff/CodeLens lines (same as normal lines)
+    // Build diff rows preceding the visible slice.
     float local_y = 0.0f;
     size_t prefix_rows = 0;
     if (m_diff_state_ != nullptr) {
@@ -704,7 +721,7 @@ namespace huxerui::codeeditor {
 
     if (isLineHidden_(index)) {
       m_height_tree_.setLineRows(index, 0);
-      invalidateLine(index, false);
+      invalidateLine(index);
       return m_empty_cached_layout_;
     }
 
@@ -754,13 +771,8 @@ namespace huxerui::codeeditor {
     if (m_document_->getLineCount() == 0) {
       return {};
     }
-    m_layout_metrics_.line_number_width = computeLineNumberWidth();
-    const bool show_dual_numbers = m_diff_state_ != nullptr && m_diff_state_->show_dual_line_numbers;
-    const bool show_diff_markers = m_diff_state_ != nullptr && m_diff_state_->show_gutter_markers;
-    m_layout_metrics_.secondary_line_number_width =
-        show_dual_numbers ? (m_layout_metrics_.line_number_width + m_number_width_ * 0.8f) : 0.0f;
-    m_layout_metrics_.diff_marker_width = show_diff_markers ? (m_number_width_ * 1.4f) : 0.0f;
-
+    const bool show_dual_numbers = m_layout_metrics_.secondary_line_number_width > 0;
+    const bool show_diff_markers = m_layout_metrics_.diff_marker_width > 0;
     VisibleLineInfo visible_line_info = resolveVisibleLines();
     const double scroll_x = m_view_state_.scroll_x;
     const double scroll_y = m_view_state_.scroll_y;
@@ -768,6 +780,7 @@ namespace huxerui::codeeditor {
     const float line_height = getLineHeight();
     const float top_padding = (line_height - m_layout_metrics_.font_height) * 0.5f;
     const float split_x = m_layout_metrics_.gutterWidth();
+    const float text_area_x = m_layout_metrics_.textAreaX();
     const bool gutter_sticky = m_layout_metrics_.gutter_sticky;
     const float gutter_offset = gutter_sticky ? 0.0f : static_cast<float>(-scroll_x);
 
@@ -804,14 +817,10 @@ namespace huxerui::codeeditor {
         visual_line.line_number_position.y = baseline_y;
         for (VisualRun& run : visual_line.runs) {
           run.y = baseline_y;
+          if (is_wrap_mode) run.x += text_area_x;
         }
         if (!is_wrap_mode) {
           cropVisualLineRuns(visual_line, scroll_x, cached.window_base_x);
-        } else {
-          const float text_area_x = m_layout_metrics_.textAreaX();
-          for (VisualRun& run : visual_line.runs) {
-            run.x += text_area_x;
-          }
         }
         if (visual_line.owns_gutter_semantics) {
           visual_line.line_number = static_cast<int32_t>(i + 1);
@@ -1434,7 +1443,15 @@ namespace huxerui::codeeditor {
 
   double TextLayout::getMaxLineWidth() {
     if (m_max_width_dirty_) {
+      // An empty cache is not evidence that a horizontally scrolled document became narrow.
+      const size_t widest = m_max_width_line_;
       recomputeMaxWidthFromCache_();
+      if (m_view_state_.scroll_x > 0 && m_document_ && widest < m_document_->getLineCount()) {
+        layoutLine(widest);
+        if (m_max_line_width_ < m_view_state_.scroll_x + m_viewport_.width - m_layout_metrics_.textAreaX()) {
+          resolveVisibleLines();
+        }
+      }
     }
     return m_max_line_width_;
   }
@@ -1478,14 +1495,34 @@ namespace huxerui::codeeditor {
     setViewState(view_state);
   }
 
+  TextLayout::ViewportAnchor TextLayout::captureViewportAnchor() const {
+    const double y = m_view_state_.scroll_y;
+    if (y <= 0 || !isValidViewportSize(m_viewport_)) return {};
+    const size_t line = findLineAtDocumentY(y);
+    const bool virtual_wrap = m_wrap_mode_ != WrapMode::NONE && m_known_long_lines_.contains(line);
+    return {line, y - getLineStartY(line), virtual_wrap ? computeVirtualWrapChunkCols_() : 0};
+  }
+
+  void TextLayout::restoreViewportAnchor(ViewState& view_state, const ViewportAnchor& anchor) {
+    if (view_state.scroll_y > 0 && isValidViewportSize(m_viewport_)) {
+      double offset = anchor.offset;
+      if (anchor.chunk_cols) {
+        // Map the first visible column to the new chunk, retaining its fractional row offset.
+        const double height = std::max(1.0, static_cast<double>(getLineHeight()));
+        const size_t row = static_cast<size_t>(offset / height);
+        const size_t new_row = row * anchor.chunk_cols / computeVirtualWrapChunkCols_();
+        offset += (static_cast<double>(new_row) - row) * height;
+      }
+      view_state.scroll_y = getLineStartY(anchor.line) + offset;
+    }
+    normalizeViewState(view_state);
+  }
+
   void TextLayout::resetMeasurer() {
     PERF_TIMER("resetMeasurer");
     m_text_widths_.clear();
     m_prev_text_widths_.clear();
-    clearLayoutCache_();
-    m_max_line_width_ = 0.0;
-    m_max_width_line_ = SIZE_MAX;
-    m_max_width_dirty_ = false;
+    invalidateAllLines();
     CoreFontMetrics metrics = m_measurer_->getFontMetrics();
     m_layout_metrics_.font_height = metrics.descent - metrics.ascent;
     m_layout_metrics_.font_ascent = -metrics.ascent;
@@ -1508,6 +1545,7 @@ namespace huxerui::codeeditor {
     LOGD("m_is_monospace_: %s", m_is_monospace_ ? "true" : "false");
     m_number_width_ = m_measurer_->measureWidth("9", FONT_STYLE_NORMAL);
     m_space_width_ = m_measurer_->measureWidth(" ", FONT_STYLE_NORMAL);
+    updateGutterMetrics_();
     m_layout_metrics_.inlay_hint_padding = std::round(m_layout_metrics_.font_height * 0.15f);
     m_layout_metrics_.inlay_hint_margin = std::round(m_layout_metrics_.font_height * 0.1f);
   }
@@ -1516,7 +1554,43 @@ namespace huxerui::codeeditor {
     return m_layout_metrics_;
   }
 
-  void TextLayout::invalidateLine(size_t line, bool refresh_height) {
+  void TextLayout::setGutterMetrics(const LayoutMetrics& metrics) {
+    const float old_x = m_layout_metrics_.textAreaX();
+    m_layout_metrics_ = metrics;
+    if (old_x != m_layout_metrics_.textAreaX()) onTextAreaWidthChanged_();
+  }
+
+  void TextLayout::syncGutter() {
+    const float old_x = m_layout_metrics_.textAreaX();
+    updateGutterMetrics_();
+    if (old_x != m_layout_metrics_.textAreaX()) onTextAreaWidthChanged_();
+  }
+
+  void TextLayout::updateGutterMetrics_() {
+    if (!m_document_) return;
+    m_layout_metrics_.has_fold_regions = !m_document_->getDecorations().getFoldRegions().empty();
+    m_layout_metrics_.line_number_width = computeLineNumberWidth();
+    const bool show_dual_numbers = m_diff_state_ != nullptr && m_diff_state_->show_dual_line_numbers;
+    const bool show_diff_markers = m_diff_state_ != nullptr && m_diff_state_->show_gutter_markers;
+    m_layout_metrics_.secondary_line_number_width =
+        show_dual_numbers ? (m_layout_metrics_.line_number_width + m_number_width_ * 0.8f) : 0.0f;
+    m_layout_metrics_.diff_marker_width = show_diff_markers ? (m_number_width_ * 1.4f) : 0.0f;
+  }
+
+  void TextLayout::onTextAreaWidthChanged_() {
+    // Normal lines keep their measured heights until visible. Virtual rows are exact from column counts.
+    if (m_wrap_mode_ == WrapMode::NONE) return;
+    clearLayoutCache_();
+    refreshVirtualRows_();
+  }
+
+  void TextLayout::refreshVirtualRows_() {
+    for (size_t line : m_known_long_lines_) {
+      m_height_tree_.setLineRows(line, estimateDefaultVisualRows_(line));
+    }
+  }
+
+  void TextLayout::invalidateLine(size_t line) {
     auto it = m_layout_index_.find(line);
     if (it != m_layout_index_.end()) {
       m_layout_lru_.erase(it->second);
@@ -1525,19 +1599,58 @@ namespace huxerui::codeeditor {
     if (line == m_max_width_line_) {
       m_max_width_dirty_ = true;
     }
-    if (refresh_height && m_document_ != nullptr && line < m_document_->getLineCount()) {
-      m_height_tree_.setLineRows(line, estimateDefaultVisualRows_(line));
-    }
   }
 
-  void TextLayout::invalidateAllLines(bool reset_heights) {
+  void TextLayout::invalidateAllLines() {
     clearLayoutCache_();
     m_max_line_width_ = 0.0;
-    m_max_width_line_ = SIZE_MAX;
-    m_max_width_dirty_ = false;
-    if (reset_heights && m_document_ != nullptr) {
-      syncNonDefaultRows_();
+    m_max_width_dirty_ = m_wrap_mode_ == WrapMode::NONE && m_view_state_.scroll_x > 0;
+    if (!m_max_width_dirty_) m_max_width_line_ = SIZE_MAX;
+  }
+
+  void TextLayout::resetLayout() {
+    invalidateAllLines();
+    m_phantom_rows_.clear();
+    syncNonDefaultRows_();
+  }
+
+  void TextLayout::adjustDecorationRows(size_t line, uint32_t before, uint32_t after) {
+    if (before == after) return;
+    const uint32_t rows = m_height_tree_.getLineRows(line);
+    if (!rows || (m_diff_state_ && m_diff_state_->collapsed_at_line.contains(line))) return;
+    if (m_document_->getLineColumns(line) > kLongLineColumnThreshold) return;
+    // Preserve measured wraps and other decorations. Even a stale estimate must leave one content row.
+    m_height_tree_.setLineRows(line, rows - std::min(rows - 1, before) + after);
+  }
+
+  uint32_t TextLayout::phantomRows_(size_t line, const Vector<PhantomText>& items) const {
+    if (const auto* measured = m_phantom_rows_.find(line)) return *measured;
+    return phantomContinuationRows(items);
+  }
+
+  void TextLayout::adjustPhantomTextRows(size_t line, const Vector<PhantomText>& before,
+                                         const Vector<PhantomText>& after) {
+    // The cached count belongs to the old text. The new continuations may wrap differently.
+    adjustDecorationRows(line, phantomRows_(line, before), phantomContinuationRows(after));
+    m_phantom_rows_.erase(line);
+  }
+
+  void TextLayout::removePhantomTextRows() {
+    m_document_->getDecorations().forEachPhantomText([&](size_t line, const auto& items) {
+      adjustPhantomTextRows(line, items, {});
+    });
+  }
+
+  void TextLayout::removeCodeLensRows() {
+    const auto& decorations = m_document_->getDecorations();
+    if (!decorations.hasCodeLens()) return;
+    // With no other source of variable heights, the result is exactly one row per line.
+    if (m_wrap_mode_ == WrapMode::NONE && !m_diff_state_ && !decorations.hasPhantomTexts()
+        && decorations.getCollapsedIntervals().empty()) {
+      m_height_tree_.resetUniform(m_height_tree_.totalLines());
+      return;
     }
+    decorations.forEachCodeLens([&](size_t line, const auto&) { adjustDecorationRows(line, 1, 0); });
   }
 
   void TextLayout::adjustForEdit(const TextRange& old_range, const TextPosition& new_end) {
@@ -1549,6 +1662,10 @@ namespace huxerui::codeeditor {
     const size_t new_end_line = new_end.line;
     const int64_t line_delta = static_cast<int64_t>(new_end_line) - static_cast<int64_t>(old_end);
 
+    if (!m_phantom_rows_.empty()) {
+      m_phantom_rows_.erase(old_start);
+      m_phantom_rows_.adjustLinesForEdit(old_start, old_end, line_delta);
+    }
     m_height_tree_.adjustForEdit(old_start, old_end, new_end_line);
     if (old_start < m_document_->getLineCount()) {
       m_height_tree_.setLineRows(old_start, estimateDefaultVisualRows_(old_start));
@@ -1558,7 +1675,7 @@ namespace huxerui::codeeditor {
     }
 
     if (line_delta == 0 && old_start == old_end) {
-      invalidateLine(old_start, false);
+      invalidateLine(old_start);
       if (old_start < m_document_->getLineCount()) {
         if (m_document_->getLineColumns(old_start) > kLongLineColumnThreshold) {
           m_known_long_lines_.insert(old_start);
@@ -1615,42 +1732,26 @@ namespace huxerui::codeeditor {
     }
   }
 
-  void TextLayout::syncFoldHiddenRanges() {
-    // Preserve measured wrapped row counts for cached normal lines across fold re-sync so
-    // non-collapsed fold updates do not reset LineHeightTree to 1 row/line and clamp scroll_y.
-    Vector<std::pair<size_t, uint32_t>> preserved_wrapped_rows;
-    if (m_wrap_mode_ != WrapMode::NONE && m_document_ != nullptr) {
-      preserved_wrapped_rows.reserve(m_layout_lru_.size());
-      for (const auto& [line, cached] : m_layout_lru_) {
-        if (!cached.is_long_line && cached.visual_rows > 1) {
-          preserved_wrapped_rows.emplace_back(line, cached.visual_rows);
-        }
-      }
-    }
-    clearLayoutCache_();
-    syncNonDefaultRows_();
-    if (!preserved_wrapped_rows.empty() && m_document_ != nullptr) {
-      const size_t line_count = m_document_->getLineCount();
-      const Decorations& decorations = m_document_->getDecorations();
-      for (const auto& [line, rows] : preserved_wrapped_rows) {
-        if (line >= line_count || isLineHidden_(line)) {
-          continue;
-        }
-        if (m_diff_state_ != nullptr && m_diff_state_->collapsed_at_line.contains(line)) {
-          continue;
-        }
-        if (decorations.getFoldStateForLine(line) == 2) {
-          continue;
-        }
-        m_height_tree_.setLineRows(line, rows);
-      }
-    }
-  }
+  void TextLayout::syncFoldHiddenRanges(const Vector<CollapsedFoldInterval>& previously_hidden) {
+    updateGutterMetrics_();
+    invalidateAllLines();
 
-  void TextLayout::invalidateContentMetrics(size_t from_line) {
-    if (m_document_ != nullptr && from_line < m_document_->getLineCount()) {
-      invalidateLine(from_line, true);
+    // The old fold intervals are disjoint. If adding back one row per hidden line restores the
+    // logical line count, a uniform reset is safe unless a diff hides additional lines.
+    const size_t count = m_height_tree_.totalLines();
+    uint64_t restored = m_height_tree_.totalVisualRows();
+    for (const auto& range : previously_hidden) {
+      if (range.hidden_start < count) restored += std::min(count - 1, range.hidden_end) - range.hidden_start + 1;
     }
+    if (!m_diff_state_ && restored == count) {
+      m_height_tree_.resetUniform(count);
+    } else {
+      for (const auto& range : previously_hidden) {
+        m_height_tree_.setRangeRows(range.hidden_start, range.hidden_end - range.hidden_start + 1, 1);
+      }
+    }
+    applyRowEstimates_(true);
+    if (m_wrap_mode_ != WrapMode::NONE) refreshVirtualRows_();
   }
 
   bool TextLayout::buildFoldTailProjection(const FoldRegion& region, FoldTailProjection& out_projection) {
@@ -1914,7 +2015,6 @@ namespace huxerui::codeeditor {
     const double viewport_bottom = scroll_y + static_cast<double>(m_viewport_.height);
 
     const size_t first_line = std::min(findLineAtDocumentY(scroll_y), size - 1);
-    layoutLine(first_line);
     const float first_y = static_cast<float>(getLineStartY(first_line) - scroll_y);
 
     size_t last_line = first_line;
@@ -2217,6 +2317,7 @@ namespace huxerui::codeeditor {
 
     // Handle cross-line phantom text continuation (2nd, 3rd... lines), each segment also wraps
     const auto& phantom_texts = decorations.phantom_texts;
+    const size_t continuation_start = out_visual_lines.size();
     for (const auto& phantom : phantom_texts) {
       size_t nl_pos = phantom.text.find('\n');
       if (nl_pos == U8String::npos) continue;
@@ -2272,6 +2373,10 @@ namespace huxerui::codeeditor {
           }
         }
       }
+    }
+
+    if (m_wrap_mode_ != WrapMode::NONE && out_visual_lines.size() > continuation_start) {
+      m_phantom_rows_.set(line_index, static_cast<uint32_t>(out_visual_lines.size() - continuation_start));
     }
 
     // Trailing removed lines or side-by-side spacers anchored after the last logical line.

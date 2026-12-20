@@ -21,7 +21,11 @@ namespace huxerui::codeeditor {
 
     void collectVisibleRangeEffectSourceLines(const EditorRenderModel& model, TextLayout& text_layout,
                                               HashSet<size_t>& out_source_lines) {
+      // Consecutive wrapped rows share the same source line and fold projection.
+      size_t previous_line = SIZE_MAX;
       for (const VisualLine& visual_line : model.lines) {
+        if (visual_line.logical_line == previous_line) continue;
+        previous_line = visual_line.logical_line;
         out_source_lines.insert(visual_line.logical_line);
 
         TextRange projected_range;
