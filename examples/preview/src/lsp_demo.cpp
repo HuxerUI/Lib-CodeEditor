@@ -35,6 +35,7 @@ void LspDemo::Start(std::optional<std::string> new_path) {
       self->binding_.emplace(*self->client_, self->editor_, ce::LspEditorOptions{
           .semantic_highlighting = true,
           .inlay_hints = true,
+          .document_highlights = true,
       });
       // clangd identifies the unsaved buffer by URI. No source file is written to disk.
       if (!self->binding_->OpenDocument(self->directory_.Child("language_server.cpp").ToUri(), "cpp")) {

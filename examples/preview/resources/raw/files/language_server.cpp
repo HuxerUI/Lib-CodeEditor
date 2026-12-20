@@ -20,6 +20,7 @@ Point translate(Point point, Point offset) {
 }
 
 int main() {
+  // Rest the caret on origin to highlight its uses.
   Point origin{3, 4};
   // Look for inferred types and parameter names from clangd.
   auto target = translate(origin, 2, 1);
