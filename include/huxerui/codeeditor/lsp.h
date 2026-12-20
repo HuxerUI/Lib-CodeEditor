@@ -1,0 +1,57 @@
+#pragma once
+
+/// @file
+/// @brief Optional desktop language server integration for CodeEditor.
+
+#include <huxerui/data.h>
+#include <huxerui/task.h>
+
+#include <chrono>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace huxerui::codeeditor {
+
+/// @brief Configuration of one trusted desktop language server.
+struct LspClientOptions {
+  /// Program to launch directly, without a shell.
+  std::string executable;
+  /// Separate arguments, excluding the program name.
+  std::vector<std::string> arguments;
+  /// Workspace root, or no root for single-file operation.
+  std::optional<Uri> root_uri;
+  /// Deadline for individual requests, including initialization and shutdown.
+  std::chrono::milliseconds request_timeout{15000};
+};
+
+namespace detail {
+class LspSession;
+}
+
+/// @brief One workspace connection. Use on the HuxerUI application thread.
+/// Await StopAsync before releasing the client for graceful shutdown.
+/// Launch, transport and protocol errors propagate as exceptions at co_await.
+class LspClient {
+ public:
+  explicit LspClient(LspClientOptions options);
+  ~LspClient();
+  LspClient(const LspClient&) = delete;
+  LspClient& operator=(const LspClient&) = delete;
+
+  /// Starts the server and negotiates capabilities. Only one start may be pending.
+  Task<void> StartAsync();
+
+  /// Performs the shutdown handshake, or aborts an unfinished start.
+  Task<void> StopAsync();
+
+  /// Whether the initialized session currently accepts document changes and requests.
+  bool IsRunning() const noexcept;
+
+ private:
+  LspClientOptions options_;
+  std::shared_ptr<detail::LspSession> session_;
+};
+
+}  // namespace huxerui::codeeditor

@@ -1,0 +1,194 @@
+#include <huxerui/codeeditor/lsp.h>
+
+#include "session.h"
+
+#include <stdexcept>
+#include <utility>
+
+namespace huxerui::codeeditor {
+namespace detail {
+namespace {
+
+// Task cancellation destroys the suspended frame without entering a catch clause.
+struct CloseOnExit {
+  LspSession* session;
+  ~CloseOnExit() {
+    if (session) session->Close();
+  }
+};
+
+}  // namespace
+
+LspSession::LspSession(LspClientOptions options) : options_(std::move(options)) {}
+
+Task<void> LspSession::Start() {
+  phase_ = Phase::Starting;
+  CloseOnExit cleanup{this};
+  tasks_ = UseApplicationTaskScope();
+  auto process = co_await io_.Run(ServerProcess::Launch, options_.executable, options_.arguments);
+  if (Closed()) throw std::runtime_error("LSP start cancelled");
+  process_ = process;
+  tasks_.Launch([weak = weak_from_this(), process, io = io_]() -> Task<void> {
+    auto reader = std::make_shared<MessageReader>();
+    try {
+      for (;;) {
+        auto message = co_await io.Run([reader, process] { return Json::parse(reader->Read(*process)); });
+        auto session = weak.lock();
+        if (!session || session->Closed()) co_return;
+        session->Dispatch(std::move(message));
+      }
+    } catch (...) {
+      if (auto session = weak.lock(); session && session->phase_ != Phase::Exiting) {
+        session->Close(std::current_exception());
+      }
+    }
+  });
+
+  Json params = {{"processId", nullptr}, {"rootUri", nullptr},
+                 {"capabilities", {{"general", {{"positionEncodings", {"utf-16"}}}}}}};
+  if (options_.root_uri) params["rootUri"] = std::string(options_.root_uri->ToString());
+  auto result = co_await Request("initialize", std::move(params));
+  capabilities_ = result.at("capabilities");
+  if (capabilities_.value("positionEncoding", "utf-16") != "utf-16") {
+    throw std::runtime_error("LSP server did not negotiate UTF-16 positions");
+  }
+  Notify("initialized", Json::object());
+  phase_ = Phase::Ready;
+  cleanup.session = nullptr;
+}
+
+Task<void> LspSession::Stop() {
+  if (Closed()) co_return;
+  if (phase_ == Phase::Starting) {
+    Close();
+    co_return;
+  }
+  if (!Running()) throw std::logic_error("LSP shutdown already pending");
+  phase_ = Phase::Stopping;
+  CloseOnExit cleanup{this};
+  co_await Request("shutdown", nullptr);
+  if (Closed()) throw std::runtime_error("Language server closed before exit");
+  phase_ = Phase::Exiting;
+  co_await io_.Run([process = process_] {
+    WriteMessage(*process, R"({"jsonrpc":"2.0","method":"exit"})");
+    process->WaitForExit();
+  });
+}
+
+void LspSession::Close(std::exception_ptr error) {
+  if (Closed()) return;
+  phase_ = Phase::Idle;
+  if (process_) process_->Abort();
+  process_.reset();
+  outgoing_.clear();
+  if (!error) error = std::make_exception_ptr(std::runtime_error("Language server stopped"));
+  for (auto& [id, request] : pending_) {
+    request.timeout.Cancel();
+    request.reply.Fail(error);
+  }
+  pending_.clear();
+}
+
+void LspSession::Enqueue(std::function<Json()> make) {
+  if (!process_) throw std::runtime_error("No language server");
+  outgoing_.push_back(std::move(make));
+  // The first entry stays queued until written. Later changes and requests cannot overtake it.
+  if (outgoing_.size() != 1) return;
+  tasks_.Launch([weak = weak_from_this(), process = process_, io = io_]() -> Task<void> {
+    try {
+      while (auto session = weak.lock()) {
+        if (session->outgoing_.empty()) break;
+        auto make_message = std::move(session->outgoing_.front());
+        co_await io.Run([process, make = std::move(make_message)] { WriteMessage(*process, make().dump()); });
+        if (session->Closed()) break;
+        session->outgoing_.pop_front();
+      }
+    } catch (...) {
+      if (auto session = weak.lock()) session->Close(std::current_exception());
+    }
+  });
+}
+
+void LspSession::Send(Json message) {
+  message["jsonrpc"] = "2.0";
+  Enqueue([message = std::move(message)]() mutable { return std::move(message); });
+}
+
+void LspSession::Notify(std::string method, Json params) {
+  Send({{"method", std::move(method)}, {"params", std::move(params)}});
+}
+
+Task<Json> LspSession::Request(std::string method, Json params) {
+  return AwaitCallback<Json>([self = shared_from_this(), method = std::move(method), params = std::move(params)]
+                             (CallbackCompletion<Json> reply) mutable {
+    const int id = self->next_id_++;
+    const auto weak = self->weak_from_this();
+    self->Send({{"id", id}, {"method", std::move(method)}, {"params", std::move(params)}});
+    auto timer = self->tasks_.Launch([weak, id, delay = self->options_.request_timeout]() -> Task<void> {
+      co_await Delay(delay);
+      if (auto session = weak.lock()) session->Cancel(id);
+    });
+    self->pending_.emplace(id, Pending{reply, timer});
+    return [weak, id]() noexcept {
+      if (auto session = weak.lock()) session->Cancel(id);
+    };
+  });
+}
+
+void LspSession::Cancel(int id) {
+  auto request = pending_.extract(id);
+  if (!request) return;
+  request.mapped().timeout.Cancel();
+  request.mapped().reply.Fail(std::make_exception_ptr(std::runtime_error("LSP request timed out")));
+  try {
+    Notify("$/cancelRequest", {{"id", id}});
+  } catch (...) {
+    Close(std::current_exception());
+  }
+}
+
+void LspSession::Dispatch(Json message) {
+  if (message.at("jsonrpc") != "2.0") throw std::runtime_error("Invalid JSON-RPC version");
+  if (message.contains("method")) {
+    if (message.contains("id")) {
+      Send({{"id", message["id"]}, {"error", {{"code", -32601}, {"message", "Method not supported"}}}});
+    }
+    return;
+  }
+  if (!message.contains("id") || !message["id"].is_number_integer()) return;
+  auto request = pending_.extract(message["id"].get<int>());
+  if (!request) return;
+  request.mapped().timeout.Cancel();
+  if (message.contains("result")) {
+    request.mapped().reply.Complete(std::move(message["result"]));
+  } else {
+    request.mapped().reply.Fail(std::make_exception_ptr(std::runtime_error(message["error"].dump())));
+  }
+}
+
+}  // namespace detail
+
+LspClient::LspClient(LspClientOptions options) : options_(std::move(options)) {
+  if (options_.executable.empty() || options_.request_timeout.count() <= 0) {
+    throw std::invalid_argument("A server executable and positive LSP request timeout are required");
+  }
+}
+
+LspClient::~LspClient() {
+  if (session_) session_->Close();
+}
+
+Task<void> LspClient::StartAsync() {
+  if (session_ && !session_->Closed()) throw std::logic_error("Language server already started");
+  auto session = std::make_shared<detail::LspSession>(options_);
+  session_ = session;
+  co_await session->Start();
+}
+
+Task<void> LspClient::StopAsync() {
+  if (auto session = session_) co_await session->Stop();
+}
+
+bool LspClient::IsRunning() const noexcept { return session_ && session_->Running(); }
+
+}  // namespace huxerui::codeeditor
