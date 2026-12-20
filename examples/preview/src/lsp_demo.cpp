@@ -316,7 +316,11 @@ bool LspDemo::HandleKey(const KeyEvent& event) {
     return true;
   }
   if (keys == KeyModifiers{.shift = true} && event.key == Key::F12) {
-    FindReferences();
+    ShowLocations(LocationList::References);
+    return true;
+  }
+  if ((keys.control || keys.meta) && !keys.alt && keys.shift && event.key == Key::O) {
+    ShowLocations(LocationList::Symbols);
     return true;
   }
   if ((keys.control || keys.meta) && !keys.alt && !keys.shift && event.key == Key::Period) {
@@ -412,6 +416,17 @@ struct LocationRow {
   ce::TextRange range;
   std::string text;
 };
+
+void AppendSymbols(std::vector<LocationRow>& rows, const std::vector<ce::LspDocumentSymbol>& symbols,
+                   const std::string& parent = {}) {
+  for (const auto& symbol : symbols) {
+    const auto& scope = parent.empty() ? symbol.container_name : parent;
+    const auto name = scope.empty() ? symbol.name : scope + "::" + symbol.name;
+    // clangd's detail contains the type or full overload signature. Jump only to the name.
+    rows.push_back({symbol.selection_range, symbol.detail.empty() ? name : name + "  " + symbol.detail});
+    AppendSymbols(rows, symbol.children, name);
+  }
+}
 
 [[huxerui::composable]]
 View LocationDialog(DialogContext dialog, std::string title, const std::vector<LocationRow>& rows,
@@ -520,34 +535,42 @@ View PathDialog(DialogContext dialog, std::shared_ptr<LspDemo> server) {
 
 }  // namespace
 
-void LspDemo::FindReferences() {
+void LspDemo::ShowLocations(LocationList list) {
   const auto caret = editor_.GetCursorPosition();
   if (!caret || !IsReady()) return;
   HideTip();
   editor_.DismissCompletion();
   command_.Cancel();
-  command_ = tasks_.Launch([self = shared_from_this(), position = *caret]() -> Task<void> {
+  command_ = tasks_.Launch([self = shared_from_this(), position = *caret, list]() -> Task<void> {
     try {
       const auto version = self->binding_->GetVersion();
-      const auto references = co_await self->binding_->ReferencesAsync(position, false);
-      if (!self->IsCurrent(version, position)) co_return;
-      const auto document = self->editor_.GetDocument();
-      if (!document) co_return;
+      const bool symbols = list == LocationList::Symbols;
       std::vector<LocationRow> rows;
-      for (const auto& reference : references) {
-        const auto start = reference.range.start;
-        if (!self->IsSample(reference.uri) || start.line >= document->GetLineCount()) continue;
-        // Keep the match in view without copying an entire long line for each occurrence.
-        const auto column = start.column > 24 ? start.column - 24 : 0;
-        rows.push_back({reference.range, document->GetLineSlice(start.line, column, 96)});
+      if (symbols) {
+        const auto outline = co_await self->binding_->DocumentSymbolsAsync();
+        if (!self->IsCurrent(version, position)) co_return;
+        AppendSymbols(rows, outline);
+      } else {
+        const auto references = co_await self->binding_->ReferencesAsync(position, false);
+        if (!self->IsCurrent(version, position)) co_return;
+        const auto document = self->editor_.GetDocument();
+        if (!document) co_return;
+        for (const auto& reference : references) {
+          const auto start = reference.range.start;
+          if (!self->IsSample(reference.uri) || start.line >= document->GetLineCount()) continue;
+          // Keep the match in view without copying an entire long line for each occurrence.
+          const auto column = start.column > 24 ? start.column - 24 : 0;
+          rows.push_back({reference.range, document->GetLineSlice(start.line, column, 96)});
+        }
       }
       if (rows.empty()) {
-        self->status_ = "No references in this file";
+        self->status_ = symbols ? "No symbols in this file" : "No references in this file";
         co_return;
       }
       std::ranges::sort(rows, [](const auto& a, const auto& b) { return a.range.start < b.range.start; });
-      self->ui.dialogs.Show([self, version, position, rows = std::move(rows)](DialogContext dialog) {
-        return LocationDialog(dialog, "Find references", rows, [self, version, position](ce::TextRange range) {
+      const auto title = symbols ? "Document symbols" : "Find references";
+      self->ui.dialogs.Show([self, version, position, title, rows = std::move(rows)](DialogContext dialog) {
+        return LocationDialog(dialog, title, rows, [self, version, position](ce::TextRange range) {
           if (!self->IsCurrent(version, position)) return;
           self->editor_.SetSelection(range);
           self->editor_.ScrollToLine(range.start.line);
@@ -630,12 +653,16 @@ View LanguageServerStatus(std::shared_ptr<LspDemo> server) {
   const auto& anchor = server->ui.status_anchor;
   const auto& dialogs = server->ui.dialogs;
   return Text(server->label).Style({Font::System(11.0F), UseTheme().colors.primary})
-      .With(anchor, Padding(EdgeInsets::Symmetric(5.0F, 2.0F)), PointerCursor(PointerCursorKind::Hand))
+      .With(anchor, PreventFocusChange{}, Padding(EdgeInsets::Symmetric(5.0F, 2.0F)),
+            PointerCursor(PointerCursorKind::Hand))
       .OnClick([server, menu, anchor, dialogs] {
         menu.Show(anchor, {
           MenuItem("Parameter hints (Ctrl+Shift+Space)", [server] { server->SignatureHelp(); }).Enabled(server->IsReady()),
           MenuItem("Go to definition (F12)", [server] { server->GoToDefinition(); }).Enabled(server->IsReady()),
-          MenuItem("Find references (Shift+F12)", [server] { server->FindReferences(); }).Enabled(server->IsReady()),
+          MenuItem("Find references (Shift+F12)", [server] { server->ShowLocations(LocationList::References); })
+              .Enabled(server->IsReady()),
+          MenuItem("Document symbols (Ctrl+Shift+O)", [server] { server->ShowLocations(LocationList::Symbols); })
+              .Enabled(server->IsReady()),
           MenuItem("Next diagnostic (F8)", [server] { server->NextDiagnostic(); }).Enabled(server->IsReady()),
           MenuItem("Quick fix (Ctrl+.)", [server] { server->QuickFix(); }).Enabled(server->IsReady()),
           MenuItem("Rename symbol (F2)", [server] { server->Rename(); }).Enabled(server->IsReady()),

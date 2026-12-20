@@ -174,7 +174,7 @@ void WaitForSelection(UiTest& ui, TextOffset start, TextOffset length) {
     const auto input = ui.ActiveTextInput();
     return input && input->selection.anchor == start && input->selection.active == start + length &&
            !ui.Find(UiSelector::Key("location-filter")).Exists();
-  }, "Navigation did not select the requested range");
+  }, "Expected selection at " + std::to_string(start) + " with length " + std::to_string(length));
 }
 
 void CheckReferences(UiTest& ui) {
@@ -202,11 +202,35 @@ void CheckReferences(UiTest& ui) {
   WaitForSelection(ui, static_cast<TextOffset>(code.find("source;")), 6);
 }
 
+void CheckDocumentSymbols(UiTest& ui) {
+  const std::string code = "struct Pair {\n  int left;\n  int right;\n"
+                           "  int sum() const { return left + right; }\n};\nint main() { Pair p; return p.sum(); }";
+  ReplaceDocument(ui, code, 0);
+  ui.PressKey(Key::O, {.shift = true, .control = true});
+  Wait(ui, "Document symbols");
+  ui.Pump(300ms);
+  if (!HasText(ui, "Pair::left") || !HasText(ui, "Pair::sum") || !HasText(ui, "main")) {
+    throw std::runtime_error("Missing nested or top-level symbols");
+  }
+  ui.PressKey(Key::Escape);
+  WaitForSelection(ui, 0, 0);
+
+  Click(ui, "clangd ready");
+  Click(ui, "Document symbols (Ctrl+Shift+O)");
+  Wait(ui, "Document symbols");
+  ui.Pump(300ms);
+  ui.Find(UiSelector::Key("location-filter")).ReplaceText("pair::s");
+  WaitUntil(ui, [&] { return HasText(ui, "Pair::sum") && !HasText(ui, "Pair::left"); }, "Symbol filter failed");
+  ui.PressKey(Key::Enter);
+  WaitForSelection(ui, static_cast<TextOffset>(code.find("sum()")), 3);
+}
+
 void CheckLanguageTools(UiTest& ui) {
   CheckSignatureHelp(ui);
   CheckQuickFix(ui);
   CheckRename(ui);
   CheckReferences(ui);
+  CheckDocumentSymbols(ui);
 }
 
 }  // namespace

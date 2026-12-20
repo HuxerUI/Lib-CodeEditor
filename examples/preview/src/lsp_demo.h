@@ -7,6 +7,8 @@
 
 namespace demo {
 
+enum class LocationList { References, Symbols };
+
 struct LspUi {
   huxerui::PopupHandle popup;
   huxerui::ViewHandle editor_anchor;
@@ -27,7 +29,7 @@ class LspDemo : public std::enable_shared_from_this<LspDemo> {
   void Rename();
   bool IsReady() const { return binding_ && binding_->IsOpen(); }
   void GoToDefinition();
-  void FindReferences();
+  void ShowLocations(LocationList list);
   bool HasSelection() const { return editor_.GetSelection().has_value(); }
   void Format(bool selection_only);
   bool HandleKey(const huxerui::KeyEvent& event);
