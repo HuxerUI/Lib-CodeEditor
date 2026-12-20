@@ -66,9 +66,17 @@ struct LspDiagnostic {
   std::string message;
 };
 
+/// @brief A navigation target with a zero-based UTF-16 range.
+struct LspLocation {
+  Uri uri;
+  TextRange range;
+};
+
 /// @brief Binds one mounted editor to an initialized client session on the application thread.
 /// The binding owns the editor's diagnostics while open. Keep one binding per open URI.
+/// Opening registers a completion provider when supported. Closing removes it.
 /// Forward EditorEvents::TextChanged in order and reopen on DocumentLoaded with the new URI.
+/// Queries return empty results for unsupported features or a changed document.
 class LspEditorBinding {
  public:
   LspEditorBinding(LspClient& client, EditorController editor);
@@ -90,6 +98,12 @@ class LspEditorBinding {
 
   /// Latest diagnostics for this document, invalidated by edits and subsequent publications.
   const std::vector<LspDiagnostic>& GetDiagnostics() const;
+
+  /// Returns the hover text for presentation by the host. Markdown is preserved as source.
+  Task<std::string> HoverAsync(TextPosition position) const;
+
+  /// Returns possible definitions without changing the selection or opening files.
+  Task<std::vector<LspLocation>> DefinitionAsync(TextPosition position) const;
 
  private:
   std::shared_ptr<detail::LspDocument> document_;

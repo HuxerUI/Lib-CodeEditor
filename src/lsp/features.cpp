@@ -1,0 +1,160 @@
+#include "session.h"
+
+#include <algorithm>
+
+namespace huxerui::codeeditor {
+namespace detail {
+namespace {
+
+// Capture the version when the host creates the task. A lazy task can start after a
+// document switch, and the same binding can reopen the same URI while awaiting a reply.
+struct DocumentRequest {
+  std::shared_ptr<LspDocument> doc;
+  int version = doc->version;
+
+  bool Current() const { return doc->version == version && doc->Current(); }
+
+  Task<Json> Send(const char* capability, const char* method, Json params) const {
+    if (!Current() || !doc->session->Supports(capability)) co_return Json(nullptr);
+    params["textDocument"] = {{"uri", doc->uri}};
+    auto reply = co_await doc->session->Request(method, std::move(params));
+    if (!Current()) co_return Json(nullptr);
+    co_return std::move(reply);
+  }
+};
+
+CompletionItemKind CompletionKind(int kind) {
+  using Kind = CompletionItemKind;
+  switch (kind) {
+    case 2: case 3: case 4: return Kind::Function;
+    case 5: case 10: return Kind::Property;
+    case 6: case 12: case 20: case 21: return Kind::Variable;
+    case 7: case 13: case 22: return Kind::Class;
+    case 8: return Kind::Interface;
+    case 9: return Kind::Module;
+    case 14: return Kind::Keyword;
+    case 15: return Kind::Snippet;
+    default: return Kind::Text;
+  }
+}
+
+TextEdit ReadEdit(const Json& edit) {
+  return {ReadRange(edit.at("range")), edit.at("newText").get<std::string>()};
+}
+
+// The editor normally clamps out-of-bounds positions. Never redirect a server
+// edit to a different line or column when its coordinates do not match.
+bool FitsDocument(const Document& document, TextRange range) {
+  return range.end.line < document.GetLineCount() &&
+         range.start.column <= document.GetLineColumns(range.start.line) &&
+         range.end.column <= document.GetLineColumns(range.end.line);
+}
+
+Task<std::string> Hover(DocumentRequest request, TextPosition position) {
+  Json params = {{"position", Position(position)}};
+  const auto reply = co_await request.Send("hoverProvider", "textDocument/hover", std::move(params));
+  if (reply.is_null()) co_return std::string{};
+  const auto& contents = reply.at("contents");
+  std::string text;
+  auto append = [&](const Json& part) {
+    if (!text.empty()) text += "\n\n";
+    text += (part.is_string() ? part : part.at("value")).get_ref<const std::string&>();
+  };
+  if (contents.is_array()) {
+    for (const auto& part : contents) append(part);
+  } else {
+    append(contents);
+  }
+  co_return text;
+}
+
+Task<std::vector<LspLocation>> Locations(DocumentRequest request, TextPosition position) {
+  Json params = {{"position", Position(position)}};
+  const auto reply = co_await request.Send("definitionProvider", "textDocument/definition", std::move(params));
+  std::vector<LspLocation> targets;
+  auto append = [&](const Json& entry) {
+    const bool link = entry.contains("targetUri");
+    targets.push_back({Uri(entry.at(link ? "targetUri" : "uri").get<std::string>()),
+                       ReadRange(entry.at(link ? "targetSelectionRange" : "range"))});
+  };
+  if (reply.is_array()) {
+    for (const auto& entry : reply) append(entry);
+  } else if (!reply.is_null()) {
+    append(reply);
+  }
+  co_return targets;
+}
+
+}  // namespace
+
+bool LspDocument::IsTriggerCharacter(std::string_view character) const {
+  if (!Current()) return false;
+  const auto& provider = session->Capabilities().at("completionProvider");
+  const auto triggers = provider.find("triggerCharacters");
+  if (triggers == provider.end()) return false;
+  return std::any_of(triggers->begin(), triggers->end(), [character](const Json& value) {
+    return value.is_string() && value.get_ref<const std::string&>() == character;
+  });
+}
+
+Task<CompletionResult> LspDocument::ProvideCompletions(CompletionContext context) {
+  DocumentRequest request{shared_from_this()};
+  Json trigger = {{"triggerKind", static_cast<int>(context.trigger_kind) + 1}};
+  if (context.trigger_kind == CompletionTriggerKind::Character) {
+    trigger["triggerCharacter"] = context.trigger_character;
+  }
+  const auto caret = context.cursor_position;
+  Json params = {{"position", Position(caret)}, {"context", std::move(trigger)}};
+  const auto reply = co_await request.Send("completionProvider", "textDocument/completion", std::move(params));
+  CompletionResult result;
+  if (reply.is_null() || !request.Current()) co_return result;
+  result.is_incomplete = reply.is_object() && reply.value("isIncomplete", false);
+  const auto& items = reply.is_array() ? reply : reply.at("items");
+  result.items.reserve(items.size());
+  std::optional<std::string> prefix;
+  for (const auto& entry : items) {
+    CompletionItem item;
+    item.label = entry.at("label").get<std::string>();
+    item.detail = entry.value("detail", "");
+    item.kind = CompletionKind(entry.value("kind", 1));
+    item.filter_text = entry.value("filterText", "");
+    item.sort_key = entry.value("sortText", "");
+    if (entry.value("insertTextFormat", 1) == 2) item.insert_text_format = InsertTextFormat::Snippet;
+    if (entry.contains("textEdit")) {
+      item.text_edit = ReadEdit(entry.at("textEdit"));
+      const auto range = item.text_edit->range;
+      if (range.start.line != range.end.line || caret < range.start || range.end < caret ||
+          !FitsDocument(*active, range)) continue;
+    } else {
+      // The editor's word range can also describe punctuation. Only replace a
+      // matching prefix, so a trigger such as '.' survives accepting the item.
+      item.insert_text = entry.value("insertText", item.label);
+      const auto start = context.word_range.start;
+      if (start.line == caret.line && start.column < caret.column && caret <= context.word_range.end) {
+        if (!prefix) prefix = active->GetLineSlice(caret.line, start.column, caret.column - start.column);
+        const auto& match = item.filter_text.empty() ? item.label : item.filter_text;
+        if (match.starts_with(*prefix)) item.text_edit = TextEdit{{start, caret}, *item.insert_text};
+      }
+    }
+    if (const auto extra = entry.find("additionalTextEdits"); extra != entry.end()) {
+      for (const auto& edit : *extra) item.additional_text_edits.push_back(ReadEdit(edit));
+      if (!std::ranges::all_of(item.additional_text_edits, [&](const TextEdit& edit) {
+            return FitsDocument(*active, edit.range);
+          })) continue;
+    }
+    result.items.push_back(std::move(item));
+  }
+  co_return result;
+}
+
+}  // namespace detail
+
+Task<std::string> LspEditorBinding::HoverAsync(TextPosition position) const {
+  return detail::Hover({document_}, position);
+}
+
+Task<std::vector<LspLocation>> LspEditorBinding::DefinitionAsync(TextPosition position) const {
+  return detail::Locations({document_}, position);
+}
+
+}  // namespace huxerui::codeeditor

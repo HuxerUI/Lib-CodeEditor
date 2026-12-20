@@ -43,6 +43,7 @@ void LspDocument::ClearDiagnostics() {
 void LspDocument::Close() {
   if (!active) return;
   ClearDiagnostics();
+  if (session->Supports("completionProvider")) editor.RemoveCompletionProvider(shared_from_this());
   active.reset();
   session->documents.erase(uri);
   if (session->Running()) session->Notify("textDocument/didClose", {{"textDocument", {{"uri", uri}}}});
@@ -102,6 +103,7 @@ bool LspEditorBinding::OpenDocument(Uri uri, std::string language_id) {
     return detail::Json{{"jsonrpc", "2.0"}, {"method", "textDocument/didOpen"},
                         {"params", {{"textDocument", std::move(file)}}}};
   });
+  if (session.Supports("completionProvider")) doc.editor.AddCompletionProvider(document_);
   return true;
 }
 

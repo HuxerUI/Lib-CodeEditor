@@ -44,9 +44,14 @@ Task<void> LspSession::Start() {
     }
   });
 
+  Json text_document = {
+      {"publishDiagnostics", {{"versionSupport", true}}},
+      {"completion", {{"contextSupport", true}, {"completionItem", {{"snippetSupport", true}}}}},
+      {"hover", {{"contentFormat", {"plaintext", "markdown"}}}},
+      {"definition", {{"linkSupport", true}}}};
   Json params = {{"processId", nullptr}, {"rootUri", nullptr},
                  {"capabilities", {{"general", {{"positionEncodings", {"utf-16"}}}},
-                                   {"textDocument", {{"publishDiagnostics", {{"versionSupport", true}}}}}}}};
+                                   {"textDocument", std::move(text_document)}}}};
   if (options_.root_uri) params["rootUri"] = std::string(options_.root_uri->ToString());
   auto result = co_await Request("initialize", std::move(params));
   capabilities_ = result.at("capabilities");

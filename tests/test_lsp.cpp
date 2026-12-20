@@ -5,8 +5,8 @@
 #include <huxerui/huxerui.h>
 #include <huxerui/testing/ui_test.h>
 
-#include <thread>
 #include <filesystem>
+#include <thread>
 
 #include "lsp/transport.h"
 
@@ -37,6 +37,7 @@ class MemoryPipe final : public ce::detail::ServerProcess {
 struct Editor {
   ce::EditorController controller;
   std::optional<ce::LspEditorBinding> binding;
+  std::function<void(testing::UiTest&)> input;
 
   View Build() {
     return ce::CodeEditor(controller).On<ce::EditorEvents::TextChanged>([this](const auto& event) {
@@ -75,6 +76,7 @@ void Run(std::function<Task<void>()> scenario, Editor* editor = nullptr) {
   const auto deadline = std::chrono::steady_clock::now() + 20s;
   while (!done && std::chrono::steady_clock::now() < deadline) {
     ui.Pump(2ms);
+    if (editor && editor->input) std::exchange(editor->input, {})(ui);
     std::this_thread::sleep_for(2ms);
   }
   mounted = nullptr;
@@ -170,6 +172,78 @@ TEST_CASE("An oversized document stays editable without language services", "[ls
   }, &view);
 }
 
+TEST_CASE("LSP completions respect trigger characters, typed prefixes and single-step undo", "[lsp][completion]") {
+  const bool automatic = GENERATE(false, true);
+  Editor view;
+  std::optional<ce::CompletionItem> shown;
+  Run([&]() -> Task<void> {
+    ce::LspClient client({.executable = CODEEDITOR_PYTHON, .arguments = {CODEEDITOR_LSP_SERVER, "features"}});
+    co_await client.StartAsync();
+    REQUIRE(view.controller.LoadDocument(ce::Document(automatic ? "obj" : "header\npr")));
+    view.binding.emplace(client, view.controller);
+    REQUIRE(view.binding->OpenDocument(Uri("file:///test.cpp"), "cpp"));
+    REQUIRE(view.controller.SetCompletionItemRenderer([&](const ce::CompletionItem& item, bool) -> View {
+      shown = item;
+      return Text(item.label);
+    }));
+    view.input = [&](testing::UiTest& ui) {
+      ui.TapAt({80, 12});
+      if (automatic) {
+        REQUIRE(view.controller.SetCursorPosition({0, 3}));
+        const auto input = ui.ActiveTextInput();
+        REQUIRE(input);
+        const TextInputCommand dot{.kind = TextInputCommandKind::CommitText, .text = "."};
+        REQUIRE(ui.SendTextInput({input->session_id, {dot}}).result_code == TextInputResultCode::Ok);
+      } else {
+        REQUIRE(view.controller.SetCursorPosition({1, 2}));
+        REQUIRE(view.controller.TriggerCompletion());
+      }
+    };
+    for (int i = 0; i < 500 && !shown; ++i) co_await Delay(5ms);
+    REQUIRE(shown);
+    CHECK(shown->kind == (automatic ? ce::CompletionItemKind::Property : ce::CompletionItemKind::Function));
+    view.input = [](testing::UiTest& ui) { ui.PressKey(Key::Enter); };
+    for (int i = 0; i < 500 && view.input; ++i) co_await Delay(5ms);
+    CHECK(view.controller.GetDocument()->GetText() == (automatic ? "obj.field" : "import\nheader\nprint()"));
+    REQUIRE(view.controller.Undo());
+    CHECK(view.controller.GetDocument()->GetText() == (automatic ? "obj." : "header\npr"));
+    view.binding->CloseDocument();
+    CHECK_FALSE(view.controller.TriggerCompletion());
+    co_await client.StopAsync();
+  }, &view);
+}
+
+TEST_CASE("Navigation preserves selection and hover rejects old versions of the same URI", "[lsp][navigation]") {
+  Editor view;
+  Run([&]() -> Task<void> {
+    ce::LspClient client({.executable = CODEEDITOR_PYTHON, .arguments = {CODEEDITOR_LSP_SERVER, "features"}});
+    co_await client.StartAsync();
+    const Uri uri("file:///test.cpp");
+    REQUIRE(view.controller.LoadDocument(ce::Document("old")));
+    view.binding.emplace(client, view.controller);
+    REQUIRE(view.binding->OpenDocument(uri, "cpp"));
+    REQUIRE(view.controller.SetCursorPosition({0, 2}));
+    auto locations = co_await view.binding->DefinitionAsync({0, 1});
+    CHECK(view.controller.GetCursorPosition() == ce::TextPosition{0, 2});
+    REQUIRE(locations.size() == 1);
+    CHECK(locations.front().uri.ToString() == "file:///header.h");
+    CHECK(locations.front().range == ce::TextRange{{0, 0}, {0, 0}});
+    auto deferred = view.binding->HoverAsync({0, 1});
+    UseApplicationTaskScope().Launch([&]() -> Task<void> {
+      co_await Delay(10ms);
+      view.controller.LoadDocument(ce::Document("new"));
+      view.binding->OpenDocument(uri, "cpp");
+    });
+    auto old = co_await view.binding->HoverAsync({0, 0});
+    CHECK(old.empty());
+    auto late = co_await std::move(deferred);
+    CHECK(late.empty());
+    auto current = co_await view.binding->HoverAsync({0, 1});
+    CHECK(current == "new");
+    co_await client.StopAsync();
+  }, &view);
+}
+
 TEST_CASE("Initialization cannot hang on a stalled or disconnected language server", "[lsp]") {
   const std::string mode = GENERATE("stall", "disconnect", "encoding");
   CAPTURE(mode);
@@ -191,12 +265,12 @@ TEST_CASE("Initialization cannot hang on a stalled or disconnected language serv
 #endif
 
 #ifdef CODEEDITOR_CLANGD
-TEST_CASE("clangd publishes diagnostics for an unsaved buffer", "[lsp][clangd]") {
+TEST_CASE("clangd diagnoses and resolves symbols in an unsaved buffer", "[lsp][clangd]") {
   Editor view;
   Run([&]() -> Task<void> {
     ce::LspClient client({.executable = CODEEDITOR_CLANGD, .arguments = {"--background-index=false", "--clang-tidy=false"}});
     co_await client.StartAsync();
-    REQUIRE(view.controller.LoadDocument(ce::Document("int x = missing_symbol;\n")));
+    REQUIRE(view.controller.LoadDocument(ce::Document("int x = missing_symbol;\nint foo = 1;\nint bar = foo;\n")));
     const auto uri = File((std::filesystem::temp_directory_path() / "codeeditor_lsp_test.cpp").u8string()).ToUri();
     view.binding.emplace(client, view.controller);
     REQUIRE(view.binding->OpenDocument(uri, "cpp"));
@@ -206,6 +280,11 @@ TEST_CASE("clangd publishes diagnostics for an unsaved buffer", "[lsp][clangd]")
     REQUIRE(std::ranges::any_of(diagnostics, [](const auto& item) {
       return item.range.start == ce::TextPosition{0, 8} && item.message.find("missing_symbol") != std::string::npos;
     }));
+    auto definitions = co_await view.binding->DefinitionAsync({2, 11});
+    REQUIRE(definitions.size() == 1);
+    CHECK(definitions.front().range == ce::TextRange{{1, 4}, {1, 7}});
+    auto hover = co_await view.binding->HoverAsync({2, 11});
+    CHECK(hover.find("foo") != std::string::npos);
     co_await client.StopAsync();
     CHECK_FALSE(view.binding->IsOpen());
   }, &view);

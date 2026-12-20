@@ -40,10 +40,15 @@ if mode == "disconnect":
 sync = 1 if mode == "full" else 2
 capabilities = {"positionEncoding": "utf-8" if mode == "encoding" else "utf-16",
                 "textDocumentSync": sync if sync == 1 else {"openClose": True, "change": sync}}
+if mode == "features":
+    assert init["params"]["capabilities"]["textDocument"]["completion"]["completionItem"]["snippetSupport"]
+    capabilities.update(completionProvider={"triggerCharacters": ["."]}, hoverProvider=True, definitionProvider=True)
 send(id=init["id"], result={"capabilities": capabilities})
 assert receive()["method"] == "initialized"
 
 documents = {}
+origin = {"line": 0, "character": 0}
+first = {"start": origin, "end": {"line": 0, "character": 1}}
 while True:
     message = receive()
     method = message["method"]
@@ -72,6 +77,26 @@ while True:
     if method == "textDocument/didClose":
         version, _ = documents.pop(uri)
         publish(uri, version, "closed")
+    if method == "textDocument/completion":
+        text = documents[uri][1]
+        context = params["context"]
+        if text == "obj.":
+            assert context == {"triggerKind": 2, "triggerCharacter": "."}
+            assert params["position"] == {"line": 0, "character": 4}
+            invalid = {"label": "bad", "textEdit": {"range": first, "newText": "wrong"}}
+            send(id=message["id"], result=[invalid, {"label": "field", "kind": 5}])
+        else:
+            assert context["triggerKind"] == 1 and text == "header\npr"
+            item = {"label": "print", "insertText": "print($1)", "insertTextFormat": 2, "kind": 3,
+                    "additionalTextEdits": [{"range": {"start": origin, "end": origin}, "newText": "import\n"}]}
+            send(id=message["id"], result={"isIncomplete": True, "items": [item]})
+    if method == "textDocument/hover":
+        if params["position"] == origin:
+            time.sleep(0.08)
+        send(id=message["id"], result={"contents": {"kind": "plaintext", "value": documents[uri][1]}})
+    if method == "textDocument/definition":
+        send(id=message["id"], result=[{"targetUri": "file:///header.h", "targetRange": first,
+                                        "targetSelectionRange": {"start": origin, "end": origin}}])
     if method == "shutdown":
         send(id=message["id"], result=None)
         assert receive()["method"] == "exit"
