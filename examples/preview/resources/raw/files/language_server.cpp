@@ -26,5 +26,6 @@ int main() {
   auto target = translate(origin, 2, 1);
   // Press F8, type "squ", then use Ctrl+Space to complete squaredLength.
   auto distance = target.squaredLenght();
-  return distance > 25 ? 0 : 1;
+  // Press F8 again and use Ctrl+. to insert the missing semicolon.
+  return distance > 25 ? 0 : 1
 }

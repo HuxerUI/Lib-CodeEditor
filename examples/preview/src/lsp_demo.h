@@ -7,15 +7,22 @@
 
 namespace demo {
 
+struct LspUi {
+  huxerui::PopupHandle popup;
+  huxerui::ViewHandle editor_anchor;
+  huxerui::MenuHandle menu;
+  huxerui::ViewHandle status_anchor;
+};
+
 class LspDemo : public std::enable_shared_from_this<LspDemo> {
  public:
   LspDemo(huxerui::codeeditor::EditorController editor, huxerui::TaskScope tasks,
-          huxerui::File directory, huxerui::State<std::string> status, huxerui::PopupHandle popup,
-          huxerui::ViewHandle anchor);
+          huxerui::File directory, huxerui::State<std::string> status, LspUi ui);
 
   void Start(std::optional<std::string> new_path = std::nullopt);
   void Stop();
   void NextDiagnostic();
+  void QuickFix();
   bool IsReady() const { return binding_ && binding_->IsOpen(); }
   void GoToDefinition();
   bool HasSelection() const { return editor_.GetSelection().has_value(); }
@@ -28,9 +35,11 @@ class LspDemo : public std::enable_shared_from_this<LspDemo> {
   void OnTextChanged(const huxerui::codeeditor::TextChangedEvent& event);
 
   const std::string& Path() const { return path_; }
+  const LspUi ui;
   huxerui::State<std::string> label{std::string("clangd stopped")};
 
  private:
+  void ApplyFix(huxerui::codeeditor::LspCodeAction action);
   void ShowTip(huxerui::Rect bounds, huxerui::ViewFactory card);
   void ShowSignature();
 
@@ -39,8 +48,6 @@ class LspDemo : public std::enable_shared_from_this<LspDemo> {
   huxerui::File directory_;
   huxerui::State<std::string> status_;
   std::string path_;
-  huxerui::PopupHandle popup_;
-  huxerui::ViewHandle anchor_;
   huxerui::TaskHandle tip_;
   std::optional<huxerui::LayerId> tip_layer_;
   std::optional<huxerui::codeeditor::TextPosition> signature_position_;

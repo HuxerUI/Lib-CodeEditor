@@ -1149,8 +1149,7 @@ View EditorWorkbench(State<DemoSettings> settings, DemoSearch search, State<bool
   const std::shared_ptr<DemoCompletionProvider> completion = UseState(std::make_shared<DemoCompletionProvider>());
 #ifdef CODEEDITOR_PREVIEW_LSP
   const auto language_server = UseState(std::shared_ptr<demo::LspDemo>{});
-  const auto editor_stage_anchor = UseViewHandle();
-  const auto popup = UsePopup();
+  const demo::LspUi lsp_ui{UsePopup(), UseViewHandle(), UseMenu(), UseViewHandle()};
 #endif
   const auto diff_controller_state = UseState(ce::DiffController{});
   const auto diff_mount_id = UseState<std::size_t>(0);
@@ -1420,7 +1419,7 @@ View EditorWorkbench(State<DemoSettings> settings, DemoSearch search, State<bool
 #else
             const File directory = app_handle.Directories().data_directory;
 #endif
-            auto server = std::make_shared<demo::LspDemo>(editor, tasks, directory, search.status, popup, editor_stage_anchor);
+            auto server = std::make_shared<demo::LspDemo>(editor, tasks, directory, search.status, lsp_ui);
             language_server = server;
             server->Start();
           }
@@ -1553,7 +1552,7 @@ View EditorWorkbench(State<DemoSettings> settings, DemoSearch search, State<bool
       });
 
 #ifdef CODEEDITOR_PREVIEW_LSP
-  editor_stage = std::move(editor_stage).With(editor_stage_anchor);
+  editor_stage = std::move(editor_stage).With(lsp_ui.editor_anchor);
 #endif
 
   View workspace_body = DrawerLayout(

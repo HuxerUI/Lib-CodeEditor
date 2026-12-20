@@ -115,8 +115,33 @@ void CheckSignatureHelp(UiTest& ui) {
   ui.PressKey(Key::Escape);
 }
 
+void CheckQuickFix(UiTest& ui) {
+  const std::string code = "int number = 42";
+  ReplaceDocument(ui, code, 0);
+  WaitUntil(ui, [&] {
+    ui.PressKey(Key::F8);
+    return HasText(ui, "Expected ';'");
+  }, "Missing semicolon diagnostic");
+  ui.PressKey(Key::Period, {.control = true});
+  WaitUntil(ui, [&] { return HasText(ui, "insert ';'"); }, "Missing quick fix menu");
+  Click(ui, HasText(ui, "(preferred)") ? "insert ';' (preferred)" : "insert ';'");
+  Wait(ui, "Quick fix applied");
+  ui.Pump(250ms);
+  if (!ui.FindSemantics(UiSemanticSelector::Value(code + ";")).Exists()) {
+    throw std::runtime_error("Quick fix did not insert the missing semicolon");
+  }
+  ui.PressKey(Key::Period, {.control = true});
+  Wait(ui, "No quick fixes available");
+  ui.PressKey(Key::Z, {.control = true});
+  ui.Pump();
+  if (!ui.FindSemantics(UiSemanticSelector::Value(code)).Exists()) {
+    throw std::runtime_error("Quick fix was not undone in one step");
+  }
+}
+
 void CheckLanguageTools(UiTest& ui) {
   CheckSignatureHelp(ui);
+  CheckQuickFix(ui);
 }
 
 }  // namespace

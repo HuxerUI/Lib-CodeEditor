@@ -9,9 +9,9 @@ using namespace huxerui;
 namespace ce = huxerui::codeeditor;
 
 LspDemo::LspDemo(ce::EditorController editor, TaskScope tasks, File directory, State<std::string> status,
-                 PopupHandle popup, ViewHandle anchor)
-    : editor_(std::move(editor)), tasks_(std::move(tasks)), directory_(std::move(directory)),
-      status_(status), popup_(std::move(popup)), anchor_(std::move(anchor)) {}
+                 LspUi ui)
+    : ui(std::move(ui)), editor_(std::move(editor)), tasks_(std::move(tasks)), directory_(std::move(directory)),
+      status_(status) {}
 
 void LspDemo::Start(std::optional<std::string> new_path) {
   Stop();
@@ -138,6 +138,53 @@ void LspDemo::NextDiagnostic() {
   status_ = next->message;
 }
 
+void LspDemo::QuickFix() {
+  const auto caret = editor_.GetCursorPosition();
+  if (!caret || !IsReady()) return;
+  HideTip();
+  editor_.DismissCompletion();
+  command_.Cancel();
+  command_ = tasks_.Launch([self = shared_from_this(), caret, selection = editor_.GetSelection()]() -> Task<void> {
+    try {
+      const auto range = selection.value_or(ce::TextRange{*caret, *caret});
+      const auto version = self->binding_->GetVersion();
+      auto actions = co_await self->binding_->CodeActionsAsync(range, "quickfix");
+      if (!self->IsReady() || self->binding_->GetVersion() != version ||
+          self->editor_.GetSelection() != selection || self->editor_.GetCursorPosition() != caret) co_return;
+      std::vector<MenuEntry> entries;
+      for (auto& action : actions) {
+        const bool enabled = !action.disabled_reason && !action.command &&
+                             (action.NeedsResolve() || action.edits.size() == 1);
+        auto title = action.title;
+        if (action.is_preferred) title += " (preferred)";
+        if (action.disabled_reason) title += " - " + *action.disabled_reason;
+        entries.emplace_back(MenuItem(title, [self, action = std::move(action)] {
+          self->ApplyFix(action);
+        }).Enabled(enabled));
+      }
+      if (entries.empty()) self->status_ = "No quick fixes available";
+      else self->ui.menu.Show(self->ui.status_anchor, std::move(entries));
+    } catch (const std::exception& error) {
+      self->status_ = error.what();
+    }
+  });
+}
+
+void LspDemo::ApplyFix(ce::LspCodeAction action) {
+  if (!IsReady()) return;
+  command_.Cancel();
+  command_ = tasks_.Launch([self = shared_from_this(), action = std::move(action)]() mutable -> Task<void> {
+    try {
+      auto fix = co_await self->binding_->ResolveCodeActionAsync(std::move(action));
+      // The binding checks the originating document and version again after the menu closes.
+      const bool applied = fix && self->IsReady() && self->binding_->ApplyCodeAction(*fix);
+      self->status_ = applied ? "Quick fix applied" : "Cannot apply this fix to the current file";
+    } catch (const std::exception& error) {
+      self->status_ = error.what();
+    }
+  });
+}
+
 namespace {
 
 [[huxerui::composable]]
@@ -163,9 +210,9 @@ View TipCard(std::string text, std::optional<ce::LspParameterOffsets> active = {
 }  // namespace
 
 void LspDemo::ShowTip(Rect bounds, ViewFactory card) {
-  if (tip_layer_ && popup_.UpdateAnchor(*tip_layer_, bounds) && popup_.Update(*tip_layer_, card)) return;
+  if (tip_layer_ && ui.popup.UpdateAnchor(*tip_layer_, bounds) && ui.popup.Update(*tip_layer_, card)) return;
   // An outside-press barrier would send Leave to the editor as soon as its own hover card opens.
-  tip_layer_ = popup_.ShowAtAnchor(anchor_, bounds, std::move(card), {
+  tip_layer_ = ui.popup.ShowAtAnchor(ui.editor_anchor, bounds, std::move(card), {
       .placement = {.side = AnchorSide::Above}, .gap = 8.0F,
       .dismiss_on_outside_press = false, .retain_anchor_focus = true});
 }
@@ -174,7 +221,7 @@ void LspDemo::HideTip() {
   tip_.Cancel();
   signature_position_.reset();
   signature_.reset();
-  if (auto layer = std::exchange(tip_layer_, std::nullopt)) popup_.Dismiss(*layer);
+  if (auto layer = std::exchange(tip_layer_, std::nullopt)) ui.popup.Dismiss(*layer);
 }
 
 void LspDemo::Hover(const HoverEvent& event) {
@@ -258,6 +305,10 @@ bool LspDemo::HandleKey(const KeyEvent& event) {
     else if (event.key == Key::F12) GoToDefinition();
     else if (event.key == Key::Escape && (tip_layer_ || signature_position_)) HideTip();
     else return false;
+    return true;
+  }
+  if ((keys.control || keys.meta) && !keys.alt && !keys.shift && event.key == Key::Period) {
+    QuickFix();
     return true;
   }
   if ((keys.control || keys.meta) && !keys.alt && event.key == Key::Space) {
@@ -360,8 +411,8 @@ View PathDialog(DialogContext dialog, std::shared_ptr<LspDemo> server) {
 
 [[huxerui::composable]]
 View LanguageServerStatus(std::shared_ptr<LspDemo> server) {
-  const auto menu = UseMenu();
-  const auto anchor = UseViewHandle();
+  const auto& menu = server->ui.menu;
+  const auto& anchor = server->ui.status_anchor;
   const auto dialogs = UseDialog();
   return Text(server->label).Style({Font::System(11.0F), UseTheme().colors.primary})
       .With(anchor, Padding(EdgeInsets::Symmetric(5.0F, 2.0F)), PointerCursor(PointerCursorKind::Hand))
@@ -370,6 +421,7 @@ View LanguageServerStatus(std::shared_ptr<LspDemo> server) {
           MenuItem("Parameter hints (Ctrl+Shift+Space)", [server] { server->SignatureHelp(); }).Enabled(server->IsReady()),
           MenuItem("Go to definition (F12)", [server] { server->GoToDefinition(); }).Enabled(server->IsReady()),
           MenuItem("Next diagnostic (F8)", [server] { server->NextDiagnostic(); }).Enabled(server->IsReady()),
+          MenuItem("Quick fix (Ctrl+.)", [server] { server->QuickFix(); }).Enabled(server->IsReady()),
           MenuItem("Format document", [server] { server->Format(false); }).Enabled(server->IsReady()),
           MenuItem("Format selection", [server] { server->Format(true); })
               .Enabled(server->IsReady() && server->HasSelection()),
