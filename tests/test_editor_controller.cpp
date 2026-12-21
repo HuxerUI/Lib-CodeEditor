@@ -9,8 +9,13 @@
 #include <chrono>
 #include <filesystem>
 #include <limits>
+#include <memory>
+#include <span>
 #include <stdexcept>
 #include <thread>
+
+#include "codeeditor/mapped_text_buffer.h"
+#include "core/piece_tree.h"
 
 namespace {
 
@@ -2610,6 +2615,29 @@ TEST_CASE("A line slice from a nonzero column can request the rest of the line",
   };
   SECTION("live document") { check(doc); }
   SECTION("immutable snapshot") { check(snapshot); }
+}
+
+TEST_CASE("PieceTree snapshots retain mapped bytes without copying them", "[document][file][snapshot]") {
+  ce::PieceTreeSnapshot snapshot;
+  std::weak_ptr<const std::string> owner;
+  {
+    auto text = std::make_shared<std::string>(ce::PieceTree::kChunkTargetBytes, 'a');
+    text->append("\r\ntail");
+    owner = text;
+    BufferReference mapping(std::as_bytes(std::span(*text)), text);
+    auto buffer = std::make_unique<ce::detail::MappedTextBuffer>(std::move(mapping));
+    REQUIRE(buffer->data() == text->data());
+    ce::PieceTree tree(std::move(buffer));
+    snapshot = tree.snapshot();
+    tree.replaceBytes(0, 1, "b");
+    CHECK(tree.snapshot().byteAt(0) == 'b');
+  }
+  REQUIRE_FALSE(owner.expired());
+  CHECK(snapshot.byteAt(0) == 'a');
+  CHECK(snapshot.getLineU8Text(1) == "tail");
+  CHECK(snapshot.verifyInvariants());
+  snapshot = {};
+  CHECK(owner.expired());
 }
 
 TEST_CASE("A mapped UTF-8 file with an embedded NUL preserves text beyond the NUL", "[document][file][unicode]") {
