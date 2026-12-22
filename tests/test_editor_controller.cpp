@@ -1529,6 +1529,7 @@ TEST_CASE("Starting IME composition retires code completions before the candidat
   REQUIRE_FALSE(editor.TriggerCompletion());
   if (!popup_visible) respond();
   ui.Pump();
+  ui.PumpUntil([&] { return !ui.Find(UiSelector::Text("obsolete")).Exists(); });
   CHECK_FALSE(ui.Find(UiSelector::Text("obsolete")).Exists());
   const TextInputCommand commit{.kind = TextInputCommandKind::CommitText, .text = "\xE4\xB8\xAD"};
   REQUIRE(ui.SendTextInput({input->session_id, {commit}}).result_code == TextInputResultCode::Ok);
@@ -1560,6 +1561,7 @@ TEST_CASE("A completion with conflicting additional edits rejects the entire bat
   }}));
   ui.PumpUntil([&] { return ui.Find(UiSelector::Text("conflict")).Exists(); });
   ui.PressKey(Key::Enter);
+  ui.PumpUntil([&] { return !ui.Find(UiSelector::Text("conflict")).Exists(); });
   CHECK_FALSE(ui.Find(UiSelector::Text("conflict")).Exists());
   CHECK(editor.GetDocument()->GetText() == "head\nword tail");
   CHECK(editor.GetCursorPosition() == ce::TextPosition{1, 4});
@@ -2479,6 +2481,7 @@ TEST_CASE("Switching to read-only dismisses suggestions and cancels pending comp
   if (!source->requests.empty()) source->requests.front().reply.Complete({.items = {{.label = "candidate"}}});
   ui.Pump();
   ui.Pump();
+  ui.PumpUntil([&] { return !ui.Find(UiSelector::Text("candidate")).Exists(); });
   CHECK_FALSE(ui.Find(UiSelector::Text("candidate")).Exists());
   CHECK_FALSE(editor.IsInlineSuggestionShowing());
   CHECK(dismissed == (was_inline ? 1U : 0U));
@@ -2564,7 +2567,7 @@ TEST_CASE("Touch selection shows an editor-owned menu and delivers custom action
   ui.Find(UiSelector::Text("Touch action")).Tap();
   REQUIRE(selected);
   REQUIRE(selected->item.id == "custom");
-  ui.Pump();
+  ui.PumpUntil([&] { return !ui.Find(UiSelector::Text("Touch action")).Exists(); });
   REQUIRE_FALSE(ui.Find(UiSelector::Text("Touch action")).Exists());
 }
 

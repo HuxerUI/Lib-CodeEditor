@@ -138,6 +138,7 @@ TEST_CASE("Split editors keep completions, focus and undo histories independent"
   ui.PumpUntil([&] { return ui.Find(UiSelector::Text("leftOnly")).Exists(); });
   // The popup consumes an outside press. Focus the other pane after it closes.
   ui.TapAt({520, 12});
+  ui.PumpUntil([&] { return !ui.Find(UiSelector::Text("leftOnly")).Exists(); });
   REQUIRE_FALSE(ui.Find(UiSelector::Text("leftOnly")).Exists());
   ui.TapAt({520, 12});
   REQUIRE(right.SetCursorPosition({0, 5}));
@@ -468,7 +469,7 @@ TEST_CASE("UI completion popup supports custom row renderer, arrow navigation, a
   ui.PumpUntil([&] { return ui.Find(UiSelector::Text("> vector")).Exists(); });
 
   ui.PressKey(Key::Enter);
-  ui.Pump();
+  ui.PumpUntil([&] { return !ui.Find(UiSelector::Text("> vector")).Exists(); });
   REQUIRE(editor.GetDocument()->GetText() == "std::vector");
   REQUIRE_FALSE(ui.Find(UiSelector::Text("> vector")).Exists());
 
@@ -823,6 +824,7 @@ TEST_CASE("UI touch selection menu does not intercept editor touches and dismiss
   REQUIRE(editor.GetCursorPosition());
   REQUIRE(editor.GetCursorPosition()->line == 5);
   REQUIRE_FALSE(editor.GetSelection().has_value());
+  ui.PumpUntil([&] { return !ui.Find(UiSelector::Text("CustomCopy")).Exists(); });
   REQUIRE_FALSE(ui.Find(UiSelector::Text("CustomCopy")).Exists());
 
   // Reopen selection menu and verify tapping an item inside the menu still works while retaining focus.
@@ -837,6 +839,7 @@ TEST_CASE("UI touch selection menu does not intercept editor touches and dismiss
   ui.Pump();
   REQUIRE(clicked_menu_item);
   REQUIRE(clicked_menu_item->item.id == "custom_copy");
+  ui.PumpUntil([&] { return !ui.Find(UiSelector::Text("CustomCopy")).Exists(); });
   REQUIRE_FALSE(ui.Find(UiSelector::Text("CustomCopy")).Exists());
 
   // Reopen selection menu, then focus another control to verify it dismisses automatically on focus loss.
@@ -849,7 +852,7 @@ TEST_CASE("UI touch selection menu does not intercept editor touches and dismiss
   REQUIRE(ui.Find(UiSelector::Text("CustomCopy")).Exists());
 
   ui.TapAt({240.0F, 300.0F}, {.device_kind = PointerDeviceKind::Touch});
-  ui.Pump();
+  ui.PumpUntil([&] { return !ui.Find(UiSelector::Text("CustomCopy")).Exists(); });
   REQUIRE_FALSE(ui.Find(UiSelector::Text("CustomCopy")).Exists());
 }
 
@@ -1008,7 +1011,7 @@ TEST_CASE("UI linked editing supports Shift+Tab, Escape, pointer cancellation, c
   }));
   ui.Pump();
   ui.PressKey(Key::Enter);
-  ui.Pump();
+  ui.PumpUntil([&] { return !ui.Find(UiSelector::Text("for-loop")).Exists(); });
 
   REQUIRE(editor.IsInLinkedEditing());
   REQUIRE(editor.GetDocument()->GetLineText(0) == "// loop");

@@ -95,15 +95,20 @@ View SecondaryAction(View action, const ThemeSpec& theme) {
   disabled_label.alpha = 0.38F;
   ThemeDefinition definition;
   definition.Set(ButtonStyle{
-      .background = theme.colors.surface_container_highest,
+      .normal = {
+          .background = theme.colors.surface_container_highest,
+          .foreground = theme.colors.on_surface,
+          .corner_radii = CornerRadii{theme.shapes.full},
+      },
+      .disabled = {
+          .background = disabled_background,
+          .foreground = disabled_label,
+      },
       .label_style =
           TextStyle{Font::System(theme.typography.label_large).WithWeight(FontWeight::Medium), theme.colors.on_surface},
-      .disabled_background = disabled_background,
-      .disabled_label = disabled_label,
       .padding = EdgeInsets::Symmetric(20.0F, 8.0F),
       .minimum_width = 72.0F,
       .minimum_height = 40.0F,
-      .corner_radii = CornerRadii{theme.shapes.full},
       .indication = theme.interactions.indication,
   });
   return Theme {std::move(definition), std::move(action)};

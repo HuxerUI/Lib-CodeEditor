@@ -190,7 +190,7 @@ SemanticColors WorkbenchSemantics(bool dark) {
 
 // Restrained native editor palette aligned to EditorTheme::Dark() and EditorTheme::Light().
 ThemeDefinition PreviewTheme(bool dark) {
-  auto theme = dark ? FlatDarkThemeSpec() : FlatLightThemeSpec();
+  auto theme = dark ? HuxerDarkThemeSpec() : HuxerLightThemeSpec();
   auto& colors = theme.colors;
   const auto sem = WorkbenchSemantics(dark);
   if (dark) {
@@ -228,7 +228,7 @@ ThemeDefinition PreviewTheme(bool dark) {
   theme.typography.label_large = 12.0F;
   theme.interactions.focus_ring.color = colors.primary;
 
-  auto definition = FlatThemeDefinition(theme);
+  auto definition = HuxerThemeDefinition(theme, {.glass = false});
   definition.Set(DividerStyle{.color = colors.outline});
   definition.Set(SystemBarsAppearance{
       .status_bar_background = colors.surface_container,
@@ -237,38 +237,53 @@ ThemeDefinition PreviewTheme(bool dark) {
       .navigation_bar_content = dark ? SystemBarContentBrightness::Light : SystemBarContentBrightness::Dark,
   });
   definition.Set(ButtonStyle{
-      .background = colors.surface_container_high,
+      .normal = {
+          .background = colors.surface_container_high,
+          .foreground = colors.on_surface,
+          .corner_radii = CornerRadii{5.0F},
+      },
+      .disabled = {
+          .background = colors.surface_container,
+          .foreground = WithOpacity(colors.on_surface_variant, 0.45F),
+      },
       .label_style = TextStyle{Font::System(12.0F), colors.on_surface},
-      .disabled_background = colors.surface_container,
-      .disabled_label = WithOpacity(colors.on_surface_variant, 0.45F),
       .padding = EdgeInsets::Symmetric(9.0F, 4.0F),
       .minimum_height = 26.0F,
-      .corner_radii = CornerRadii{5.0F},
       .indication = theme.interactions.indication,
   });
   definition.Set(IconButtonStyle{
-      .foreground = colors.on_surface_variant,
-      .disabled_foreground = WithOpacity(colors.on_surface_variant, 0.35F),
+      .normal = {
+          .foreground = colors.on_surface_variant,
+          .corner_radii = CornerRadii{5.0F},
+      },
+      .disabled = {
+          .foreground = WithOpacity(colors.on_surface_variant, 0.35F),
+      },
       .icon_size = 15.0F,
       .minimum_interactive_size = 26.0F,
       .state_layer_size = 24.0F,
-      .corner_radius = 5.0F,
       .indication = theme.interactions.indication,
   });
   definition.Set(ChipStyle{
-      .background = Color::Transparent(),
-      .selected_background = colors.surface_container_highest,
+      .normal = {
+          .background = Color::Transparent(),
+          .foreground = colors.on_surface_variant,
+          .border = Border{colors.outline, 1.0F},
+          .corner_radii = CornerRadii{4.0F},
+      },
+      .selected = {
+          .background = colors.surface_container_highest,
+          .foreground = colors.on_surface,
+          .border = Border{colors.outline, 1.0F},
+      },
       .label_style = TextStyle{Font::System(11.5F), colors.on_surface_variant},
-      .selected_label = colors.on_surface,
-      .border = {colors.outline, 1.0F},
-      .selected_border = Border{colors.outline, 1.0F},
       .padding = EdgeInsets::Symmetric(7.0F, 2.0F),
       .minimum_height = 22.0F,
-      .corner_radii = CornerRadii{4.0F},
       .indication = theme.interactions.indication,
       .selected_indication = theme.interactions.indication,
   });
   definition.Set(SegmentedButtonStyle{
+      .corner_radii = CornerRadii{5.0F},
       .background = Color::Transparent(),
       .selected_background = colors.surface_container_highest,
       .label_style = TextStyle{Font::System(11.5F), colors.on_surface_variant},
@@ -280,14 +295,15 @@ ThemeDefinition PreviewTheme(bool dark) {
       .icon_spacing = 4.0F,
       .minimum_segment_width = 48.0F,
       .minimum_height = 24.0F,
-      .corner_radii = CornerRadii{5.0F},
       .indication = theme.interactions.indication,
       .selected_indication = theme.interactions.indication,
   });
   definition.Set(DrawerStyle{
-      .background = sem.sidebar_bg,
+      .surface = {
+          .background = sem.sidebar_bg,
+          .shadow = Shadow{.color = Color::Rgb(0, 0, 0, dark ? 0.40F : 0.14F), .blur_radius = 16.0F},
+      },
       .scrim = Color::Rgb(0, 0, 0, dark ? 0.50F : 0.25F),
-      .shadow = Shadow{.color = Color::Rgb(0, 0, 0, dark ? 0.40F : 0.14F), .blur_radius = 16.0F},
       .preferred_width = 216.0F,
       .minimum_width = 188.0F,
       .minimum_content_width = 500.0F,
@@ -296,7 +312,11 @@ ThemeDefinition PreviewTheme(bool dark) {
       .corner_radius = 10.0F,
   });
   definition.Set(MenuStyle{
-      .background = colors.surface_container_high,
+      .surface = {
+          .background = colors.surface_container_high,
+          .corner_radii = CornerRadii{8.0F},
+          .shadow = Shadow{Color::Rgb(0, 0, 0, dark ? 0.40F : 0.18F), {}, 16.0F, 0.0F},
+      },
       .foreground = colors.on_surface,
       .icon_tint = colors.on_surface_variant,
       .item_indication = theme.interactions.indication,
@@ -306,7 +326,7 @@ ThemeDefinition PreviewTheme(bool dark) {
       .minimum_item_height = 26.0F,
   });
   auto fields = TextFieldStyle::Default();
-  fields.show_label = false;
+  fields.label_placement = TextFieldLabelPlacement::Hidden;
   fields.standard = {
       .background = colors.surface,
       .border = colors.outline,

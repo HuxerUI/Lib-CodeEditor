@@ -161,7 +161,7 @@ IoResult<Document> Document::FromFileReference(const FileReference& reference) {
   }
 
 #if defined(__ANDROID__)
-  auto opened = huxerui::android::OpenSeekableFileDescriptor(
+  auto opened = huxerui::android::OpenFileDescriptor(
       reference, FileAccessMode::ReadOnly, FileOpenMode::OpenExisting);
   if (!opened.Succeeded()) {
     return IoResult<Document>::Failure(std::move(opened).Error());
