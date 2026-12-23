@@ -771,6 +771,29 @@ TEST_CASE("UI layout responds to compact/wide viewports, word wrap, themes, scal
   REQUIRE(last_scale);
   REQUIRE(last_scale->scale > 1.0F);
 
+  // Continuous trackpad scroll gesture phases round on End, discard movement on Cancel, and pass boundary scrolls out.
+  std::string tall_doc;
+  for (int line = 0; line < 80; ++line) tall_doc += "line " + std::to_string(line) + "\n";
+  REQUIRE(editor.LoadDocument(ce::Document(tall_doc)));
+  ui.Pump();
+  REQUIRE(ui.SendScroll({.position = {120, 120}, .kind = ScrollInputKind::Gesture, .phase = ScrollPhase::Begin}) ==
+          Point{0.0F, 0.0F});
+  REQUIRE(ui.SendScroll({.position = {120, 120}, .delta_y = -20.0F, .kind = ScrollInputKind::Gesture,
+                         .phase = ScrollPhase::Update}) == Point{0.0F, 0.0F});
+  REQUIRE(ui.SendScroll({.position = {120, 120}, .delta_y = 33.4F, .kind = ScrollInputKind::Gesture,
+                         .phase = ScrollPhase::Update}).y == Catch::Approx(33.4F));
+  REQUIRE(ui.SendScroll({.position = {120, 120}, .delta_y = 10.2F, .kind = ScrollInputKind::Gesture,
+                         .phase = ScrollPhase::End}).y == Catch::Approx(10.2F));
+  ui.Pump();
+  const auto after_gesture = editor.GetScrollMetrics();
+  REQUIRE(after_gesture);
+  REQUIRE(after_gesture->scroll_y == Catch::Approx(44.0));
+
+  ui.SendScroll({.position = {120, 120}, .kind = ScrollInputKind::Momentum, .phase = ScrollPhase::Begin});
+  ui.SendScroll({.position = {120, 120}, .delta_y = 25.0F, .kind = ScrollInputKind::Momentum, .phase = ScrollPhase::Cancel});
+  ui.Pump();
+  REQUIRE(editor.GetScrollMetrics()->scroll_y == Catch::Approx(44.0));
+
   // Switching to read-only blocks edits and updates semantic state.
   ui.Find(UiSelector::Text("ReadOnly")).Tap();
   ui.Pump();

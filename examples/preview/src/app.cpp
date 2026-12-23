@@ -15,7 +15,7 @@
 #include <vector>
 
 #include <huxerui/codeeditor.h>
-#include <huxerui/file_drop.h>
+#include <huxerui/external_drop.h>
 
 #include <app_resources.h>
 
@@ -1553,20 +1553,21 @@ View EditorWorkbench(State<DemoSettings> settings, DemoSearch search, State<bool
     std::move(drop_overlay),
   }.With(Grow(), Align(HorizontalAlignment::Stretch, VerticalAlignment::Stretch),
          FileDropTarget::Accepts({.allows_multiple = false}))
-      .On<FileDropEvents::Entered>([file_drop_hover](const FileDropOffer&, const FileDropEvent&) {
+      .On<FileDropEvents::Entered>([file_drop_hover](const ExternalDropOffer&, const ExternalDropEvent&) {
         file_drop_hover = true;
       })
-      .On<FileDropEvents::Exited>([file_drop_hover](const FileDropOffer&, const FileDropEvent&) {
+      .On<FileDropEvents::Exited>([file_drop_hover](const ExternalDropOffer&, const ExternalDropEvent&) {
         file_drop_hover = false;
       })
       .On<FileDropEvents::Dropped>([file_drop_hover, open_file_reference](const std::vector<FileReference>& files,
-                                                                          const FileDropEvent&) {
+                                                                          const ExternalDropEvent&) {
         file_drop_hover = false;
         if (!files.empty()) {
           open_file_reference(files.front());
         }
       })
-      .On<FileDropEvents::Failed>([file_drop_hover, status = search.status](const IoError& err, const FileDropEvent&) {
+      .On<FileDropEvents::Failed>([file_drop_hover, status = search.status](const IoError& err,
+                                                                            const ExternalDropEvent&) {
         file_drop_hover = false;
         status = "Drop failed: " + err.message;
       });

@@ -45,7 +45,7 @@ bool HasDialogSurface(UiTest& ui, Color expected) {
   const auto rect = scene.rfind("rect {", title);
   if (rect == std::string::npos) return false;
   // Only inspect the fill. The border may be opaque even when the background is translucent.
-  const auto end = scene.find("corner_radius=", rect);
+  const auto end = scene.find("corner_radii {", rect);
   if (end > title) return false;
   const auto surface = std::string_view(scene).substr(rect, end - rect);
   const auto has = [&](const char* field, float value) {
@@ -98,15 +98,13 @@ void CheckSignatureHelp(UiTest& ui) {
   ui.PressKey(Key::ArrowDown, {.alt = true});
   Wait(ui, "2 / 2   Alt+Up/Down");
   ui.PressKey(Key::Escape);
-  ui.Pump(250ms);
-  if (HasText(ui, "Alt+Up/Down")) throw std::runtime_error("Signature not dismissed");
+  WaitUntil(ui, [&] { return !HasText(ui, "Alt+Up/Down"); }, "Signature not dismissed");
 
   Input(ui, {.selection_after = TextSelection{argument + 1, argument + 1}});
   Input(ui, {.kind = TextInputCommandKind::CommitText, .text = ","});
   WaitUntil(ui, [&] { return HasText(ui, "add(int a, int b)"); }, "Missing parameter hint after comma");
   Input(ui, {.selection_after = TextSelection{0, 0}});
-  ui.Pump(250ms);
-  if (HasText(ui, "add(int a, int b)")) throw std::runtime_error("Signature remained after leaving call");
+  WaitUntil(ui, [&] { return !HasText(ui, "add(int a, int b)"); }, "Signature remained after leaving call");
 
   const std::string prefix = "int area(int width, int height);\nint x = area";
   ReplaceDocument(ui, prefix, static_cast<TextOffset>(prefix.size()));
@@ -264,7 +262,7 @@ int main() try {
   Click(ui, "language_server.cpp");
   Click(ui, "clangd unavailable");
   Click(ui, "Configure clangd path...");
-  if (!HasDialogSurface(ui, Color::Rgb(24, 27, 33))) throw std::runtime_error("Incorrect dark dialog background");
+  WaitUntil(ui, [&] { return HasDialogSurface(ui, Color::Rgb(24, 27, 33)); }, "Incorrect dark dialog background");
   Click(ui, "Reset");
   auto field = ui.Find(UiSelector::Key("clangd-path"));
   field.Tap();
@@ -312,8 +310,7 @@ int main() try {
   ui.SendPointer({.type = PointerEventType::Move, .position = point, .device_kind = PointerDeviceKind::Mouse});
   WaitUntil(ui, [&] { return HasText(ui, "Point"); }, "Hover did not reopen");
   ui.SendPointer({.type = PointerEventType::Move, .position = {5, 5}, .device_kind = PointerDeviceKind::Mouse});
-  ui.Pump(300ms);
-  if (HasText(ui, "Point")) throw std::runtime_error("Hover was not dismissed");
+  WaitUntil(ui, [&] { return !HasText(ui, "Point"); }, "Hover was not dismissed");
   editor.Tap();
   WaitUntil(ui, [&] {
     ui.PressKey(Key::F8);
@@ -329,6 +326,7 @@ int main() try {
     const auto after = ui.ActiveTextInput();
     return after && after->selection.active >= input->selection.anchor + std::string_view("squaredLength").size();
   }, "Completion not applied");
+  WaitUntil(ui, [&] { return !HasText(ui, "squaredLength"); }, "Completion popup not dismissed");
   const auto member = input->selection.anchor + 2;
   Input(ui, {.selection_after = TextSelection{member, member}});
   ui.PressKey(Key::F12);
@@ -370,7 +368,7 @@ int main() try {
   ui.Pump(300ms);
   Click(ui, "clangd ready");
   Click(ui, "Configure clangd path...");
-  if (!HasDialogSurface(ui, Color::Rgb(245, 247, 250))) throw std::runtime_error("Incorrect light dialog background");
+  WaitUntil(ui, [&] { return HasDialogSurface(ui, Color::Rgb(245, 247, 250)); }, "Incorrect light dialog background");
   Click(ui, "Reset");
   field.Tap();
   field.EnterText("relative/clangd");

@@ -5,7 +5,6 @@
 #include "text_input_bridge.h"
 
 #include <huxerui/app.h>
-#include <huxerui/clipboard.h>
 #include <huxerui/environment.h>
 #include <huxerui/indication.h>
 #include <huxerui/presentation.h>
@@ -17,6 +16,7 @@
 #include <huxerui/state.h>
 #include <huxerui/text.h>
 #include <huxerui/text_input.h>
+#include <huxerui/transfer.h>
 
 #include "core/decoration.h"
 #include "core/document.h"
@@ -634,6 +634,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     CancelPendingDiff();
     DismissCompletion();
     HideMenus();
+    direct_scroll_active_ = false;
     collapsed_region_click_handler_ = {};
     geometry_change_handler_ = {};
     invalidate_ = {};
@@ -756,6 +757,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     pending_changes_.clear();
     cached_semantics_text_.clear();
     cached_semantics_doc_gen_ = 0;
+    direct_scroll_active_ = false;
     document_handle_ = std::move(document);
     document_ = detail::DocumentAccess::Core(document_handle_);
     // A new client gives pending platform callbacks a stale session ID.
@@ -1195,15 +1197,72 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     return result.handled;
   }
 
+  void EndDirectScrollGesture() {
+    if (!direct_scroll_active_) return;
+    direct_scroll_active_ = false;
+    GestureEvent gesture;
+    gesture.type = EventType::DIRECT_GESTURE_END;
+    Dispatch(core_->handleGestureEvent(gesture));
+  }
+
   bool ScrollInput(const ScrollInputEvent& event) {
+    if (event.kind == ScrollInputKind::Wheel) {
+      if (event.phase == ScrollPhase::Cancel) return false;
+      const auto point = window_to_local_(event.position);
+      if (!point) return false;
+      auto gesture = ToWheelGestureEvent(event);
+      gesture.points.push_back({point->x, point->y});
+      gesture.modifiers = ToModifiers(event.modifiers);
+      const auto result = core_->handleGestureEvent(gesture);
+      Dispatch(result);
+      return result.scroll_changed || result.scale_changed;
+    }
+
+    if (event.phase == ScrollPhase::Cancel) {
+      EndDirectScrollGesture();
+      return false;
+    }
+
+    const bool has_delta = event.delta_x != 0.0F || event.delta_y != 0.0F;
     const auto point = window_to_local_(event.position);
-    if (!point) return false;
-    auto gesture = ToWheelGestureEvent(event);
-    gesture.points.push_back({point->x, point->y});
-    gesture.modifiers = ToModifiers(event.modifiers);
-    const auto result = core_->handleGestureEvent(gesture);
-    Dispatch(result);
-    return result.scroll_changed || result.scale_changed;
+    if (!point) {
+      if (event.phase == ScrollPhase::End) EndDirectScrollGesture();
+      return false;
+    }
+
+    const auto modifiers = ToModifiers(event.modifiers);
+    bool consumed = false;
+    if (has_delta) {
+      if (!direct_scroll_active_) {
+        const auto metrics = core_->getScrollMetrics();
+        const bool can_x = (event.delta_x > 0.0F && metrics.scroll_x < metrics.max_scroll_x) ||
+                           (event.delta_x < 0.0F && metrics.scroll_x > 0.0);
+        const bool can_y = (event.delta_y > 0.0F && metrics.scroll_y < metrics.max_scroll_y) ||
+                           (event.delta_y < 0.0F && metrics.scroll_y > 0.0);
+        if (can_x || can_y) {
+          GestureEvent begin;
+          begin.type = EventType::DIRECT_GESTURE_BEGIN;
+          begin.points.push_back({point->x, point->y});
+          begin.modifiers = modifiers;
+          Dispatch(core_->handleGestureEvent(begin));
+          direct_scroll_active_ = true;
+        }
+      }
+      if (direct_scroll_active_) {
+        GestureEvent scroll;
+        scroll.type = EventType::DIRECT_SCROLL;
+        scroll.points.push_back({point->x, point->y});
+        scroll.modifiers = modifiers;
+        scroll.wheel_delta_x = -event.delta_x;
+        scroll.wheel_delta_y = -event.delta_y;
+        const auto result = core_->handleGestureEvent(scroll);
+        Dispatch(result);
+        consumed = result.scroll_changed || result.scale_changed;
+      }
+    }
+
+    if (event.phase == ScrollPhase::End) EndDirectScrollGesture();
+    return consumed;
   }
 
   void HandleContextMenu(Point window_position) {
@@ -2954,6 +3013,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
   bool last_pointer_touch_ = false;
   bool mouse_pointer_active_ = false;
   bool viewport_in_motion_ = false;
+  bool direct_scroll_active_ = false;
   Size viewport_;
   EditorRenderModel cached_model_;
   bool model_dirty_ = true;

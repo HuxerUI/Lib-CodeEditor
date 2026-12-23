@@ -89,7 +89,7 @@ if (HUXERUI_CODEEDITOR_BUILD_TESTS AND PREVIEW_EDITOR_TARGET STREQUAL "HuxerUI::
         target_include_directories(codeeditor_preview_tests PRIVATE "$<TARGET_PROPERTY:example_codeeditor,INCLUDE_DIRECTORIES>")
         target_compile_definitions(codeeditor_preview_tests PRIVATE CODEEDITOR_PREVIEW_LSP
                 CODEEDITOR_PREVIEW_TEST_DIR="${CMAKE_CURRENT_BINARY_DIR}/test-settings"
-                CODEEDITOR_PREVIEW_RESOURCES="$<TARGET_FILE_DIR:example_codeeditor>/example_codeeditor.resources"
+                CODEEDITOR_PREVIEW_RESOURCES="$<TARGET_PROPERTY:example_codeeditor,HUXERUI_RESOURCE_PACKAGE>"
                 CODEEDITOR_CLANGD="${CODEEDITOR_CLANGD}")
         target_compile_options(codeeditor_preview_tests PRIVATE "$<$<CXX_COMPILER_ID:MSVC>:/utf-8>")
         add_dependencies(codeeditor_preview_tests example_codeeditor)
