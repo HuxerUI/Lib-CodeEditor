@@ -161,10 +161,17 @@ if (HUXERUI_CODEEDITOR_BUILD_TESTS)
         target_include_directories(codeeditor_lsp_tests PRIVATE src)
         target_link_libraries(codeeditor_lsp_tests PRIVATE HuxerUI::CodeEditorLSP HuxerUI::testing
                 Catch2::Catch2 nlohmann_json::nlohmann_json)
-        set(HUXERUI_CODEEDITOR_TEST_LOCALNETWORK_PATH "" CACHE PATH "Optional Lib-LocalNetwork checkout for TCP tests")
-        if (HUXERUI_CODEEDITOR_TEST_LOCALNETWORK_PATH)
-            huxerui_use_library(codeeditor_lsp_tests
-                    TARGET HuxerUI::LocalNetwork PATH "${HUXERUI_CODEEDITOR_TEST_LOCALNETWORK_PATH}")
+        option(HUXERUI_CODEEDITOR_TEST_TCP "Enable TCP LSP tests via Lib-LocalNetwork" OFF)
+        if (HUXERUI_CODEEDITOR_TEST_TCP)
+            if (TARGET HuxerUI::LocalNetwork)
+                huxerui_use_library(codeeditor_lsp_tests TARGET HuxerUI::LocalNetwork)
+            else ()
+                huxerui_use_library(codeeditor_lsp_tests
+                        TARGET HuxerUI::LocalNetwork
+                        URL "https://github.com/HuxerUI/Lib-LocalNetwork.git"
+                        COMMIT "df1a7e87d7c367b32333fc702ab0edfad7551fae"
+                )
+            endif ()
             target_sources(codeeditor_lsp_tests PRIVATE tests/test_lsp_tcp.cpp)
         endif ()
         add_test(NAME codeeditor_lsp_tests COMMAND codeeditor_lsp_tests)
