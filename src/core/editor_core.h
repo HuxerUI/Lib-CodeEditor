@@ -562,6 +562,15 @@ namespace huxerui::codeeditor {
     /// @param entries Array of line->icon list pairs
     EditorActionResult setBatchLineGutterIcons(Vector<std::pair<size_t, Vector<GutterIcon>>>&& entries);
 
+    /// Set or clear full-row background colors for a logical line.
+    /// @param line Zero-based logical line.
+    /// @param background Text-area and optional gutter ARGB colors (zero clears the channel).
+    EditorActionResult setLineBackground(size_t line, CoreLineBackground background);
+
+    /// Batch set or clear full-row background colors for multiple logical lines.
+    /// @param entries Array of line->background pairs.
+    EditorActionResult setBatchLineBackgrounds(Vector<std::pair<size_t, CoreLineBackground>>&& entries);
+
     /// Set max icon count in gutter (affects reserved gutter width)
     /// @param count Max icon count (0=no reserved space, default 0)
     EditorActionResult setMaxGutterIcons(uint32_t count);
@@ -677,6 +686,9 @@ namespace huxerui::codeeditor {
 
     /// Clear all gutter icons (mark dirty)
     EditorActionResult clearGutterIcons();
+
+    /// Clear all explicit line background colors.
+    EditorActionResult clearLineBackgrounds();
 
     /// Clear all code structure guides (indent lines, bracket pair lines, control flow arrows, separators)
     EditorActionResult clearGuides();

@@ -2168,3 +2168,187 @@ TEST_CASE("StrUtil sanitizes ill-formed UTF-8, embedded NULs, and lone UTF-16 su
     }
   }
 }
+
+TEST_CASE("Core line backgrounds span wrapped visual rows, override diff per channel, and shift on edit",
+          "[core][decoration][line_background]") {
+  auto measurer = std::make_shared<FixedWidthMeasurer>();
+  ce::EditorCore editor(measurer, ce::CoreOptions{});
+  editor.setViewport({220.0F, 300.0F});
+  editor.setWrapMode(ce::WrapMode::CHAR_BREAK);
+
+  ce::CoreRenderStyles styles;
+  styles.text_foreground = static_cast<int32_t>(0xFFD7DEE9U);
+  styles.diff_added_line_background = static_cast<int32_t>(0xFF1B3025U);
+  styles.diff_added_gutter_background = static_cast<int32_t>(0xFF1E3A2CU);
+  styles.diff_removed_line_background = static_cast<int32_t>(0xFF342126U);
+  styles.diff_removed_gutter_background = static_cast<int32_t>(0xFF3A242AU);
+  editor.setRenderStyles(styles);
+
+  constexpr int32_t kSyntaxColor = static_cast<int32_t>(0xFF7AA2F7U);
+  constexpr int32_t kExecLineBg = static_cast<int32_t>(0x55F5C542U);
+  constexpr int32_t kExecGutterBg = static_cast<int32_t>(0x66F5C542U);
+  editor.registerTextStyle(1, {kSyntaxColor, 0, ce::FONT_STYLE_NORMAL});
+
+  auto doc = std::make_shared<ce::CoreDocument>(
+      "header\nint execution_line_that_wraps_across_multiple_visual_rows = 42;\ntail");
+  editor.loadDocument(doc);
+  editor.setLineSpans(1, ce::SpanLayer::SYNTAX, {{0, 3, 1}});
+  editor.setLineCodeLens(1, {{0, "debug.run", "Debug"}});
+
+  ce::DiffPresentation diff;
+  diff.active = true;
+  diff.line_status[1] = ce::DiffLineStatus::ADDED;
+  diff.removed_before_line[1] = {ce::DiffRemovedLineEntry{.original_line = 0, .hunk_index = 0, .text = "removed_old"}};
+  editor.setDiffPresentation(std::move(diff));
+
+  // Explicit line_color overrides diff line background while preserving diff gutter background.
+  REQUIRE(editor.setLineBackground(1, {kExecLineBg, 0}).needs_redraw);
+  REQUIRE_FALSE(editor.setLineBackground(1, {kExecLineBg, 0}).needs_redraw);
+
+  ce::EditorRenderModel model;
+  editor.buildRenderModel(model);
+
+  std::size_t wrapped_content_rows = 0;
+  bool saw_syntax_foreground = false;
+  bool saw_codelens = false;
+  bool saw_diff_removed = false;
+  for (const auto& vl : model.lines) {
+    if (vl.kind == ce::VisualLineKind::CONTENT && vl.logical_line == 1) {
+      ++wrapped_content_rows;
+      CHECK(vl.line_background_color == kExecLineBg);
+      CHECK(vl.gutter_background_color == styles.diff_added_gutter_background);
+      for (const auto& run : vl.runs) {
+        if (run.utf8_text == "int") {
+          saw_syntax_foreground = (run.style.color == kSyntaxColor);
+        }
+      }
+    } else if (vl.kind == ce::VisualLineKind::CODELENS) {
+      saw_codelens = true;
+      CHECK(vl.line_background_color == 0);
+      CHECK(vl.gutter_background_color == 0);
+    } else if (vl.kind == ce::VisualLineKind::DIFF_REMOVED) {
+      saw_diff_removed = true;
+      CHECK(vl.line_background_color == styles.diff_removed_line_background);
+      CHECK(vl.gutter_background_color == styles.diff_removed_gutter_background);
+    }
+  }
+  REQUIRE(wrapped_content_rows >= 2);
+  REQUIRE(saw_syntax_foreground);
+  REQUIRE(saw_codelens);
+  REQUIRE(saw_diff_removed);
+
+  // Explicit gutter_color overrides diff gutter background as well.
+  REQUIRE(editor.setLineBackground(1, {kExecLineBg, kExecGutterBg}).needs_redraw);
+  editor.buildRenderModel(model);
+  for (const auto& vl : model.lines) {
+    if (vl.kind == ce::VisualLineKind::CONTENT && vl.logical_line == 1) {
+      CHECK(vl.line_background_color == kExecLineBg);
+      CHECK(vl.gutter_background_color == kExecGutterBg);
+    }
+  }
+
+  // Inserting a line above shifts the background to line 2; clearing restores diff background.
+  REQUIRE(editor.replaceText({{0, 0}, {0, 0}}, "prepended\n").handled);
+  CHECK(doc->getDecorations().getLineBackground(1).isEmpty());
+  CHECK(doc->getDecorations().getLineBackground(2) == ce::CoreLineBackground{kExecLineBg, kExecGutterBg});
+
+  REQUIRE(editor.clearLineBackgrounds().needs_redraw);
+  REQUIRE_FALSE(editor.clearLineBackgrounds().needs_redraw);
+  CHECK(doc->getDecorations().getLineBackground(2).isEmpty());
+}
+
+TEST_CASE("Core gutter hit testing isolates fold lane, detects empty gutter, and guards boundaries",
+          "[core][interaction][gutter]") {
+  auto measurer = std::make_shared<FixedWidthMeasurer>();
+  ce::EditorCore editor(measurer, ce::CoreOptions{});
+  editor.setViewport({320.0F, 260.0F});
+  editor.setFoldArrowMode(ce::FoldArrowMode::ALWAYS);
+  editor.setMaxGutterIcons(1);
+
+  auto doc = std::make_shared<ce::CoreDocument>("fn demo() {\n  body_line_with_lots_of_characters_for_scroll();\n}\n");
+  editor.loadDocument(doc);
+  editor.setFoldRegions({{0, 2, false}});
+  editor.setLineGutterIcons(0, {{"bp.line0"}});
+  editor.setLineCodeLens(2, {{0, "cmd.run", "Run"}});
+
+  ce::EditorRenderModel model;
+  editor.buildRenderModel(model);
+  REQUIRE(model.gutter_icons.size() == 1);
+  REQUIRE(model.fold_markers.size() == 1);
+
+  editor.setCursorPosition({1, 4});
+
+  const auto tap = [&](float x, float y) {
+    ce::GestureEvent down;
+    down.type = ce::EventType::MOUSE_DOWN;
+    down.points.push_back({x, y});
+    const auto res = editor.handleGestureEvent(down);
+    ce::GestureEvent up;
+    up.type = ce::EventType::MOUSE_UP;
+    up.points.push_back({x, y});
+    editor.handleGestureEvent(up);
+    return res;
+  };
+
+  // 1) Tapping gutter icon on line 0 hits GUTTER_ICON and preserves caret.
+  const auto& icon_rect = model.gutter_icons.front().rect;
+  const auto icon_tap = tap(icon_rect.x + icon_rect.width * 0.5F, icon_rect.y + icon_rect.height * 0.5F);
+  REQUIRE(icon_tap.hit_target.type == ce::HitTargetType::GUTTER_ICON);
+  REQUIRE(icon_tap.hit_target.line == 0);
+  REQUIRE(icon_tap.hit_target.icon_id == "bp.line0");
+  CHECK(editor.getCursorPosition() == ce::TextPosition{1, 4});
+
+  // 2) Tapping empty gutter on line 1 (left of fold lane) hits GUTTER and preserves caret.
+  //    A rapid second tap at the same spot stays a discrete GUTTER tap (never DOUBLE_TAP word selection).
+  const auto line1_rect = editor.getPositionScreenRect({1, 0});
+  const auto empty_tap = tap(6.0F, line1_rect.y + line1_rect.height * 0.5F);
+  REQUIRE(empty_tap.hit_target.type == ce::HitTargetType::GUTTER);
+  REQUIRE(empty_tap.hit_target.line == 1);
+  CHECK(editor.getCursorPosition() == ce::TextPosition{1, 4});
+  const auto rapid_second_tap = tap(6.0F, line1_rect.y + line1_rect.height * 0.5F);
+  REQUIRE(rapid_second_tap.gesture_type == ce::GestureType::TAP);
+  REQUIRE(rapid_second_tap.hit_target.type == ce::HitTargetType::GUTTER);
+  REQUIRE(rapid_second_tap.hit_target.line == 1);
+  CHECK_FALSE(editor.hasSelection());
+  CHECK(editor.getCursorPosition() == ce::TextPosition{1, 4});
+
+  // 3) Tapping inside the fold lane on line 1 (non-foldable) must NOT mis-trigger GUTTER.
+  const auto& fold_rect = model.fold_markers.front().rect;
+  const auto fold_lane_non_foldable = tap(fold_rect.x + fold_rect.width * 0.5F, line1_rect.y + line1_rect.height * 0.5F);
+  REQUIRE(fold_lane_non_foldable.hit_target.type == ce::HitTargetType::NONE);
+
+  // 4) Tapping the fold lane on line 0 hits FOLD_GUTTER and toggles fold.
+  const auto fold_tap = tap(fold_rect.x + fold_rect.width * 0.5F, fold_rect.y + fold_rect.height * 0.5F);
+  REQUIRE(fold_tap.hit_target.type == ce::HitTargetType::FOLD_GUTTER);
+  REQUIRE(fold_tap.hit_target.line == 0);
+  REQUIRE_FALSE(editor.isLineVisible(1));
+  REQUIRE(editor.unfoldAt(0).handled);
+
+  // 5) Tapping CodeLens virtual row gutter does NOT trigger GUTTER.
+  editor.buildRenderModel(model);
+  const auto codelens_it = std::ranges::find_if(
+      model.lines, [](const ce::VisualLine& vl) { return vl.kind == ce::VisualLineKind::CODELENS; });
+  REQUIRE(codelens_it != model.lines.end());
+  const auto codelens_gutter_tap = tap(6.0F, codelens_it->line_number_position.y);
+  REQUIRE(codelens_gutter_tap.hit_target.type == ce::HitTargetType::NONE);
+
+  // 6) Tapping below the last line in the gutter does NOT trigger GUTTER.
+  const auto below_tap = tap(6.0F, 240.0F);
+  REQUIRE(below_tap.hit_target.type == ce::HitTargetType::NONE);
+
+  // 7) FoldArrowMode::HIDDEN: tapping line 0's blank number area hits GUTTER instead of folding invisibly.
+  editor.setFoldArrowMode(ce::FoldArrowMode::HIDDEN);
+  editor.buildRenderModel(model);
+  const auto line0_rect = editor.getPositionScreenRect({0, 0});
+  const auto hidden_fold_tap = tap(4.0F, line0_rect.y + line0_rect.height * 0.5F);
+  REQUIRE(hidden_fold_tap.hit_target.type == ce::HitTargetType::GUTTER);
+  REQUIRE(hidden_fold_tap.hit_target.line == 0);
+  REQUIRE(editor.isLineVisible(1));
+
+  // 8) Non-sticky gutter scrolled horizontally out of view must not hijack taps in the text area.
+  editor.setGutterSticky(false);
+  editor.setScroll(200.0, 0.0);
+  editor.buildRenderModel(model);
+  const auto scrolled_tap = tap(4.0F, line1_rect.y + line1_rect.height * 0.5F);
+  REQUIRE(scrolled_tap.hit_target.type == ce::HitTargetType::NONE);
+}

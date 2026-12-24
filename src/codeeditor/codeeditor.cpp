@@ -1752,6 +1752,10 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
       break;
     case Type::GUTTER_ICON:
       events_.Emit<EditorEvents::GutterIconClicked>(GutterIconClickEvent{target.line, target.icon_id, location});
+      events_.Emit<EditorEvents::GutterClicked>(GutterClickEvent{target.line, target.icon_id, location});
+      break;
+    case Type::GUTTER:
+      events_.Emit<EditorEvents::GutterClicked>(GutterClickEvent{target.line, std::nullopt, location});
       break;
     case Type::INLAY_HINT_TEXT:
       events_.Emit<EditorEvents::InlayHintClicked>(InlayHintClickEvent{target.line, target.column, InlayType::TEXT, {}, 0, location});
@@ -3449,6 +3453,10 @@ bool EditorController::ClearGutterIcons() const {
   return state_->Invoke([](EditorSession& editor) { return editor.Dispatch(editor.Core().clearGutterIcons()); });
 }
 
+bool EditorController::ClearLineBackgrounds() const {
+  return state_->Invoke([](EditorSession& editor) { return editor.Dispatch(editor.Core().clearLineBackgrounds()); });
+}
+
 bool EditorController::ClearCodeLens() const {
   return state_->Invoke([](EditorSession& editor) { return editor.Dispatch(editor.Core().clearCodeLens()); });
 }
@@ -3551,6 +3559,23 @@ bool EditorController::SetLineGutterIcons(std::size_t line, std::vector<GutterIc
 
 bool EditorController::SetBatchLineGutterIcons(LineDecorations<GutterIcon> values) const {
   return state_->Invoke([&](EditorSession& editor) { return editor.Dispatch(editor.Core().setBatchLineGutterIcons(LineEntries(std::move(values)))); });
+}
+
+bool EditorController::SetLineBackground(std::size_t line, LineBackground background) const {
+  return state_->Invoke([&](EditorSession& editor) {
+    return editor.Dispatch(editor.Core().setLineBackground(line, detail::ToCoreLineBackground(background)));
+  });
+}
+
+bool EditorController::SetBatchLineBackgrounds(std::map<std::size_t, LineBackground> backgrounds) const {
+  return state_->Invoke([&](EditorSession& editor) {
+    Vector<std::pair<size_t, CoreLineBackground>> entries;
+    entries.reserve(backgrounds.size());
+    for (const auto& [line, background] : backgrounds) {
+      entries.emplace_back(line, detail::ToCoreLineBackground(background));
+    }
+    return editor.Dispatch(editor.Core().setBatchLineBackgrounds(std::move(entries)));
+  });
 }
 
 bool EditorController::SetLineCodeLens(std::size_t line, std::vector<CodeLensItem> values) const {

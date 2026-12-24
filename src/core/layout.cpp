@@ -1099,11 +1099,18 @@ namespace huxerui::codeeditor {
     const float text_area_x = m_layout_metrics_.textAreaX();
     const float line_height = getLineHeight();
     const double abs_y = static_cast<double>(screen_point.y) + scroll_y;
+    const float gutter_offset = m_layout_metrics_.gutter_sticky ? 0.0f : static_cast<float>(-scroll_x);
+    const float effective_split_x = m_layout_metrics_.gutter_visible ? (split_x + gutter_offset) : 0.0f;
 
     const size_t hit_line = findHitLine(abs_y);
     const CachedLineLayout& cached = layoutLine(hit_line);
     const double line_start_y = getLineStartY(hit_line);
+    const double line_end_y = line_start_y + static_cast<double>(cached.visual_rows) * static_cast<double>(line_height);
+    if (abs_y < line_start_y || abs_y >= line_end_y) {
+      return {};
+    }
 
+    bool is_content_row = false;
     if (!cached.visual_lines.empty()) {
       const size_t pre_wrap = findHitWrapIndex(cached, abs_y, line_start_y, line_height);
       const VisualLine& pre_vl = cached.visual_lines[pre_wrap];
@@ -1116,24 +1123,26 @@ namespace huxerui::codeeditor {
                          static_cast<size_t>(std::max(0, pre_vl.diff_original_line)),
                          static_cast<size_t>(std::max(0, pre_vl.diff_hunk_index))};
       }
+      is_content_row = (pre_vl.kind == VisualLineKind::CONTENT);
     }
 
-    if (screen_point.x < split_x) {
+    if (screen_point.x < effective_split_x) {
+      const float gutter_x = screen_point.x - gutter_offset;
       const float line_top_screen = getGutterOwnerTopScreen(cached, line_start_y, scroll_y);
       const float icon_size = m_layout_metrics_.font_height;
-      const float marker_height = m_layout_metrics_.font_height;
-      const float item_top = line_top_screen + std::max(0.0f, (line_height - marker_height) * 0.5f);
+      const float item_top = line_top_screen + std::max(0.0f, (line_height - icon_size) * 0.5f);
 
       const bool show_fold_arrows = m_layout_metrics_.shouldShowFoldArrows();
+      const float fold_width = show_fold_arrows ? m_layout_metrics_.foldArrowAreaWidth() : 0.0f;
       const int fold_state = m_document_->getDecorations().getFoldStateForLine(hit_line);
-      if (show_fold_arrows && fold_state != 0) {
-        const float fold_width = m_layout_metrics_.foldArrowAreaWidth();
-        if (fold_width > 0) {
-          const float fold_left = split_x - m_layout_metrics_.line_number_margin - fold_width;
-          if (screen_point.x >= fold_left && screen_point.x < fold_left + fold_width && screen_point.y >= item_top
-              && screen_point.y < item_top + marker_height) {
+      if (fold_width > 0.0f) {
+        const float fold_left = split_x - m_layout_metrics_.line_number_margin - fold_width;
+        if (gutter_x >= fold_left) {
+          // Reserve the entire fold arrow lane so taps near fold markers never mis-trigger GutterClicked.
+          if (fold_state != 0 && screen_point.y >= line_top_screen && screen_point.y < line_top_screen + line_height) {
             return HitTarget{HitTargetType::FOLD_GUTTER, hit_line, 0};
           }
+          return {};
         }
       }
 
@@ -1142,7 +1151,7 @@ namespace huxerui::codeeditor {
           && screen_point.y < item_top + icon_size) {
         if (m_layout_metrics_.max_gutter_icons == 0) {
           const float icon_left = m_layout_metrics_.line_number_margin;
-          if (screen_point.x >= icon_left && screen_point.x < icon_left + icon_size) {
+          if (gutter_x >= icon_left && gutter_x < icon_left + icon_size) {
             return HitTarget{HitTargetType::GUTTER_ICON, hit_line, 0, gutter_icons[0].icon_id};
           }
         } else {
@@ -1154,7 +1163,7 @@ namespace huxerui::codeeditor {
           for (size_t idx = 0; idx < max_icons; ++idx) {
             const size_t icon_index = max_icons - 1 - idx;
             const float icon_left = icon_right - icon_size;
-            if (screen_point.x >= icon_left && screen_point.x < icon_right) {
+            if (gutter_x >= icon_left && gutter_x < icon_right) {
               return HitTarget{HitTargetType::GUTTER_ICON, hit_line, 0, gutter_icons[icon_index].icon_id};
             }
             icon_right -= icon_size;
@@ -1162,8 +1171,8 @@ namespace huxerui::codeeditor {
         }
       }
 
-      if (!show_fold_arrows && fold_state != 0) {
-        return HitTarget{HitTargetType::FOLD_GUTTER, hit_line, 0};
+      if (is_content_row) {
+        return HitTarget{HitTargetType::GUTTER, hit_line, 0};
       }
       return {};
     }
@@ -2826,28 +2835,40 @@ namespace huxerui::codeeditor {
           run.color_value = 0;
         }
       }
-    } else if (m_diff_state_ != nullptr && visual_line.kind == VisualLineKind::CONTENT) {
-      if (const auto st_it = m_diff_state_->line_status.find(visual_line.logical_line);
-          st_it != m_diff_state_->line_status.end()) {
-        switch (st_it->second) {
-        case DiffLineStatus::ADDED:
-          visual_line.line_background_color = colors.diff_added_line_background;
-          visual_line.gutter_background_color = colors.diff_added_gutter_background;
-          break;
-        case DiffLineStatus::REMOVED:
-          visual_line.line_background_color = colors.diff_removed_line_background;
-          visual_line.gutter_background_color = colors.diff_removed_gutter_background;
-          break;
-        case DiffLineStatus::MODIFIED:
-          visual_line.line_background_color = colors.diff_modified_line_background != 0
-              ? colors.diff_modified_line_background
-              : colors.diff_added_line_background;
-          visual_line.gutter_background_color = colors.diff_modified_gutter_background != 0
-              ? colors.diff_modified_gutter_background
-              : colors.diff_added_gutter_background;
-          break;
-        case DiffLineStatus::UNCHANGED:
-          break;
+    } else if (visual_line.kind == VisualLineKind::CONTENT) {
+      if (m_diff_state_ != nullptr) {
+        if (const auto st_it = m_diff_state_->line_status.find(visual_line.logical_line);
+            st_it != m_diff_state_->line_status.end()) {
+          switch (st_it->second) {
+          case DiffLineStatus::ADDED:
+            visual_line.line_background_color = colors.diff_added_line_background;
+            visual_line.gutter_background_color = colors.diff_added_gutter_background;
+            break;
+          case DiffLineStatus::REMOVED:
+            visual_line.line_background_color = colors.diff_removed_line_background;
+            visual_line.gutter_background_color = colors.diff_removed_gutter_background;
+            break;
+          case DiffLineStatus::MODIFIED:
+            visual_line.line_background_color = colors.diff_modified_line_background != 0
+                ? colors.diff_modified_line_background
+                : colors.diff_added_line_background;
+            visual_line.gutter_background_color = colors.diff_modified_gutter_background != 0
+                ? colors.diff_modified_gutter_background
+                : colors.diff_added_gutter_background;
+            break;
+          case DiffLineStatus::UNCHANGED:
+            break;
+          }
+        }
+      }
+      if (m_document_ != nullptr) {
+        const CoreLineBackground line_bg =
+            m_document_->getDecorations().getLineBackground(visual_line.logical_line);
+        if (line_bg.line_color != 0) {
+          visual_line.line_background_color = line_bg.line_color;
+        }
+        if (line_bg.gutter_color != 0) {
+          visual_line.gutter_background_color = line_bg.gutter_color;
         }
       }
     }

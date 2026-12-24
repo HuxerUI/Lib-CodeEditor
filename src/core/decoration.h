@@ -19,6 +19,16 @@ struct CoreTextStyle {
   int32_t font_style{FONT_STYLE_NORMAL};
 };
 
+/// Internal resolved full-row background colors (ARGB text-area + ARGB gutter).
+struct CoreLineBackground {
+  int32_t line_color{0};
+  int32_t gutter_color{0};
+
+  bool isEmpty() const { return line_color == 0 && gutter_color == 0; }
+
+  bool operator==(const CoreLineBackground&) const = default;
+};
+
 class TextStyleRegistry {
  public:
   void registerTextStyle(uint32_t style_id, CoreTextStyle&& style);
@@ -138,6 +148,14 @@ class Decorations {
   const Vector<GutterIcon>& getLineGutterIcons(size_t line) const;
 
   void clearGutterIcons();
+
+  void setLineBackground(size_t line, CoreLineBackground background);
+
+  CoreLineBackground getLineBackground(size_t line) const;
+
+  bool hasLineBackgrounds() const { return !m_line_backgrounds_.empty(); }
+
+  void clearLineBackgrounds();
 
   void setLineCodeLens(size_t line, Vector<CodeLensItem>&& items);
 
@@ -297,6 +315,7 @@ class Decorations {
   SparseLineTree<Vector<InlayHint>> m_inlay_hints_;
   SparseLineTree<Vector<PhantomText>> m_phantom_texts_;
   SparseLineTree<Vector<GutterIcon>> m_gutter_icons_;
+  SparseLineTree<CoreLineBackground> m_line_backgrounds_;
   SparseLineTree<Vector<CodeLensItem>> m_codelens_items_;
   SparseLineTree<Vector<LinkSpan>> m_links_;
   SparseLineTree<Vector<Diagnostic>> m_diagnostics_;

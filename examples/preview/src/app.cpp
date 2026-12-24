@@ -1465,15 +1465,18 @@ View EditorWorkbench(State<DemoSettings> settings, DemoSearch search, State<bool
         .On<ce::EditorEvents::CodeLensClicked>([status = search.status](const ce::CodeLensClickEvent& event) {
           status = event.command_id + " (Ln " + std::to_string(event.line + 1) + ")";
         })
-        .On<ce::EditorEvents::GutterIconClicked>([status = search.status, breakpoints, editor](
-                                                     const ce::GutterIconClickEvent& event) {
+        .On<ce::EditorEvents::GutterClicked>([status = search.status, breakpoints, editor](
+                                                 const ce::GutterClickEvent& event) {
           std::vector<std::size_t> lines = breakpoints;
           const auto found = std::find(lines.begin(), lines.end(), event.line);
           if (found == lines.end()) {
             lines.push_back(event.line);
+            editor.SetLineBackground(
+                event.line, {Color::Rgb(244, 63, 94, 0.14F), Color::Rgb(244, 63, 94, 0.24F)});
             status = "Breakpoint: Ln " + std::to_string(event.line + 1);
           } else {
             lines.erase(found);
+            editor.SetLineBackground(event.line, {});
             status = "Cleared breakpoint: Ln " + std::to_string(event.line + 1);
           }
           breakpoints = std::move(lines);

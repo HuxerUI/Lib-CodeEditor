@@ -74,6 +74,16 @@ struct GutterIconClickEvent {
   Point location_in_editor;
 };
 
+/// @brief Tap in the editor gutter outside the fold arrow lane.
+struct GutterClickEvent {
+  /// Zero-based logical line owning the clicked gutter row.
+  std::size_t line = 0;
+  /// String ID of the clicked gutter icon, or std::nullopt when clicking empty gutter space.
+  std::optional<std::string> icon_id;
+  /// Tap position relative to the editor.
+  Point location_in_editor;
+};
+
 /// @brief Activation of an inline hint.
 struct InlayHintClickEvent {
   /// Logical line carrying the hint.
@@ -183,6 +193,8 @@ struct EditorEvents {
   struct FoldToggled : Event<void(const FoldToggleEvent&)> {};
   /// A gutter icon was activated.
   struct GutterIconClicked : Event<void(const GutterIconClickEvent&)> {};
+  /// The editor gutter (line-number or icon lane outside the fold arrow lane) was tapped.
+  struct GutterClicked : Event<void(const GutterClickEvent&)> {};
   /// An inlay hint was activated.
   struct InlayHintClicked : Event<void(const InlayHintClickEvent&)> {};
   /// A code lens item was activated.

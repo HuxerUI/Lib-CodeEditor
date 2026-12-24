@@ -5,6 +5,8 @@
 
 namespace huxerui::codeeditor::detail {
 
+CoreLineBackground ToCoreLineBackground(const LineBackground& background);
+
 struct DecorationReceiverAccess {
   static DecorationReceiver Create(TaskScope scope, std::function<void(DecorationResult)> accept);
   static void Cancel(const DecorationReceiver& receiver);

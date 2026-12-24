@@ -696,6 +696,14 @@ namespace huxerui::codeeditor {
     setOrEraseLine(m_gutter_icons_, line, std::move(icons));
   }
 
+  void Decorations::setLineBackground(size_t line, CoreLineBackground background) {
+    if (background.isEmpty()) {
+      m_line_backgrounds_.erase(line);
+      return;
+    }
+    m_line_backgrounds_.set(line, background);
+  }
+
   const Vector<StyleSpan>& Decorations::getLineSpans(size_t line, SpanLayer layer) const {
     const size_t idx = static_cast<size_t>(layer);
     if (idx >= kSpanLayerCount) {
@@ -785,6 +793,11 @@ namespace huxerui::codeeditor {
     return getOrEmpty(m_gutter_icons_, line, kEmptyGutterIcons);
   }
 
+  CoreLineBackground Decorations::getLineBackground(size_t line) const {
+    const CoreLineBackground* found = m_line_backgrounds_.find(line);
+    return found != nullptr ? *found : CoreLineBackground{};
+  }
+
   void Decorations::setLineCodeLens(size_t line, Vector<CodeLensItem>&& items) {
     setOrEraseLine(m_codelens_items_, line, std::move(items));
   }
@@ -857,6 +870,7 @@ namespace huxerui::codeeditor {
     m_diagnostics_.erase(line);
     m_document_highlights_.erase(line);
     m_gutter_icons_.erase(line);
+    m_line_backgrounds_.erase(line);
     m_codelens_items_.erase(line);
     m_links_.erase(line);
   }
@@ -887,6 +901,10 @@ namespace huxerui::codeeditor {
     m_gutter_icons_.clear();
   }
 
+  void Decorations::clearLineBackgrounds() {
+    m_line_backgrounds_.clear();
+  }
+
   void Decorations::clearAll() {
     for (size_t i = 0; i < kSpanLayerCount; ++i) {
       m_layer_spans_[i].clear();
@@ -896,6 +914,7 @@ namespace huxerui::codeeditor {
     m_diagnostics_.clear();
     m_document_highlights_.clear();
     m_gutter_icons_.clear();
+    m_line_backgrounds_.clear();
     m_codelens_items_.clear();
     m_links_.clear();
     m_indent_guides_.clear();
@@ -1253,6 +1272,7 @@ namespace huxerui::codeeditor {
     // Line-level sparse trees
     if (p.old_line_count > 0 || p.line_delta != 0) {
       m_gutter_icons_.adjustLinesForEdit(p.old_start_line, p.old_end_line, p.line_delta);
+      m_line_backgrounds_.adjustLinesForEdit(p.old_start_line, p.old_end_line, p.line_delta);
       m_codelens_items_.adjustLinesForEdit(p.old_start_line, p.old_end_line, p.line_delta);
     }
 

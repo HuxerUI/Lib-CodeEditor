@@ -44,6 +44,8 @@ enum class DecorationType {
   SeparatorGuide,
   /// Icons in the gutter.
   GutterIcon,
+  /// Full-row text-area and optional gutter background fills keyed by logical line.
+  LineBackground,
   /// Display-only inline text.
   PhantomText,
   /// Inline commands displayed above document text.
@@ -101,6 +103,8 @@ struct DecorationResult {
   DecorationUpdate<std::vector<FoldRegion>> fold_regions;
   /// Icons keyed by gutter line.
   DecorationUpdate<LineDecorations<GutterIcon>> gutter_icons;
+  /// Full-row background fills keyed by logical line. Transparent colors clear the line.
+  DecorationUpdate<std::map<std::size_t, LineBackground>> line_backgrounds;
   /// Display-only text keyed by logical line.
   DecorationUpdate<LineDecorations<PhantomText>> phantom_texts;
   /// Code lens items keyed by logical line.

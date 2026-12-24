@@ -363,6 +363,15 @@ class EditorController {
   /// @param icons Replacements keyed by logical line. An empty list clears the family on that line.
   bool SetBatchLineGutterIcons(LineDecorations<GutterIcon> icons) const;
 
+  /// @brief Sets or clears full-row background colors on a logical line.
+  /// @param line Zero-based line to update.
+  /// @param background Text-area and optional gutter background colors. Transparent colors clear the line.
+  bool SetLineBackground(std::size_t line, LineBackground background) const;
+
+  /// @brief Sets or clears full-row background colors on the supplied lines.
+  /// @param backgrounds Replacement backgrounds keyed by logical line. Transparent colors clear that line.
+  bool SetBatchLineBackgrounds(std::map<std::size_t, LineBackground> backgrounds) const;
+
   /// @brief Replaces code lens items on a logical line.
   /// @param line Zero-based line to update.
   /// @param items Replacement decorations. An empty list clears this family on the line.
@@ -433,6 +442,9 @@ class EditorController {
 
   /// @brief Removes the document's gutter icons.
   bool ClearGutterIcons() const;
+
+  /// @brief Removes the document's explicit line background colors.
+  bool ClearLineBackgrounds() const;
 
   /// @brief Removes the document's code lens items.
   bool ClearCodeLens() const;

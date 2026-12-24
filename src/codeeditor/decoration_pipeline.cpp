@@ -43,7 +43,36 @@ bool DecorationReceiver::IsCancelled() const noexcept {
 }
 
 namespace detail {
+
 namespace {
+
+int32_t ToOptionalArgb(const Color& color) {
+  if (color.alpha <= 0.0F) return 0;
+  const auto channel = [](float value) -> uint32_t {
+    const int scaled = static_cast<int>(value * 255.0F + 0.5F);
+    return static_cast<uint32_t>(scaled < 0 ? 0 : (scaled > 255 ? 255 : scaled));
+  };
+  const uint32_t a = channel(color.alpha);
+  if (a == 0) return 0;
+  return static_cast<int32_t>((a << 24) | (channel(color.red) << 16) | (channel(color.green) << 8) | channel(color.blue));
+}
+
+Color FromOptionalArgb(int32_t argb) {
+  if (argb == 0) return Color::Transparent();
+  const uint32_t u = static_cast<uint32_t>(argb);
+  const int a = static_cast<int>((u >> 24) & 0xFFU);
+  const int r = static_cast<int>((u >> 16) & 0xFFU);
+  const int g = static_cast<int>((u >> 8) & 0xFFU);
+  const int b = static_cast<int>(u & 0xFFU);
+  return Color::Rgb(r, g, b, static_cast<float>(a) / 255.0F);
+}
+
+LineBackground MergeLineBackground(const LineBackground& base, const LineBackground& overlay) {
+  LineBackground out = base;
+  if (ToOptionalArgb(overlay.line_color) != 0) out.line_color = overlay.line_color;
+  if (ToOptionalArgb(overlay.gutter_color) != 0) out.gutter_color = overlay.gutter_color;
+  return out;
+}
 
 template <class T>
 void Append(std::vector<T>& target, const std::vector<T>& values) {
@@ -53,6 +82,15 @@ void Append(std::vector<T>& target, const std::vector<T>& values) {
 template <class T>
 void Append(LineDecorations<T>& target, const LineDecorations<T>& values) {
   for (const auto& [line, items] : values) Append(target[line], items);
+}
+
+void Append(std::map<std::size_t, LineBackground>& target, const std::map<std::size_t, LineBackground>& values) {
+  for (const auto& [line, background] : values) {
+    auto [it, inserted] = target.emplace(line, background);
+    if (!inserted) {
+      it->second = MergeLineBackground(it->second, background);
+    }
+  }
 }
 
 bool InRange(IntRange range, std::size_t line) {
@@ -152,7 +190,50 @@ void ApplyArray(const std::vector<DecorationResult>& results, DecorationUpdate<s
   write(std::move(values));
 }
 
+template <class Read, class Clear, class Write>
+void ApplyLineBackgrounds(const std::vector<DecorationResult>& results, DecorationResult& base,
+                          DecorationResult& published, std::size_t count, IntRange visible,
+                          Read read, Clear clear, Write write) {
+  auto update = Merge(results, &DecorationResult::line_backgrounds);
+  auto& previous = published.line_backgrounds;
+  auto& baseline = base.line_backgrounds.values;
+  auto& values = update.values;
+  std::erase_if(values, [count](const auto& entry) { return entry.first >= count; });
+
+  if (update.mode == ApplyMode::ReplaceAll) {
+    if (previous.mode != ApplyMode::ReplaceAll) {
+      clear();
+    } else {
+      for (const auto& [line, background] : previous.values) values.try_emplace(line);
+    }
+  }
+
+  if (update.mode == ApplyMode::ReplaceRange && !visible.isEmpty()) {
+    for (std::size_t line = static_cast<std::size_t>(visible.start);
+         line < count && InRange(visible, line); ++line) {
+      values.try_emplace(line);
+    }
+  }
+
+  Vector<std::pair<size_t, CoreLineBackground>> entries;
+  entries.reserve(values.size());
+  for (const auto& [line, background] : values) {
+    if (update.mode == ApplyMode::Merge || (update.mode == ApplyMode::ReplaceRange && !InRange(visible, line))) {
+      const auto original = baseline.try_emplace(line, read(line)).first;
+      entries.emplace_back(line, ToCoreLineBackground(MergeLineBackground(original->second, background)));
+    } else {
+      entries.emplace_back(line, ToCoreLineBackground(background));
+    }
+  }
+  if (!entries.empty()) write(std::move(entries));
+  previous = std::move(update);
+}
+
 }  // namespace
+
+CoreLineBackground ToCoreLineBackground(const LineBackground& background) {
+  return {ToOptionalArgb(background.line_color), ToOptionalArgb(background.gutter_color)};
+}
 
 DecorationBatch::DecorationBatch(IntRange visible, std::vector<std::set<DecorationType>> capabilities)
     : visible_(visible), capabilities_(std::move(capabilities)), results_(capabilities_.size()) {}
@@ -171,6 +252,7 @@ void DecorationBatch::Accept(std::size_t provider, DecorationResult result) {
   apply(DecorationType::Diagnostic, &DecorationResult::diagnostics, line);
   apply(DecorationType::DocumentHighlight, &DecorationResult::document_highlights, line);
   apply(DecorationType::GutterIcon, &DecorationResult::gutter_icons, line);
+  apply(DecorationType::LineBackground, &DecorationResult::line_backgrounds, line);
   apply(DecorationType::PhantomText, &DecorationResult::phantom_texts, line);
   apply(DecorationType::CodeLens, &DecorationResult::code_lens_items, line);
   apply(DecorationType::Link, &DecorationResult::links, line);
@@ -227,6 +309,16 @@ void DecorationBatch::Apply(EditorCore& core, const CoreDocument& document, cons
                  [&](std::size_t line) -> const auto& { return decorations.getLineGutterIcons(line); },
                  [&] { dispatch(core.clearGutterIcons()); },
                  [&](auto entries) { dispatch(core.setBatchLineGutterIcons(std::move(entries))); });
+      break;
+    case DecorationType::LineBackground:
+      ApplyLineBackgrounds(
+          results_, base_, published_, count, visible_,
+          [&](std::size_t line) {
+            const CoreLineBackground bg = decorations.getLineBackground(line);
+            return LineBackground{FromOptionalArgb(bg.line_color), FromOptionalArgb(bg.gutter_color)};
+          },
+          [&] { dispatch(core.clearLineBackgrounds()); },
+          [&](auto entries) { dispatch(core.setBatchLineBackgrounds(std::move(entries))); });
       break;
     case DecorationType::PhantomText:
       ApplyLines(results_, &DecorationResult::phantom_texts, base_, published_, count, visible_,
@@ -289,6 +381,7 @@ void DecorationBatch::Clear(DecorationType type, EditorCore& core, const Dispatc
   case DecorationType::Diagnostic: dispatch(core.clearDiagnostics()); break;
   case DecorationType::DocumentHighlight: dispatch(core.clearDocumentHighlights()); break;
   case DecorationType::GutterIcon: dispatch(core.clearGutterIcons()); break;
+  case DecorationType::LineBackground: dispatch(core.clearLineBackgrounds()); break;
   case DecorationType::PhantomText: dispatch(core.clearPhantomTexts()); break;
   case DecorationType::CodeLens: dispatch(core.clearCodeLens()); break;
   case DecorationType::Link: dispatch(core.clearLinks()); break;

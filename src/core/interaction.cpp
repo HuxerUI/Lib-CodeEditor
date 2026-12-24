@@ -288,13 +288,29 @@ namespace huxerui::codeeditor {
         interaction_result.intent.toggle_fold = true;
         interaction_result.intent.fold_line = result.hit_target.line;
         interaction_result.intent.place_cursor = false;
-      } else if (result.hit_target.type == HitTargetType::CODELENS) {
+      } else if (result.hit_target.type == HitTargetType::CODELENS
+                 || result.hit_target.type == HitTargetType::GUTTER_ICON
+                 || result.hit_target.type == HitTargetType::GUTTER) {
         interaction_result.intent.place_cursor = false;
       }
       break;
-    case GestureType::DOUBLE_TAP:
-      interaction_result.intent.select_word = true;
+    case GestureType::DOUBLE_TAP: {
+      const HitTarget target = m_context_.text_layout->hitTestDecoration(result.tap_point);
+      if (target.type == HitTargetType::FOLD_GUTTER || target.type == HitTargetType::GUTTER_ICON ||
+          target.type == HitTargetType::GUTTER) {
+        // Rapid consecutive taps in the gutter (e.g. toggling a breakpoint or fold) are discrete taps, not word selection.
+        result.type = GestureType::TAP;
+        result.hit_target = target;
+        if (target.type == HitTargetType::FOLD_GUTTER) {
+          interaction_result.intent.toggle_fold = true;
+          interaction_result.intent.fold_line = target.line;
+        }
+        interaction_result.intent.place_cursor = false;
+      } else {
+        interaction_result.intent.select_word = true;
+      }
       break;
+    }
     case GestureType::LONG_PRESS:
       result.hit_target = m_context_.text_layout->hitTestDecoration(result.tap_point);
       interaction_result.intent.place_cursor = shouldPlaceCursorOnLongPress(result.tap_point);

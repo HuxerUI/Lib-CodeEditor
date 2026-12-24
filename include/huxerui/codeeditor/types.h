@@ -608,6 +608,7 @@ enum class HitTargetType : std::uint8_t {
   FOLD_PLACEHOLDER = 8,
   DIFF_COLLAPSED_REGION = 9,
   DIFF_REMOVED_LINE = 10,
+  GUTTER = 11,
 };
 
 /// @brief Kind and document position of the editor element under an input point.

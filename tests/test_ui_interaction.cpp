@@ -1156,3 +1156,124 @@ TEST_CASE("UI mobile touch double-tap at bottom of wrapped ultra-long line selec
   REQUIRE(editor.GetScrollMetrics()->scroll_y == Catch::Approx(bottom_y));
   REQUIRE(elapsed_ms < 250.0);
 }
+
+TEST_CASE("UI GutterClicked and LineBackground support DAP breakpoint toggle and execution line highlight",
+          "[ui][decorations][gutter][line_background]") {
+  class LineBgProvider final : public ce::DecorationProvider {
+   public:
+    explicit LineBgProvider(std::map<std::size_t, ce::LineBackground> entries_arg, ce::ApplyMode mode_arg)
+        : entries(std::move(entries_arg)), mode(mode_arg) {}
+
+    std::set<ce::DecorationType> GetCapabilities() const override {
+      return {ce::DecorationType::LineBackground};
+    }
+
+    Task<void> ProvideDecorations(ce::DecorationContext, ce::DecorationReceiver receiver) override {
+      ++calls;
+      ce::DecorationResult res;
+      res.line_backgrounds.mode = mode;
+      res.line_backgrounds.values = entries;
+      receiver.Accept(std::move(res));
+      co_return;
+    }
+
+    std::map<std::size_t, ce::LineBackground> entries;
+    ce::ApplyMode mode = ce::ApplyMode::ReplaceAll;
+    int calls = 0;
+  };
+
+  const ce::EditorController editor;
+  auto provider = std::make_shared<LineBgProvider>(
+      std::map<std::size_t, ce::LineBackground>{
+          {1, {Color::Argb32(0x40F5C542U), Color::Argb32(0x55F5C542U)}},
+      },
+      ce::ApplyMode::ReplaceAll);
+
+  std::vector<ce::GutterClickEvent> gutter_clicks;
+  std::vector<ce::GutterIconClickEvent> icon_clicks;
+  std::vector<ce::FoldToggleEvent> fold_toggles;
+
+  const UiTestApp app([&] {
+    return ce::CodeEditor(editor, {
+        .document = "fn debug_target() {\n  int x = 1;\n  int y = x + 2;\n  return y;\n}\n",
+        .settings = {.fold_arrow_mode = ce::FoldArrowMode::ALWAYS, .max_gutter_icons = 1},
+        .decoration_providers = {provider},
+    })
+        .On<ce::EditorEvents::GutterClicked>([&](const ce::GutterClickEvent& ev) { gutter_clicks.push_back(ev); })
+        .On<ce::EditorEvents::GutterIconClicked>([&](const ce::GutterIconClickEvent& ev) { icon_clicks.push_back(ev); })
+        .On<ce::EditorEvents::FoldToggled>([&](const ce::FoldToggleEvent& ev) { fold_toggles.push_back(ev); });
+  });
+
+  UiTest ui(app.app, {.viewport = {520, 300}});
+  ui.UpdateWindowLifecycleState(WindowLifecycleState::Active);
+  ui.PumpUntil([&] { return provider->calls >= 1; });
+
+  REQUIRE(editor.SetFoldRegions({{0, 4}}));
+  REQUIRE(editor.SetCursorPosition({2, 4}));
+  ui.Pump();
+
+  const auto line1_rect = editor.GetPositionRect({1, 0});
+  REQUIRE(line1_rect);
+  const float line1_mid_y = line1_rect->y + line1_rect->height * 0.5F;
+
+  // 1) Click empty gutter on line 1 (line-number area) -> fires GutterClicked(line=1, icon_id=nullopt) without moving caret.
+  ui.TapAt({6.0F, line1_mid_y}, {.device_kind = PointerDeviceKind::Mouse});
+  ui.Pump();
+  REQUIRE(gutter_clicks.size() == 1);
+  CHECK(gutter_clicks.back().line == 1);
+  CHECK_FALSE(gutter_clicks.back().icon_id.has_value());
+  CHECK(icon_clicks.empty());
+  CHECK(editor.GetCursorPosition() == ce::TextPosition{2, 4});
+
+  // 2) Add breakpoint icon on line 1, then tap the icon -> emits BOTH GutterIconClicked and GutterClicked(icon_id).
+  REQUIRE(editor.SetLineGutterIcons(1, {{"breakpoint"}}));
+  ui.Pump();
+  gutter_clicks.clear();
+  icon_clicks.clear();
+  for (float x = 8.0F; x < line1_rect->x; x += 4.0F) {
+    ui.TapAt({x, line1_mid_y}, {.device_kind = PointerDeviceKind::Mouse});
+    ui.Pump();
+    if (!icon_clicks.empty()) break;
+  }
+  REQUIRE(icon_clicks.size() == 1);
+  CHECK(icon_clicks.back().line == 1);
+  CHECK(icon_clicks.back().icon_id == "breakpoint");
+  REQUIRE_FALSE(gutter_clicks.empty());
+  CHECK(gutter_clicks.back().line == 1);
+  CHECK(gutter_clicks.back().icon_id == std::optional<std::string>("breakpoint"));
+  CHECK(editor.GetCursorPosition() == ce::TextPosition{2, 4});
+
+  // 3) Click fold arrow on line 0 -> emits FoldToggled without firing GutterClicked.
+  const auto line0_rect = editor.GetPositionRect({0, 0});
+  REQUIRE(line0_rect);
+  const float line0_mid_y = line0_rect->y + line0_rect->height * 0.5F;
+  gutter_clicks.clear();
+  fold_toggles.clear();
+  for (float x = line0_rect->x - 4.0F; x > 0.0F; x -= 4.0F) {
+    ui.TapAt({x, line0_mid_y}, {.device_kind = PointerDeviceKind::Mouse});
+    ui.Pump();
+    if (!fold_toggles.empty()) break;
+  }
+  REQUIRE(fold_toggles.size() == 1);
+  CHECK(fold_toggles.back().line == 0);
+  CHECK(fold_toggles.back().is_gutter);
+  CHECK(gutter_clicks.empty());
+  REQUIRE(editor.UnfoldAt(0));
+  ui.Pump();
+
+  // 4) Click below the last line in the gutter -> must NOT fire GutterClicked.
+  gutter_clicks.clear();
+  ui.TapAt({6.0F, 280.0F}, {.device_kind = PointerDeviceKind::Mouse});
+  ui.Pump();
+  CHECK(gutter_clicks.empty());
+
+  // 5) Imperative SetLineBackground / SetBatchLineBackgrounds / ClearLineBackgrounds render cleanly.
+  REQUIRE(editor.SetLineBackground(2, {Color::Argb32(0x45FFD54FU), Color::Argb32(0x60FFD54FU)}));
+  REQUIRE(editor.SetBatchLineBackgrounds({
+      {0, {Color::Argb32(0x2238BDF8U), Color::Transparent()}},
+      {3, {Color::Argb32(0x22F87171U), Color::Argb32(0x33F87171U)}},
+  }));
+  ui.Pump();
+  REQUIRE(editor.ClearLineBackgrounds());
+  ui.Pump();
+}

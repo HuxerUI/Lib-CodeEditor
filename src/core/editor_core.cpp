@@ -1907,6 +1907,29 @@ namespace huxerui::codeeditor {
     return finishAction(before, EditorActionSource::DECORATION, true, {}, true, true);
   }
 
+  EditorActionResult EditorCore::setLineBackground(size_t line, CoreLineBackground background) {
+    const ActionSnapshot before = captureActionSnapshot();
+    auto& decorations = m_document_->getDecorations();
+    if (decorations.getLineBackground(line) == background) {
+      return finishAction(before, EditorActionSource::DECORATION, true);
+    }
+    decorations.setLineBackground(line, background);
+    return finishAction(before, EditorActionSource::DECORATION, true, {}, true, true);
+  }
+
+  EditorActionResult EditorCore::setBatchLineBackgrounds(Vector<std::pair<size_t, CoreLineBackground>>&& entries) {
+    const ActionSnapshot before = captureActionSnapshot();
+    if (entries.empty()) return finishAction(before, EditorActionSource::DECORATION, true);
+    auto& decorations = m_document_->getDecorations();
+    bool changed = false;
+    for (const auto& [line, background] : entries) {
+      if (decorations.getLineBackground(line) == background) continue;
+      decorations.setLineBackground(line, background);
+      changed = true;
+    }
+    return finishAction(before, EditorActionSource::DECORATION, true, {}, changed, changed);
+  }
+
   EditorActionResult EditorCore::setMaxGutterIcons(uint32_t count) {
     const ActionSnapshot before = captureActionSnapshot();
     if (m_text_layout_->getLayoutMetrics().max_gutter_icons == count)
@@ -2168,6 +2191,16 @@ namespace huxerui::codeeditor {
   EditorActionResult EditorCore::clearGutterIcons() {
     const ActionSnapshot before = captureActionSnapshot();
     m_document_->getDecorations().clearGutterIcons();
+    return finishAction(before, EditorActionSource::DECORATION, true, {}, true, true);
+  }
+
+  EditorActionResult EditorCore::clearLineBackgrounds() {
+    const ActionSnapshot before = captureActionSnapshot();
+    auto& decorations = m_document_->getDecorations();
+    if (!decorations.hasLineBackgrounds()) {
+      return finishAction(before, EditorActionSource::DECORATION, true);
+    }
+    decorations.clearLineBackgrounds();
     return finishAction(before, EditorActionSource::DECORATION, true, {}, true, true);
   }
 

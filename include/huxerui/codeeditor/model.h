@@ -18,6 +18,7 @@
 #include <vector>
 
 #include <huxerui/codeeditor/types.h>
+#include <huxerui/color.h>
 #include <huxerui/file.h>
 #include <huxerui/geometry.h>
 #include <huxerui/resource.h>
@@ -32,6 +33,19 @@ class DocumentSnapshot;
 /// @tparam T Decoration type stored on each line.
 template <class T>
 using LineDecorations = std::map<std::size_t, std::vector<T>>;
+
+/// @brief Full-row background colors applied to one logical line.
+///
+/// Transparent channels leave the corresponding region (text area or gutter)
+/// unchanged so underlying diff or theme backgrounds remain visible.
+struct LineBackground {
+  /// Background fill across the text area for every visual row of the logical line.
+  Color line_color = Color::Transparent();
+  /// Optional background fill across the gutter for every visual row of the logical line.
+  Color gutter_color = Color::Transparent();
+
+  bool operator==(const LineBackground&) const = default;
+};
 
 /// Application-defined data copied into decoration, completion, and newline requests.
 using EditorMetadata = std::any;
