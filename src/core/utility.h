@@ -33,14 +33,17 @@ class StrUtil {
   static void convertUTF8ToUTF16(std::string_view utf8_str, U16String& result);
   static void convertUTF8ToUTF16(const U8String& utf8_str, U16Char** result);
 
-  static void convertUTF16ToUTF8(const U16String& utf16_str, U8String& result);
-  static void convertUTF16ToUTF8(const U16Char* data, size_t length, U8String& result);
+  static void convertUTF16ToUTF8(const U16String& utf16_str, U8String& result, bool replace_nul = false);
+  static void convertUTF16ToUTF8(const U16Char* data, size_t length, U8String& result, bool replace_nul = false);
   static U8String toUTF8(const U16String& utf16_str);
   static U8String toUTF8(const U16Char* data, size_t length);
 
   static U16Char* allocU16Chars(const U16String& utf16_str);
 
   /// Lightweight UTF-8 decoding/encoding helpers (zero external dependency).
+  static bool isValidUTF8(std::string_view text, bool allow_nul = true);
+  static bool sanitizeUTF8InPlace(U8String& text, bool replace_nul = false);
+  static U8String sanitizeUTF8(std::string_view text, bool replace_nul = false);
   static uint32_t utf8Next(const char*& it, const char* end);
   static uint32_t utf8Next(U8String::const_iterator& it, U8String::const_iterator end);
   static uint32_t utf8PeekNext(U8String::const_iterator it, U8String::const_iterator end);

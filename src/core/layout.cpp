@@ -509,9 +509,10 @@ namespace huxerui::codeeditor {
       }
       const size_t seg_start = range_first * chunk_cols;
       const size_t seg_end = std::min(total_cols, (range_last + 1) * chunk_cols);
-      const U16String seg_text = m_document_->getLineSliceU16(index, seg_start, seg_end - seg_start);
+      const size_t fetch_end = std::min(total_cols, seg_end + 1);
+      const U16String seg_text = m_document_->getLineSliceU16(index, seg_start, fetch_end - seg_start);
       const LineLayoutDecorations range_deco = m_document_->getDecorations().getLineLayoutDecorationsInRange(
-          index, seg_start, seg_end, seg_end == total_cols);
+          index, seg_start, fetch_end, fetch_end == total_cols);
 
       const bool spans_fast = is_range_sorted_non_overlapping(range_deco.spans);
       const bool links_fast = is_range_sorted_non_overlapping(range_deco.links);
@@ -524,8 +525,24 @@ namespace huxerui::codeeditor {
       size_t phantom_cursor = 0;
 
       for (size_t chunk_idx = range_first; chunk_idx <= range_last; ++chunk_idx) {
-        const size_t c_start = chunk_idx * chunk_cols;
-        const size_t c_end = std::min(total_cols, c_start + chunk_cols);
+        size_t c_start = chunk_idx * chunk_cols;
+        size_t c_end = std::min(total_cols, c_start + chunk_cols);
+        // Keep supplementary-plane surrogate pairs intact across virtual soft-wrap chunk boundaries:
+        // a pair straddling a boundary stays wholly in the preceding chunk and is skipped by the next.
+        if (c_start > 0 && c_start < c_end) {
+          const size_t start_off = c_start - seg_start;
+          if (start_off < seg_text.size() && UnicodeUtil::isTrailSurrogate(seg_text[start_off])) {
+            ++c_start;
+          }
+        }
+        if (c_end < total_cols && c_end > c_start) {
+          const size_t last_off = c_end - 1 - seg_start;
+          const size_t next_off = c_end - seg_start;
+          if (next_off < seg_text.size() && UnicodeUtil::isLeadSurrogate(seg_text[last_off]) &&
+              UnicodeUtil::isTrailSurrogate(seg_text[next_off])) {
+            ++c_end;
+          }
+        }
         const bool include_chunk_end = (c_end == total_cols);
         const size_t rel_off = c_start - seg_start;
         const size_t rel_len = (rel_off < seg_text.size()) ? std::min(c_end - c_start, seg_text.size() - rel_off) : 0;
@@ -886,7 +903,7 @@ namespace huxerui::codeeditor {
       finalizeVisualLineRuns(visual_line, input);
       for (VisualRun& run : visual_line.runs) {
         if (!run.text.empty()) {
-          StrUtil::convertUTF16ToUTF8(run.text, run.utf8_text);
+          StrUtil::convertUTF16ToUTF8(run.text, run.utf8_text, true);
         } else {
           run.utf8_text.clear();
         }
@@ -1996,7 +2013,7 @@ namespace huxerui::codeeditor {
       m_prev_text_widths_ = std::move(m_text_widths_);
       m_text_widths_.clear();
     }
-    StrUtil::convertUTF16ToUTF8(text, m_measure_utf8_buf_);
+    StrUtil::convertUTF16ToUTF8(text, m_measure_utf8_buf_, true);
     const float width = m_measurer_->measureWidth(m_measure_utf8_buf_, font_style);
     m_text_widths_.emplace(std::move(key), width);
     return width;

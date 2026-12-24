@@ -115,6 +115,20 @@ TextStyle MakeTextStyle(int32_t font_style, int32_t argb_color, Font font) {
 
 namespace detail {
 
+// Sanitizes external single-line strings (inlay hints, completions, inline suggestions) for HuxerUI runs:
+// strips line breaks and replaces ill-formed UTF-8 or NUL bytes with U+FFFD, allocating only when needed.
+std::string_view SanitizeSingleLineUtf8(std::string_view text, std::string& scratch) {
+  const std::size_t line_break = text.find_first_of("\r\n");
+  if (line_break != std::string_view::npos) {
+    text = text.substr(0, line_break);
+  }
+  if (StrUtil::isValidUTF8(text, false)) {
+    return text;
+  }
+  scratch = StrUtil::sanitizeUTF8(text, true);
+  return scratch;
+}
+
 class HuxeruiTextMeasurer final : public CoreTextMeasurer {
 public:
   explicit HuxeruiTextMeasurer(huxerui::TextMeasurer& measurer, float font_size, FontFamily font_family)
@@ -144,8 +158,10 @@ public:
     if (!measurer_) {
       return 0.0F;
     }
+    std::string scratch;
+    const std::string_view safe = SanitizeSingleLineUtf8(utf8_text, scratch);
     return measurer_
-        ->MeasureRun(utf8_text, huxerui::TextStyle{InlayHintFont(), huxerui::Color::Black(), huxerui::TextDecoration::None})
+        ->MeasureRun(safe, huxerui::TextStyle{InlayHintFont(), huxerui::Color::Black(), huxerui::TextDecoration::None})
         .advance;
   }
 
@@ -345,7 +361,8 @@ struct CompletionText {
 };
 
 CompletionText FitCompletionText(TextMeasurer& measurer, std::string_view text, const TextStyle& style, float limit) {
-  text = text.substr(0, text.find_first_of("\r\n"));
+  std::string scratch;
+  text = detail::SanitizeSingleLineUtf8(text, scratch);
   if (text.empty() || limit <= 0.0F) return {};
   const auto measure = [&](std::string_view value) { return std::ceil(measurer.MeasureRun(value, style).advance); };
   const float width = measure(text);
@@ -574,7 +591,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
   void SyncOptions(const EditorOptions& options, const EditorOptions* previous) {
     if (previous) {
       if (options.settings != previous->settings) ApplySettings(options.settings);
-      if (options.theme != previous->theme) ApplyTheme(*options.theme);
+      if (options.theme != previous->theme && *options.theme != theme_) ApplyTheme(*options.theme);
       if (options.key_map != previous->key_map) {
         SetKeyMap(options.key_map ? *options.key_map : EditorKeyMap::DefaultKeyMap());
       }
@@ -617,7 +634,10 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
       for (const auto& provider : options.newline_action_providers) AddProvider(newline_providers_, provider);
     }
     if (previous && options.document != previous->document) {
-      LoadDocument(ResolveDocument(options));
+      const Document resolved = ResolveDocument(options);
+      if (detail::DocumentAccess::Core(resolved) != document_) {
+        LoadDocument(resolved);
+      }
     }
   }
 
@@ -677,6 +697,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
         return cached_semantics_text_;
       }
       cached_semantics_text_ = document_->getU8Text();
+      StrUtil::sanitizeUTF8InPlace(cached_semantics_text_, true);
       cached_semantics_doc_gen_ = document_generation_;
       cached_semantics_edit_gen_ = edit_generation_;
       cached_semantics_full_ = true;
@@ -721,7 +742,8 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
         if (out.size() + 1 > kSemanticsWindowMaxBytes) break;
         out.push_back('\n');
       }
-      const std::string slice = document_->getLineSliceU8(line, 0, kSemanticsMaxLineColumns);
+      std::string slice = document_->getLineSliceU8(line, 0, kSemanticsMaxLineColumns);
+      StrUtil::sanitizeUTF8InPlace(slice, true);
       const std::size_t rem = kSemanticsWindowMaxBytes - out.size();
       if (slice.size() <= rem) {
         out.append(slice);
@@ -1119,17 +1141,6 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
 
   Vector<U8String> ExtractLines() const {
     return document_ ? extractDocumentLinesUtf8(*document_) : Vector<U8String>{};
-  }
-
-  HashMap<size_t, Vector<StyleSpan>> ExtractSyntaxSpans() const {
-    HashMap<size_t, Vector<StyleSpan>> out;
-    if (!document_) return out;
-    document_->getDecorations().forEachLayerSpan(SpanLayer::SYNTAX, [&](size_t line, const Vector<StyleSpan>& spans) {
-      if (!spans.empty()) {
-        out.emplace(line, spans);
-      }
-    });
-    return out;
   }
 
   bool Dispatch(const EditorActionResult& result) {
@@ -1594,7 +1605,10 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
   bool IsInlineSuggestionShowing() const { return inline_suggestion_.has_value(); }
 
   bool Copy() {
-    return clipboard_ && core_->hasSelection() && clipboard_->WriteText(core_->getSelectedText());
+    if (!clipboard_ || !core_->hasSelection()) return false;
+    std::string selected = core_->getSelectedText();
+    StrUtil::sanitizeUTF8InPlace(selected, true);
+    return clipboard_->WriteText(selected);
   }
 
   bool Cut() {
@@ -2130,8 +2144,13 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
       const auto count = end == std::string::npos ? text.size() - start : end - start;
       const float x = start == 0 ? rect.x : cached_model_.split_x + settings_.content_start_padding;
       if (count > 0 && y + rect.height > 0.0F) {
-        paint.DrawTextRun({x, y, std::max(0.0F, viewport_.width - x), rect.height},
-                          {x, y + font_metrics_.ascent}, text.substr(start, count), style);
+        std::string scratch;
+        const std::string_view safe =
+            detail::SanitizeSingleLineUtf8(std::string_view(text).substr(start, count), scratch);
+        if (!safe.empty()) {
+          paint.DrawTextRun({x, y, std::max(0.0F, viewport_.width - x), rect.height},
+                            {x, y + font_metrics_.ascent}, std::string(safe), style);
+        }
       }
       if (end == std::string::npos) break;
       start = end + (text[end] == '\r' && end + 1 < text.size() && text[end + 1] == '\n' ? 2 : 1);
@@ -2640,9 +2659,10 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
       return;
     }
 
-    // HuxerUI text runs must not contain line breaks; strip any that slip
-    // through (for example multi-line snippet expansion) defensively.
+    // VisualRun::utf8_text is already valid, NUL-free UTF-8 produced by TextLayout::finalizeVisualRuns();
+    // only strip any line breaks that could slip through (e.g. multi-line snippet or phantom text).
     const size_t line_break = run.utf8_text.find_first_of("\r\n");
+    if (line_break == 0) return;
     const std::string text_owned = line_break != std::string::npos ? run.utf8_text.substr(0, line_break) : std::string{};
     const std::string& text = line_break != std::string::npos ? text_owned : run.utf8_text;
 
@@ -2681,8 +2701,12 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     } else if (!run.utf8_text.empty()) {
       const float text_x = background.x + run.padding;
       const TextStyle style{text_measurer_->InlayHintFont(), theme_.inlay_hint_text_color, TextDecoration::None};
+      const size_t line_break = run.utf8_text.find_first_of("\r\n");
+      if (line_break == 0) return;
+      const std::string text_owned =
+          line_break != std::string::npos ? run.utf8_text.substr(0, line_break) : std::string{};
       paint.DrawTextRun(Rect{text_x, top, background.width - run.padding * 2.0F, height},
-                        Point{text_x, run.y}, run.utf8_text, style);
+                        Point{text_x, run.y}, line_break != std::string::npos ? text_owned : run.utf8_text, style);
     }
   }
 
@@ -3319,10 +3343,16 @@ Vector<U8String> EditorDiffBridge::ExtractLines(const EditorController& controll
   });
 }
 
-HashMap<size_t, Vector<StyleSpan>> EditorDiffBridge::ExtractSyntaxSpans(const EditorController& controller) {
-  return EditorControllerAccess::State(controller)->Invoke([](EditorSession& editor) {
-    return editor.ExtractSyntaxSpans();
+HashMap<size_t, Vector<StyleSpan>> EditorDiffBridge::ExtractSyntaxSpans(const Document& document) {
+  HashMap<size_t, Vector<StyleSpan>> out;
+  const auto& core = DocumentAccess::Core(document);
+  if (!core) return out;
+  core->getDecorations().forEachLayerSpan(SpanLayer::SYNTAX, [&](size_t line, const Vector<StyleSpan>& spans) {
+    if (!spans.empty()) {
+      out.emplace(line, spans);
+    }
   });
+  return out;
 }
 
 }  // namespace detail

@@ -1,5 +1,7 @@
 #include "text_input_bridge.h"
 
+#include "core/utility.h"
+
 #include <algorithm>
 #include <utility>
 
@@ -279,6 +281,7 @@ TextInputContext TextInputBridge::QueryTextInputContext(
     }
   }
   auto context = core_->getImeContext(core_session_id_, ImeTextSource::EDITING, query_start, query_length);
+  StrUtil::sanitizeUTF8InPlace(context.text, true);
   return {ResultCode(context.result_code), session, context.slice_start_utf16, context.total_length_utf16,
           std::move(context.text), state.selection, state.composition};
 }

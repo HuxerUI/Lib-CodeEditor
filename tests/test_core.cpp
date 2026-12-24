@@ -2115,3 +2115,56 @@ TEST_CASE("Core O(1) grapheme boundary lookup matches reference and ultra-long w
     REQUIRE(dt_ms < 100.0);
   }
 }
+
+TEST_CASE("StrUtil sanitizes ill-formed UTF-8, embedded NULs, and lone UTF-16 surrogates", "[core][unicode]") {
+  const std::string raw = std::string("ok") + std::string("\0", 1) + "\xFF\xFE\x80\xC0\xAF\xED\xA0\x80" +
+                          "\xE4\xB8" + "\xF0\x9F\x99\x82" + "end";
+  REQUIRE_FALSE(ce::StrUtil::isValidUTF8(raw, true));
+  REQUIRE_FALSE(ce::StrUtil::isValidUTF8(raw, false));
+
+  const std::string sanitized_keep_nul = ce::StrUtil::sanitizeUTF8(raw, false);
+  REQUIRE(ce::StrUtil::isValidUTF8(sanitized_keep_nul, true));
+  REQUIRE_FALSE(ce::StrUtil::isValidUTF8(sanitized_keep_nul, false));
+  REQUIRE(ce::StrUtil::utf16Length(sanitized_keep_nul) == ce::StrUtil::utf16Length(raw));
+
+  const std::string sanitized_no_nul = ce::StrUtil::sanitizeUTF8(raw, true);
+  REQUIRE(ce::StrUtil::isValidUTF8(sanitized_no_nul, false));
+  REQUIRE(sanitized_no_nul.find('\0') == std::string::npos);
+  REQUIRE(sanitized_no_nul.find("\xF0\x9F\x99\x82") != std::string::npos);
+  REQUIRE(ce::StrUtil::utf16Length(sanitized_no_nul) == ce::StrUtil::utf16Length(raw));
+
+  std::string in_place_valid = "hello \xF0\x9F\x99\x82";
+  REQUIRE_FALSE(ce::StrUtil::sanitizeUTF8InPlace(in_place_valid, true));
+  std::string in_place_raw = raw;
+  REQUIRE(ce::StrUtil::sanitizeUTF8InPlace(in_place_raw, true));
+  REQUIRE(in_place_raw == sanitized_no_nul);
+
+  // Lone high/low surrogates and reversed pairs must never encode to CESU-8 surrogates.
+  const ce::U16String lone_surrogates = {u'A', 0xD83D, u'B', 0xDE42, 0xDE42, 0xD83D, 0xD83D, 0xDE42, 0xD83D};
+  const std::string converted = ce::StrUtil::toUTF8(lone_surrogates);
+  REQUIRE(ce::StrUtil::isValidUTF8(converted, false));
+  REQUIRE(converted.find("\xF0\x9F\x99\x82") != std::string::npos);
+
+  // Virtual soft-wrap chunking across supplementary-plane emoji must never split a surrogate pair.
+  std::string long_emoji_line(5000, 'a');
+  for (int i = 0; i < 400; ++i) {
+    long_emoji_line += "x\xF0\x9F\x99\x82";
+  }
+  auto measurer = std::make_shared<FixedWidthMeasurer>();
+  ce::EditorCore editor(measurer, ce::CoreOptions{});
+  editor.setViewport({240.0F, 320.0F});
+  editor.loadDocument(std::make_shared<ce::CoreDocument>(long_emoji_line));
+  editor.setWrapMode(ce::WrapMode::CHAR_BREAK);
+  ce::EditorRenderModel model;
+  editor.buildRenderModel(model);
+  const double max_y = editor.getScrollMetrics().max_scroll_y;
+  for (int step = 0; step <= 6; ++step) {
+    editor.setScroll(0.0, max_y * static_cast<double>(step) / 6.0);
+    editor.buildRenderModel(model);
+    for (const auto& line : model.lines) {
+      for (const auto& run : line.runs) {
+        REQUIRE(ce::StrUtil::isValidUTF8(run.utf8_text, false));
+      }
+    }
+  }
+}

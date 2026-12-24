@@ -277,3 +277,21 @@ TEST_CASE("TextInputBridge synchronizes linked editing across composition, commi
   REQUIRE_FALSE(harness.core->isInLinkedEditing());
   REQUIRE(harness.document->getU8Text() == "var cou = cou + num; ");
 }
+
+TEST_CASE("TextInputBridge sanitizes ill-formed UTF-8 and NUL bytes while preserving UTF-16 alignment",
+          "[ui][ime][unicode]") {
+  const std::string raw = std::string("hi") + std::string("\0", 1) + "\xFF\xFE\x80\xE4\xB8" + "\xF0\x9F\x99\x82" + "!";
+  BridgeHarness harness(raw);
+  const auto expected_u16 = static_cast<TextOffset>(ce::StrUtil::utf16Length(raw));
+  const auto state = harness.bridge->BeginTextInput(19);
+  REQUIRE(state.session_id == 19);
+
+  const auto ctx = harness.bridge->QueryTextInputContext(19, 0, expected_u16);
+  REQUIRE(ctx.result_code == TextInputResultCode::Ok);
+  REQUIRE(ctx.slice_start == 0);
+  REQUIRE(ctx.total_length == expected_u16);
+  REQUIRE(ce::StrUtil::isValidUTF8(ctx.text, false));
+  REQUIRE(ctx.text.find('\0') == std::string::npos);
+  REQUIRE(static_cast<TextOffset>(ce::StrUtil::utf16Length(ctx.text)) == expected_u16);
+  REQUIRE(ctx.text.find("\xF0\x9F\x99\x82") != std::string::npos);
+}

@@ -139,7 +139,10 @@ struct DiffOptions {
   std::shared_ptr<const LanguageConfiguration> language_configuration;
   /// Default provider metadata used by panes that do not specify their own.
   std::shared_ptr<const EditorMetadata> metadata;
-  /// Optional factory invoked per side to construct isolated stateful decoration providers (such as syntax highlighters).
+  /// Optional factory invoked per active side to construct isolated stateful decoration providers (such as syntax
+  /// highlighters). Invoked when a pane mounts or remounts, when factory/explicit-provider mode changes, or when
+  /// that side's document, language configuration, or metadata changes declaratively. To swap providers independently
+  /// of those inputs, supply stable shared_ptr instances via DiffPaneOptions::decoration_providers.
   std::function<std::vector<std::shared_ptr<DecorationProvider>>(DiffSide)> decoration_provider_factory;
 
  private:

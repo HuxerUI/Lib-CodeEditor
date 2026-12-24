@@ -132,19 +132,35 @@ struct DividerRibbonHit {
   float right_bottom = 0.0F;
 };
 
+struct ResolvedDiffFrame {
+  Document original_document;
+  Document modified_document;
+  bool original_document_changed = false;
+  bool modified_document_changed = false;
+  bool original_read_only = true;
+  bool modified_read_only = false;
+  EditorSettings editor_settings;
+  EditorTheme theme;
+  std::shared_ptr<const EditorKeyMap> key_map;
+  DiffViewMode view_mode = DiffViewMode::SideBySide;
+  float divider_width = 32.0F;
+  std::uint64_t original_pane_revision = 0;
+  std::vector<std::shared_ptr<DecorationProvider>> original_decoration_providers;
+  std::vector<std::shared_ptr<DecorationProvider>> modified_decoration_providers;
+  bool original_factory_providers_rebuilt = false;
+  bool modified_factory_providers_rebuilt = false;
+};
+
 class DiffSession : public std::enable_shared_from_this<DiffSession> {
  public:
   DiffSession(const DiffOptions& options,
               EventEmitter events,
               TaskScope tasks,
-              State<DiffViewMode> view_mode_state,
-              State<float> divider_width_state,
-              State<std::uint64_t> pane_revision_state)
+              State<std::uint64_t> layout_revision_state)
       : events_(std::move(events)),
         tasks_(std::move(tasks)),
-        view_mode_state_(std::move(view_mode_state)),
-        divider_width_state_(std::move(divider_width_state)),
-        pane_revision_state_(std::move(pane_revision_state)),
+        layout_revision_state_(std::move(layout_revision_state)),
+        last_declarative_(options),
         core_options_(options.core_options),
         editor_settings_(options.editor_settings),
         diff_settings_(options.diff_settings),
@@ -163,22 +179,258 @@ class DiffSession : public std::enable_shared_from_this<DiffSession> {
   }
 
   void Activate() {
+    if (active_) return;
     active_ = true;
     TryEmitReady();
+    PublishPendingEvents();
   }
 
   void Close() {
     active_ = false;
     CancelPendingRecompute();
     invalidate_divider_ = {};
+    request_frame_ = {};
   }
 
   void SetDividerInvalidator(std::function<void()> invalidator) {
     invalidate_divider_ = std::move(invalidator);
   }
 
+  void SetFrameRequester(std::function<void()> requester) {
+    request_frame_ = std::move(requester);
+  }
+
   void InvalidateDivider() {
     if (invalidate_divider_) invalidate_divider_();
+  }
+
+  void DeferEvents(bool defer) {
+    defer_events_ = defer;
+  }
+
+  bool HasPendingEvents() const {
+    return pending_ready_ || pending_view_mode_.has_value() ||
+           pending_active_hunk_.has_value() || pending_diff_updated_.has_value();
+  }
+
+  void PublishPendingEvents() {
+    if (!active_ || defer_events_) return;
+    ApplyPresentations();
+    if (std::exchange(pending_ready_, false)) {
+      TryEmitReady();
+    }
+    if (auto mode = std::exchange(pending_view_mode_, std::nullopt)) {
+      events_.Emit<DiffEvents::ViewModeChanged>(*mode);
+    }
+    if (auto hunk = std::exchange(pending_active_hunk_, std::nullopt)) {
+      events_.Emit<DiffEvents::ActiveHunkChanged>(*hunk);
+    }
+    if (auto updated = std::exchange(pending_diff_updated_, std::nullopt)) {
+      events_.Emit<DiffEvents::DiffUpdated>(*updated);
+    }
+  }
+
+  // Purely computes the effective options for the current composition pass without mutating session state.
+  // Any field changed relative to last_declarative_ takes the new declarative value immediately; unchanged
+  // fields keep the session's live value so imperative DiffController updates survive unrelated recompositions.
+  ResolvedDiffFrame ResolveComposition(const DiffOptions& declarative) const {
+    ResolvedDiffFrame frame;
+    frame.original_document_changed = (declarative.original.document != last_declarative_.original.document);
+    frame.modified_document_changed = (declarative.modified.document != last_declarative_.modified.document);
+    frame.original_document = frame.original_document_changed
+        ? ResolvePaneDocument(declarative.original.document)
+        : original_document_;
+    frame.modified_document = frame.modified_document_changed
+        ? ResolvePaneDocument(declarative.modified.document)
+        : modified_document_;
+    frame.original_read_only = (declarative.original.read_only != last_declarative_.original.read_only)
+        ? declarative.original.read_only
+        : original_read_only_;
+    frame.modified_read_only = (declarative.modified.read_only != last_declarative_.modified.read_only)
+        ? declarative.modified.read_only
+        : modified_read_only_;
+    frame.editor_settings = (declarative.editor_settings != last_declarative_.editor_settings)
+        ? declarative.editor_settings
+        : editor_settings_;
+    frame.theme = (declarative.theme != last_declarative_.theme)
+        ? declarative.theme.value_or(EditorTheme::Dark())
+        : theme_;
+    frame.key_map = (declarative.key_map != last_declarative_.key_map)
+        ? declarative.key_map
+        : key_map_;
+    frame.view_mode = (declarative.diff_settings.view_mode != last_declarative_.diff_settings.view_mode)
+        ? declarative.diff_settings.view_mode
+        : diff_settings_.view_mode;
+    frame.divider_width = (declarative.diff_settings.divider_width != last_declarative_.diff_settings.divider_width)
+        ? declarative.diff_settings.divider_width
+        : diff_settings_.divider_width;
+    frame.original_pane_revision = pane_revision_;
+
+    const auto resolve_providers = [&](DiffSide side,
+                                       bool pane_active,
+                                       bool doc_changed,
+                                       const FactoryProviderCache& cache,
+                                       bool& rebuilt_out) -> std::vector<std::shared_ptr<DecorationProvider>> {
+      const DiffPaneOptions& pane = (side == DiffSide::Original) ? declarative.original : declarative.modified;
+      const DiffPaneOptions& last_pane =
+          (side == DiffSide::Original) ? last_declarative_.original : last_declarative_.modified;
+      if (!pane.decoration_providers.empty()) {
+        rebuilt_out = false;
+        return pane.decoration_providers;
+      }
+      if (!declarative.decoration_provider_factory || !pane_active) {
+        rebuilt_out = false;
+        return {};
+      }
+      const auto lang = pane.language_configuration ? pane.language_configuration : declarative.language_configuration;
+      const auto last_lang =
+          last_pane.language_configuration ? last_pane.language_configuration : last_declarative_.language_configuration;
+      const auto meta = pane.metadata ? pane.metadata : declarative.metadata;
+      const auto last_meta = last_pane.metadata ? last_pane.metadata : last_declarative_.metadata;
+      const bool revision_mismatch = (side == DiffSide::Original && cache.pane_revision != frame.original_pane_revision);
+      const bool inputs_changed = doc_changed || lang != last_lang || meta != last_meta;
+      if (!cache.valid || revision_mismatch || inputs_changed) {
+        rebuilt_out = true;
+        return declarative.decoration_provider_factory(side);
+      }
+      rebuilt_out = false;
+      return cache.providers;
+    };
+
+    frame.original_decoration_providers = resolve_providers(
+        DiffSide::Original, frame.view_mode == DiffViewMode::SideBySide, frame.original_document_changed,
+        original_factory_cache_, frame.original_factory_providers_rebuilt);
+    frame.modified_decoration_providers = resolve_providers(
+        DiffSide::Modified, true, frame.modified_document_changed,
+        modified_factory_cache_, frame.modified_factory_providers_rebuilt);
+    return frame;
+  }
+
+  void CommitCompositionCaches(const DiffOptions& declarative, const ResolvedDiffFrame& frame) {
+    if (!declarative.original.decoration_providers.empty() || !declarative.decoration_provider_factory ||
+        frame.view_mode != DiffViewMode::SideBySide) {
+      original_factory_cache_ = {};
+    } else if (frame.original_factory_providers_rebuilt) {
+      original_factory_cache_ = {true, frame.original_pane_revision, frame.original_decoration_providers};
+    }
+
+    if (!declarative.modified.decoration_providers.empty() || !declarative.decoration_provider_factory) {
+      modified_factory_cache_ = {};
+    } else if (frame.modified_factory_providers_rebuilt) {
+      modified_factory_cache_ = {true, 0, frame.modified_decoration_providers};
+    }
+  }
+
+  EditorOptions MakePaneEditorOptions(const DiffOptions& declarative,
+                                      const ResolvedDiffFrame& frame,
+                                      DiffSide side) const {
+    const DiffPaneOptions& pane = (side == DiffSide::Original) ? declarative.original : declarative.modified;
+    EditorOptions out;
+    out.document = (side == DiffSide::Original) ? frame.original_document : frame.modified_document;
+    out.core_options = core_options_;
+    out.settings = frame.editor_settings;
+    out.settings.read_only = (side == DiffSide::Original) ? frame.original_read_only : frame.modified_read_only;
+    out.theme = frame.theme;
+    out.key_map = frame.key_map;
+    out.language_configuration = pane.language_configuration ? pane.language_configuration : declarative.language_configuration;
+    out.metadata = pane.metadata ? pane.metadata : declarative.metadata;
+    out.decoration_providers = (side == DiffSide::Original)
+        ? frame.original_decoration_providers
+        : frame.modified_decoration_providers;
+    out.completion_providers = pane.completion_providers;
+    out.newline_action_providers = pane.newline_action_providers;
+    return out;
+  }
+
+  void SyncDeclarativeOptions(const DiffOptions& next, const ResolvedDiffFrame& frame) {
+    ValidateSharedEditorSettings(next.editor_settings);
+    ValidateDiffSettings(next.diff_settings);
+    const EditorTheme resolved_theme = next.theme.value_or(EditorTheme::Dark());
+    ValidateTheme(resolved_theme);
+
+    const DiffOptions& previous = last_declarative_;
+    const bool original_changed = frame.original_document_changed;
+    const bool modified_changed = frame.modified_document_changed;
+    const bool documents_changed = original_changed || modified_changed;
+    const bool settings_changed = next.diff_settings != previous.diff_settings;
+    const bool view_mode_declarative_changed =
+        (next.diff_settings.view_mode != previous.diff_settings.view_mode);
+    const bool divider_width_declarative_changed =
+        (next.diff_settings.divider_width != previous.diff_settings.divider_width);
+    const bool mode_changed =
+        view_mode_declarative_changed && (next.diff_settings.view_mode != diff_settings_.view_mode);
+    const bool compare_changed = settings_changed && (next.diff_settings.compare != diff_settings_.compare);
+
+    if (documents_changed || (settings_changed && CollapseSettingsChanged(diff_settings_, next.diff_settings))) {
+      expanded_regions_.clear();
+    }
+
+    if (mode_changed && next.diff_settings.view_mode == DiffViewMode::Unified) {
+      if (!original_changed) {
+        original_syntax_spans_ = EditorDiffBridge::ExtractSyntaxSpans(original_document_);
+      }
+      original_loaded_ = false;
+      applied_original_doc_.reset();
+      applied_original_pres_rev_ = 0;
+      original_controller_ = EditorController{};
+      ++pane_revision_;
+    }
+
+    if (original_changed) {
+      original_document_ = frame.original_document;
+      original_lines_ = splitDiffLinesUtf8(original_document_.GetText());
+      original_syntax_spans_.clear();
+      applied_original_doc_.reset();
+      applied_original_pres_rev_ = 0;
+      ++edit_revision_;
+    }
+    if (modified_changed) {
+      modified_document_ = frame.modified_document;
+      modified_lines_ = splitDiffLinesUtf8(modified_document_.GetText());
+      applied_modified_doc_.reset();
+      applied_modified_pres_rev_ = 0;
+      ++edit_revision_;
+    }
+    if (next.original.read_only != previous.original.read_only) {
+      original_read_only_ = next.original.read_only;
+      InvalidateDivider();
+    }
+    if (next.modified.read_only != previous.modified.read_only) {
+      modified_read_only_ = next.modified.read_only;
+      InvalidateDivider();
+    }
+    if (next.editor_settings != previous.editor_settings) {
+      editor_settings_ = next.editor_settings;
+      InvalidateDivider();
+    }
+    if (next.theme != previous.theme) {
+      theme_ = resolved_theme;
+      InvalidateDivider();
+    }
+    if (next.key_map != previous.key_map) {
+      key_map_ = next.key_map;
+    }
+    if (settings_changed) {
+      const DiffViewMode preserved_mode = diff_settings_.view_mode;
+      const float preserved_width = diff_settings_.divider_width;
+      diff_settings_ = next.diff_settings;
+      if (!view_mode_declarative_changed) {
+        diff_settings_.view_mode = preserved_mode;
+      }
+      if (!divider_width_declarative_changed) {
+        diff_settings_.divider_width = preserved_width;
+      }
+    }
+
+    last_declarative_ = next;
+    CommitCompositionCaches(next, frame);
+
+    if (documents_changed || compare_changed) {
+      RecomputeNow();
+    } else if (settings_changed) {
+      ++presentation_revision_;
+      ApplyPresentations();
+    }
   }
 
   EditorController OriginalController() const { return original_controller_; }
@@ -193,98 +445,6 @@ class DiffSession : public std::enable_shared_from_this<DiffSession> {
   bool IsOriginalReadOnly() const { return original_read_only_; }
   bool IsModifiedReadOnly() const { return modified_read_only_; }
 
-  EditorOptions MakePaneEditorOptions(const DiffOptions& declarative, DiffSide side) const {
-    const DiffPaneOptions& pane = (side == DiffSide::Original) ? declarative.original : declarative.modified;
-    EditorOptions out;
-    out.document = (side == DiffSide::Original) ? original_document_ : modified_document_;
-    out.core_options = core_options_;
-    out.settings = editor_settings_;
-    out.settings.read_only = (side == DiffSide::Original) ? original_read_only_ : modified_read_only_;
-    out.theme = theme_;
-    out.key_map = key_map_;
-    out.language_configuration = pane.language_configuration ? pane.language_configuration : declarative.language_configuration;
-    out.metadata = pane.metadata ? pane.metadata : declarative.metadata;
-    if (!pane.decoration_providers.empty()) {
-      out.decoration_providers = pane.decoration_providers;
-    } else if (declarative.decoration_provider_factory) {
-      out.decoration_providers = declarative.decoration_provider_factory(side);
-    }
-    out.completion_providers = pane.completion_providers;
-    out.newline_action_providers = pane.newline_action_providers;
-    return out;
-  }
-
-  void SyncDeclarativeOptions(const DiffOptions& next, const DiffOptions& previous) {
-    ValidateSharedEditorSettings(next.editor_settings);
-    ValidateDiffSettings(next.diff_settings);
-    const EditorTheme resolved_theme = next.theme.value_or(EditorTheme::Dark());
-    ValidateTheme(resolved_theme);
-
-    const bool original_changed = next.original.document != previous.original.document;
-    const bool modified_changed = next.modified.document != previous.modified.document;
-    const bool documents_changed = original_changed || modified_changed;
-    const bool settings_changed = next.diff_settings != previous.diff_settings;
-    if (documents_changed || (settings_changed && CollapseSettingsChanged(diff_settings_, next.diff_settings))) {
-      expanded_regions_.clear();
-    }
-
-    if (original_changed) {
-      original_document_ = ResolvePaneDocument(next.original.document);
-      original_lines_ = splitDiffLinesUtf8(original_document_.GetText());
-      original_syntax_spans_.clear();
-      if (diff_settings_.view_mode == DiffViewMode::SideBySide && original_loaded_) {
-        original_controller_.LoadDocument(original_document_);
-      }
-    }
-    if (modified_changed) {
-      modified_document_ = ResolvePaneDocument(next.modified.document);
-      modified_lines_ = splitDiffLinesUtf8(modified_document_.GetText());
-      if (modified_loaded_) {
-        modified_controller_.LoadDocument(modified_document_);
-      }
-    }
-    if (next.original.read_only != previous.original.read_only) {
-      original_read_only_ = next.original.read_only;
-      ApplyPaneReadOnly(DiffSide::Original);
-    }
-    if (next.modified.read_only != previous.modified.read_only) {
-      modified_read_only_ = next.modified.read_only;
-      ApplyPaneReadOnly(DiffSide::Modified);
-    }
-    if (next.editor_settings != previous.editor_settings) {
-      editor_settings_ = next.editor_settings;
-      ApplySharedEditorSettingsToPanes();
-    }
-    if (resolved_theme != theme_) {
-      theme_ = resolved_theme;
-      if (diff_settings_.view_mode == DiffViewMode::SideBySide && original_loaded_) {
-        original_controller_.ApplyTheme(theme_);
-      }
-      if (modified_loaded_) {
-        modified_controller_.ApplyTheme(theme_);
-      }
-      InvalidateDivider();
-    }
-    const bool compare_changed = settings_changed && next.diff_settings.compare != diff_settings_.compare;
-    if (settings_changed) {
-      const bool mode_changed = next.diff_settings.view_mode != diff_settings_.view_mode;
-      const bool width_changed = next.diff_settings.divider_width != diff_settings_.divider_width;
-      diff_settings_ = next.diff_settings;
-      if (width_changed) {
-        divider_width_state_ = diff_settings_.divider_width;
-      }
-      if (mode_changed) {
-        TransitionViewMode(diff_settings_.view_mode);
-      }
-    }
-
-    if (documents_changed || compare_changed) {
-      RecomputeNow();
-    } else if (settings_changed) {
-      ApplyPresentations();
-    }
-  }
-
   void OnOriginalLoaded() {
     original_loaded_ = true;
     auto weak = weak_from_this();
@@ -294,8 +454,10 @@ class DiffSession : public std::enable_shared_from_this<DiffSession> {
     EditorDiffBridge::SetGeometryChangeHandler(original_controller_, [weak]() {
       if (const auto self = weak.lock()) self->InvalidateDivider();
     });
-    ApplyPresentations();
-    TryEmitReady();
+    if (!in_batch_load_) {
+      ApplyPresentations();
+      TryEmitReady();
+    }
   }
 
   void OnModifiedLoaded() {
@@ -307,8 +469,10 @@ class DiffSession : public std::enable_shared_from_this<DiffSession> {
     EditorDiffBridge::SetGeometryChangeHandler(modified_controller_, [weak]() {
       if (const auto self = weak.lock()) self->InvalidateDivider();
     });
-    ApplyPresentations();
-    TryEmitReady();
+    if (!in_batch_load_) {
+      ApplyPresentations();
+      TryEmitReady();
+    }
   }
 
   void OnOriginalTextChanged(const TextChangedEvent& event) {
@@ -342,11 +506,10 @@ class DiffSession : public std::enable_shared_from_this<DiffSession> {
     if (mode > DiffViewMode::Unified) return false;
     if (mode == diff_settings_.view_mode) return true;
     diff_settings_.view_mode = mode;
-    TransitionViewMode(mode);
+    TransitionViewModeImperative(mode);
+    ++presentation_revision_;
     ApplyPresentations();
-    if (active_) {
-      events_.Emit<DiffEvents::ViewModeChanged>(mode);
-    }
+    EmitViewModeChanged(mode);
     return true;
   }
 
@@ -360,18 +523,16 @@ class DiffSession : public std::enable_shared_from_this<DiffSession> {
     if (collapse_reset) {
       expanded_regions_.clear();
     }
-    if (width_changed) {
-      divider_width_state_ = diff_settings_.divider_width;
-    }
     if (mode_changed) {
-      TransitionViewMode(diff_settings_.view_mode);
-      if (active_) {
-        events_.Emit<DiffEvents::ViewModeChanged>(diff_settings_.view_mode);
-      }
+      TransitionViewModeImperative(diff_settings_.view_mode);
+      EmitViewModeChanged(diff_settings_.view_mode);
+    } else if (width_changed) {
+      BumpLayoutRevision();
     }
     if (compare_changed) {
       RecomputeNow();
     } else {
+      ++presentation_revision_;
       ApplyPresentations();
     }
     return true;
@@ -417,9 +578,13 @@ class DiffSession : public std::enable_shared_from_this<DiffSession> {
     original_lines_ = splitDiffLinesUtf8(original_document_.GetText());
     original_syntax_spans_.clear();
     expanded_regions_.clear();
+    applied_original_doc_.reset();
+    applied_original_pres_rev_ = 0;
     ++edit_revision_;
     if (diff_settings_.view_mode == DiffViewMode::SideBySide && original_loaded_) {
+      const bool prev = std::exchange(in_batch_load_, true);
       original_controller_.LoadDocument(original_document_);
+      in_batch_load_ = prev;
     }
     RecomputeNow();
     return true;
@@ -432,9 +597,13 @@ class DiffSession : public std::enable_shared_from_this<DiffSession> {
     modified_document_ = std::move(document);
     modified_lines_ = splitDiffLinesUtf8(modified_document_.GetText());
     expanded_regions_.clear();
+    applied_modified_doc_.reset();
+    applied_modified_pres_rev_ = 0;
     ++edit_revision_;
     if (modified_loaded_) {
+      const bool prev = std::exchange(in_batch_load_, true);
       modified_controller_.LoadDocument(modified_document_);
+      in_batch_load_ = prev;
     }
     RecomputeNow();
     return true;
@@ -450,13 +619,19 @@ class DiffSession : public std::enable_shared_from_this<DiffSession> {
     modified_lines_ = splitDiffLinesUtf8(modified_document_.GetText());
     original_syntax_spans_.clear();
     expanded_regions_.clear();
+    applied_original_doc_.reset();
+    applied_original_pres_rev_ = 0;
+    applied_modified_doc_.reset();
+    applied_modified_pres_rev_ = 0;
     ++edit_revision_;
+    const bool prev = std::exchange(in_batch_load_, true);
     if (diff_settings_.view_mode == DiffViewMode::SideBySide && original_loaded_) {
       original_controller_.LoadDocument(original_document_);
     }
     if (modified_loaded_) {
       modified_controller_.LoadDocument(modified_document_);
     }
+    in_batch_load_ = prev;
     RecomputeNow();
     return true;
   }
@@ -589,6 +764,7 @@ class DiffSession : public std::enable_shared_from_this<DiffSession> {
   bool ExpandUnchangedRegion(std::size_t region_id) {
     if (!EditorDiffBridge::HasCollapsedRegion(modified_controller_, region_id)) return false;
     if (!expanded_regions_.insert(region_id).second) return false;
+    ++presentation_revision_;
     ApplyPresentations();
     return true;
   }
@@ -596,6 +772,7 @@ class DiffSession : public std::enable_shared_from_this<DiffSession> {
   bool CollapseAllUnchangedRegions() {
     diff_settings_.collapse_unchanged_regions = true;
     expanded_regions_.clear();
+    ++presentation_revision_;
     ApplyPresentations();
     return true;
   }
@@ -606,6 +783,7 @@ class DiffSession : public std::enable_shared_from_this<DiffSession> {
     for (const auto& region : regions) {
       expanded_regions_.insert(region.id);
     }
+    ++presentation_revision_;
     ApplyPresentations();
     return true;
   }
@@ -810,20 +988,45 @@ class DiffSession : public std::enable_shared_from_this<DiffSession> {
     paint.StrokePath(chevrons, fg, StrokeStyle{.width = 1.3F, .cap = StrokeCap::Round, .join = StrokeJoin::Round});
   }
 
-  void TransitionViewMode(DiffViewMode target_mode) {
+  void BumpLayoutRevision() {
+    layout_revision_state_ = layout_revision_state_.Get() + 1;
+  }
+
+  void TransitionViewModeImperative(DiffViewMode target_mode) {
     if (target_mode == DiffViewMode::Unified) {
+      original_syntax_spans_ = EditorDiffBridge::ExtractSyntaxSpans(original_document_);
       if (original_loaded_) {
-        original_syntax_spans_ = EditorDiffBridge::ExtractSyntaxSpans(original_controller_);
         original_lines_ = EditorDiffBridge::ExtractLines(original_controller_);
       }
       original_loaded_ = false;
+      applied_original_doc_.reset();
+      applied_original_pres_rev_ = 0;
       original_controller_ = EditorController{};
-    } else {
+      original_factory_cache_ = {};
+      ++pane_revision_;
+    } else if (original_loaded_) {
       original_loaded_ = false;
+      applied_original_doc_.reset();
+      applied_original_pres_rev_ = 0;
       original_controller_ = EditorController{};
+      original_factory_cache_ = {};
+      ++pane_revision_;
     }
-    view_mode_state_ = target_mode;
-    pane_revision_state_ = pane_revision_state_.Get() + 1;
+    BumpLayoutRevision();
+  }
+
+  void RequestFrame() {
+    if (request_frame_) request_frame_();
+  }
+
+  void EmitViewModeChanged(DiffViewMode mode) {
+    if (!active_) return;
+    if (defer_events_) {
+      pending_view_mode_ = mode;
+      RequestFrame();
+      return;
+    }
+    events_.Emit<DiffEvents::ViewModeChanged>(mode);
   }
 
   void TryEmitReady() {
@@ -832,7 +1035,15 @@ class DiffSession : public std::enable_shared_from_this<DiffSession> {
         ? modified_loaded_
         : (original_loaded_ && modified_loaded_);
     if (!ready) return;
+    if (defer_events_) {
+      pending_ready_ = true;
+      RequestFrame();
+      return;
+    }
     ready_emitted_ = true;
+    pending_ready_ = false;
+    pending_diff_updated_.reset();
+    pending_active_hunk_.reset();
     events_.Emit<DiffEvents::Ready>();
     events_.Emit<DiffEvents::DiffUpdated>(DiffUpdatedEvent{diff_result_, active_hunk_index_});
   }
@@ -845,7 +1056,13 @@ class DiffSession : public std::enable_shared_from_this<DiffSession> {
       if (next && *next < diff_result_.hunks.size()) {
         snapshot = diff_result_.hunks[*next];
       }
-      events_.Emit<DiffEvents::ActiveHunkChanged>(ActiveHunkChangedEvent{next, std::move(snapshot)});
+      ActiveHunkChangedEvent event{next, std::move(snapshot)};
+      if (defer_events_) {
+        pending_active_hunk_ = std::move(event);
+        RequestFrame();
+        return;
+      }
+      events_.Emit<DiffEvents::ActiveHunkChanged>(event);
     }
   }
 
@@ -942,6 +1159,7 @@ class DiffSession : public std::enable_shared_from_this<DiffSession> {
   void ApplyComputedDiff(DiffResult next_result) {
     diff_result_ = std::move(next_result);
     diff_revision_ = edit_revision_;
+    ++presentation_revision_;
     if (diff_result_.hunks.empty()) {
       SetActiveHunk(std::nullopt);
     } else if (!active_hunk_index_ || *active_hunk_index_ >= diff_result_.hunks.size()) {
@@ -949,13 +1167,25 @@ class DiffSession : public std::enable_shared_from_this<DiffSession> {
     }
     ApplyPresentations();
     if (active_) {
-      events_.Emit<DiffEvents::DiffUpdated>(DiffUpdatedEvent{diff_result_, active_hunk_index_});
+      DiffUpdatedEvent event{diff_result_, active_hunk_index_};
+      if (defer_events_) {
+        pending_diff_updated_ = std::move(event);
+        RequestFrame();
+        return;
+      }
+      events_.Emit<DiffEvents::DiffUpdated>(event);
     }
   }
 
   void ApplyPresentations() {
     if (diff_settings_.view_mode == DiffViewMode::Unified) {
       if (!modified_loaded_) return;
+      const auto mod_doc = modified_controller_.GetDocument();
+      if (!mod_doc || *mod_doc != modified_document_) return;
+      if (applied_modified_doc_ && *applied_modified_doc_ == *mod_doc &&
+          applied_modified_pres_rev_ == presentation_revision_) {
+        return;
+      }
       InlineDiffOptions inline_opts;
       inline_opts.compare = diff_settings_.compare;
       inline_opts.show_inline_changes = diff_settings_.show_inline_changes;
@@ -970,26 +1200,50 @@ class DiffSession : public std::enable_shared_from_this<DiffSession> {
       DiffPresentation pres = buildUnifiedDiffPresentation(
           diff_result_, original_lines_, modified_document_.GetLineCount(), inline_opts,
           expanded_regions_, original_syntax_spans_);
-      EditorDiffBridge::SetDiffPresentation(modified_controller_, std::move(pres), diff_revision_ == edit_revision_);
+      if (EditorDiffBridge::SetDiffPresentation(modified_controller_, std::move(pres), diff_revision_ == edit_revision_)) {
+        applied_modified_doc_ = *mod_doc;
+        applied_modified_pres_rev_ = presentation_revision_;
+      }
       return;
     }
 
     const bool aligned_spacers = (diff_settings_.alignment_mode == DiffAlignmentMode::AlignedSpacers);
+    bool updated = false;
     if (original_loaded_) {
-      DiffPresentation left_pres = buildSideBySidePanePresentation(
-          diff_result_, true, diff_settings_.show_inline_changes, diff_settings_.show_gutter_markers,
-          diff_settings_.show_overview_markers, aligned_spacers, diff_settings_.collapse_unchanged_regions,
-          diff_settings_.unchanged_context_lines, diff_settings_.min_collapse_lines, expanded_regions_);
-      EditorDiffBridge::SetDiffPresentation(original_controller_, std::move(left_pres));
+      const auto orig_doc = original_controller_.GetDocument();
+      if (orig_doc && *orig_doc == original_document_ &&
+          (!applied_original_doc_ || *applied_original_doc_ != *orig_doc ||
+           applied_original_pres_rev_ != presentation_revision_)) {
+        DiffPresentation left_pres = buildSideBySidePanePresentation(
+            diff_result_, true, diff_settings_.show_inline_changes, diff_settings_.show_gutter_markers,
+            diff_settings_.show_overview_markers, aligned_spacers, diff_settings_.collapse_unchanged_regions,
+            diff_settings_.unchanged_context_lines, diff_settings_.min_collapse_lines, expanded_regions_);
+        if (EditorDiffBridge::SetDiffPresentation(original_controller_, std::move(left_pres))) {
+          applied_original_doc_ = *orig_doc;
+          applied_original_pres_rev_ = presentation_revision_;
+          updated = true;
+        }
+      }
     }
     if (modified_loaded_) {
-      DiffPresentation right_pres = buildSideBySidePanePresentation(
-          diff_result_, false, diff_settings_.show_inline_changes, diff_settings_.show_gutter_markers,
-          diff_settings_.show_overview_markers, aligned_spacers, diff_settings_.collapse_unchanged_regions,
-          diff_settings_.unchanged_context_lines, diff_settings_.min_collapse_lines, expanded_regions_);
-      EditorDiffBridge::SetDiffPresentation(modified_controller_, std::move(right_pres));
+      const auto mod_doc = modified_controller_.GetDocument();
+      if (mod_doc && *mod_doc == modified_document_ &&
+          (!applied_modified_doc_ || *applied_modified_doc_ != *mod_doc ||
+           applied_modified_pres_rev_ != presentation_revision_)) {
+        DiffPresentation right_pres = buildSideBySidePanePresentation(
+            diff_result_, false, diff_settings_.show_inline_changes, diff_settings_.show_gutter_markers,
+            diff_settings_.show_overview_markers, aligned_spacers, diff_settings_.collapse_unchanged_regions,
+            diff_settings_.unchanged_context_lines, diff_settings_.min_collapse_lines, expanded_regions_);
+        if (EditorDiffBridge::SetDiffPresentation(modified_controller_, std::move(right_pres))) {
+          applied_modified_doc_ = *mod_doc;
+          applied_modified_pres_rev_ = presentation_revision_;
+          updated = true;
+        }
+      }
     }
-    InvalidateDivider();
+    if (updated) {
+      InvalidateDivider();
+    }
   }
 
   void SyncScrollFrom(DiffSide source_side, double source_scroll_x, double source_scroll_y) {
@@ -1079,11 +1333,16 @@ class DiffSession : public std::enable_shared_from_this<DiffSession> {
     InvalidateDivider();
   }
 
+  struct FactoryProviderCache {
+    bool valid = false;
+    std::uint64_t pane_revision = 0;
+    std::vector<std::shared_ptr<DecorationProvider>> providers;
+  };
+
   EventEmitter events_;
   TaskScope tasks_;
-  State<DiffViewMode> view_mode_state_;
-  State<float> divider_width_state_;
-  State<std::uint64_t> pane_revision_state_;
+  State<std::uint64_t> layout_revision_state_;
+  DiffOptions last_declarative_;
 
   CoreOptions core_options_;
   EditorSettings editor_settings_;
@@ -1104,11 +1363,26 @@ class DiffSession : public std::enable_shared_from_this<DiffSession> {
 
   EditorController original_controller_;
   EditorController modified_controller_;
+  FactoryProviderCache original_factory_cache_;
+  FactoryProviderCache modified_factory_cache_;
+  std::optional<Document> applied_original_doc_;
+  std::optional<Document> applied_modified_doc_;
+  std::uint64_t applied_original_pres_rev_ = 0;
+  std::uint64_t applied_modified_pres_rev_ = 0;
+  std::uint64_t presentation_revision_ = 1;
+  std::uint64_t pane_revision_ = 0;
   bool original_loaded_ = false;
   bool modified_loaded_ = false;
   bool active_ = false;
+  bool defer_events_ = false;
+  bool in_batch_load_ = false;
   bool ready_emitted_ = false;
+  bool pending_ready_ = false;
   bool syncing_scroll_ = false;
+
+  std::optional<DiffViewMode> pending_view_mode_;
+  std::optional<ActiveHunkChangedEvent> pending_active_hunk_;
+  std::optional<DiffUpdatedEvent> pending_diff_updated_;
 
   std::uint64_t edit_revision_ = 0;
   std::uint64_t diff_revision_ = 0;
@@ -1116,6 +1390,7 @@ class DiffSession : public std::enable_shared_from_this<DiffSession> {
   std::optional<TaskHandle> recompute_task_;
 
   std::function<void()> invalidate_divider_;
+  std::function<void()> request_frame_;
   std::vector<DividerButtonHit> divider_buttons_;
   std::vector<DividerRibbonHit> divider_ribbons_;
   std::optional<std::size_t> hovered_hunk_;
@@ -1298,16 +1573,19 @@ struct DiffHostBehavior {
   DiffController controller;
   std::shared_ptr<DiffSession> session;
   DiffOptions options;
+  detail::ResolvedDiffFrame frame;
 
   class Extension final : public NodeExtension {
    public:
     Extension(ViewNode&, const DiffHostBehavior& behavior)
-        : controller_(behavior.controller), session_(behavior.session), options_(behavior.options) {
+        : controller_(behavior.controller), session_(behavior.session) {
+      session_->CommitCompositionCaches(behavior.options, behavior.frame);
+      session_->SetFrameRequester([this] { InvalidatePaint(); });
       detail::DiffControllerAccess::Attach(controller_, session_);
-      detail::DiffControllerAccess::Activate(controller_, *session_);
     }
 
     ~Extension() override {
+      session_->SetFrameRequester({});
       detail::DiffControllerAccess::Detach(controller_);
       session_->Close();
     }
@@ -1316,14 +1594,23 @@ struct DiffHostBehavior {
       if (controller_ != behavior.controller) {
         throw std::logic_error("A mounted DiffEditor keeps its original controller");
       }
-      session_->SyncDeclarativeOptions(behavior.options, options_);
-      options_ = behavior.options;
+      session_->DeferEvents(true);
+      session_->SyncDeclarativeOptions(behavior.options, behavior.frame);
+      session_->DeferEvents(false);
+      if (session_->HasPendingEvents()) {
+        InvalidatePaint();
+      }
+    }
+
+    FrameResult OnFrame(ViewNode&, const FrameInfo&) override {
+      detail::DiffControllerAccess::Activate(controller_, *session_);
+      session_->PublishPendingEvents();
+      return session_->HasPendingEvents() ? FrameResult{.needs_frame = true} : FrameResult{};
     }
 
    private:
     DiffController controller_;
     std::shared_ptr<DiffSession> session_;
-    DiffOptions options_;
   };
 };
 
@@ -1415,28 +1702,25 @@ struct DiffSessionSlot {
 
 [[huxerui::composable]]
 View DiffEditorView(DiffController controller, DiffOptions options) {
-  auto view_mode_state = UseState(options.diff_settings.view_mode);
-  auto divider_width_state = UseState(options.diff_settings.divider_width);
-  auto pane_revision_state = UseState<std::uint64_t>(0);
+  auto layout_revision_state = UseState<std::uint64_t>(0);
   auto events = UseEvents();
   auto tasks = UseTaskScope();
 
   auto session_slot = UseState(std::make_shared<DiffSessionSlot>()).Get();
   if (!session_slot->value) {
-    session_slot->value = std::make_shared<DiffSession>(
-        options, events, tasks, view_mode_state, divider_width_state, pane_revision_state);
+    session_slot->value = std::make_shared<DiffSession>(options, events, tasks, layout_revision_state);
   }
   std::shared_ptr<DiffSession> session = session_slot->value;
 
-  const DiffViewMode mode = view_mode_state.Get();
-  const float divider_width = divider_width_state.Get();
-  const std::uint64_t revision = pane_revision_state.Get();
+  // Subscribe to imperative layout changes (SetViewMode / ApplyDiffSettings divider width).
+  (void)layout_revision_state.Get();
+  detail::ResolvedDiffFrame frame = session->ResolveComposition(options);
 
   View left_pane;
   View center_divider;
-  if (mode == DiffViewMode::SideBySide) {
+  if (frame.view_mode == DiffViewMode::SideBySide) {
     const EditorController orig_ctrl = session->OriginalController();
-    EditorOptions left_opts = session->MakePaneEditorOptions(options, DiffSide::Original);
+    EditorOptions left_opts = session->MakePaneEditorOptions(options, frame, DiffSide::Original);
     left_pane = CodeEditor(orig_ctrl, std::move(left_opts))
                     .On<EditorEvents::DocumentLoaded>([session] { session->OnOriginalLoaded(); })
                     .On<EditorEvents::TextChanged>([session](const TextChangedEvent& event) {
@@ -1446,12 +1730,12 @@ View DiffEditorView(DiffController controller, DiffOptions options) {
                       session->OnPaneScrolled(DiffSide::Original, event);
                     })
                     .With(Grow(1.0F))
-                    .Key("diff-original-" + std::to_string(revision));
-    center_divider = DiffDividerView(session, divider_width).Key("diff-divider");
+                    .Key("diff-original-" + std::to_string(frame.original_pane_revision));
+    center_divider = DiffDividerView(session, frame.divider_width).Key("diff-divider");
   }
 
   const EditorController mod_ctrl = session->ModifiedController();
-  EditorOptions right_opts = session->MakePaneEditorOptions(options, DiffSide::Modified);
+  EditorOptions right_opts = session->MakePaneEditorOptions(options, frame, DiffSide::Modified);
   View right_pane = CodeEditor(mod_ctrl, std::move(right_opts))
                         .On<EditorEvents::DocumentLoaded>([session] { session->OnModifiedLoaded(); })
                         .On<EditorEvents::TextChanged>([session](const TextChangedEvent& event) {
@@ -1465,7 +1749,7 @@ View DiffEditorView(DiffController controller, DiffOptions options) {
 
   return Row {std::move(left_pane), std::move(center_divider), std::move(right_pane)}.With(
       CrossAlign(CrossAxisAlignment::Stretch),
-      DiffHostBehavior{std::move(controller), std::move(session), std::move(options)});
+      DiffHostBehavior{std::move(controller), std::move(session), std::move(options), std::move(frame)});
 }
 
 }  // namespace
@@ -1476,8 +1760,14 @@ View DiffEditor(DiffController controller, DiffOptions options) {
   if (options.theme) {
     ValidateTheme(*options.theme);
   }
-  (void)ResolvePaneDocument(options.original.document);
-  (void)ResolvePaneDocument(options.modified.document);
+  if (const auto* document = std::get_if<Document>(&options.original.document);
+      document && document->GetLineCount() == 0) {
+    throw std::invalid_argument("DiffEditor document handle is empty");
+  }
+  if (const auto* document = std::get_if<Document>(&options.modified.document);
+      document && document->GetLineCount() == 0) {
+    throw std::invalid_argument("DiffEditor document handle is empty");
+  }
   return DiffEditorView(std::move(controller), std::move(options));
 }
 

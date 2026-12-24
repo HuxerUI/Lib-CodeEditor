@@ -38,7 +38,7 @@ struct EditorDiffBridge {
 
   static Vector<U8String> ExtractLines(const EditorController& controller);
 
-  static HashMap<size_t, Vector<StyleSpan>> ExtractSyntaxSpans(const EditorController& controller);
+  static HashMap<size_t, Vector<StyleSpan>> ExtractSyntaxSpans(const Document& document);
 };
 
 }  // namespace huxerui::codeeditor::detail

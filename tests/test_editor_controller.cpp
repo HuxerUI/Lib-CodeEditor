@@ -5,9 +5,12 @@
 #include <huxerui/modifier.h>
 #include <huxerui/testing/ui_test.h>
 
+#include "core/utility.h"
+
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <stdexcept>
 #include <thread>
@@ -2899,5 +2902,103 @@ TEST_CASE("DocumentSnapshot provides O(1) immutable views and large documents bo
     REQUIRE(scrolled_semantic.value.size() <= 8 * 1024);
     REQUIRE(scrolled_semantic.value.find("row_500_") != std::string::npos);
     REQUIRE(scrolled_semantic.value.find("row_0_") == std::string::npos);
+  }
+}
+
+TEST_CASE("CodeEditor and DiffEditor sanitize ill-formed UTF-8 and binary bytes at UI boundaries",
+          "[ui][unicode][semantics][diff]") {
+  const std::string bad_line =
+      std::string("hdr") + std::string("\0", 1) + "\xFF\xFE\x80\xC0\xAF\xED\xA0\x80\xE4\xB8" + "\xF0\x9F\x99\x82" + "tail";
+
+  SECTION("Small document: storage lossless, semantics/clipboard/inlay/inline-suggestion valid UTF-8") {
+    const ce::Document doc(bad_line + "\nsecond");
+    REQUIRE(doc.GetText() == bad_line + "\nsecond");
+
+    const ce::EditorController editor;
+    std::shared_ptr<Clipboard> clipboard;
+    const TestApplication app([&] {
+      clipboard = UseApplication().Clipboard();
+      return ce::CodeEditor(editor, {.document = doc});
+    });
+    UiTest ui(app.app, {.viewport = {640, 320}});
+    ui.UpdateWindowLifecycleState(WindowLifecycleState::Active);
+    ui.Pump();
+
+    // Exercise inlay hints and inline suggestions carrying raw invalid UTF-8 / NULs.
+    REQUIRE(editor.SetLineInlayHints(0, {ce::InlayHint::Text(1, std::string("bad\0\xFF", 5))}));
+    REQUIRE(editor.ShowInlineSuggestion({0, 1, std::string("ghost\0\xFE", 7)}));
+    ui.Pump();
+
+    // Semantics value must be valid, NUL-free UTF-8.
+    const auto semantic = ui.FindSemantics(UiSemanticSelector::Role(SemanticRole::TextField)).One();
+    REQUIRE(ce::StrUtil::isValidUTF8(semantic.value, false));
+    REQUIRE(semantic.value.find('\0') == std::string::npos);
+    REQUIRE(semantic.value.find("\xF0\x9F\x99\x82") != std::string::npos);
+
+    // CopyToClipboard must also hand valid, NUL-free UTF-8 to the platform clipboard.
+    REQUIRE(editor.SelectAll());
+    REQUIRE(editor.CopyToClipboard());
+    REQUIRE(clipboard);
+    const auto copied = clipboard->ReadText();
+    REQUIRE(copied.has_value());
+    REQUIRE(ce::StrUtil::isValidUTF8(*copied, false));
+    REQUIRE(copied->find('\0') == std::string::npos);
+  }
+
+  SECTION("Large file-backed document: bounded semantics window is valid UTF-8") {
+    const TemporaryDocumentFile source;
+    std::string large;
+    large.reserve(24 * 1024);
+    for (int i = 0; i < 600; ++i) {
+      large += bad_line;
+      large += "_row_";
+      large += std::to_string(i);
+      large.push_back('\n');
+    }
+    {
+      std::ofstream out(source.path, std::ios::binary | std::ios::trunc);
+      REQUIRE(out.is_open());
+      out.write(large.data(), static_cast<std::streamsize>(large.size()));
+      REQUIRE(out.good());
+    }
+    const auto doc = ce::Document::FromFile(source.file);
+    REQUIRE(doc.GetByteLength() == large.size());
+    REQUIRE(doc.GetText() == large);
+
+    const ce::EditorController editor;
+    const TestApplication app([&] { return ce::CodeEditor(editor, {.document = doc}); });
+    UiTest ui(app.app, {.viewport = {640, 320}});
+    ui.Pump();
+
+    const auto semantic = ui.FindSemantics(UiSemanticSelector::Role(SemanticRole::TextField)).One();
+    REQUIRE_FALSE(semantic.value.empty());
+    REQUIRE(semantic.value.size() <= 8 * 1024);
+    REQUIRE(ce::StrUtil::isValidUTF8(semantic.value, false));
+    REQUIRE(semantic.value.find('\0') == std::string::npos);
+  }
+
+  SECTION("DiffEditor renders and diffs ill-formed UTF-8 bytes without failing") {
+    const ce::DiffController diff;
+    const TestApplication app([&] {
+      ce::DiffOptions opts;
+      opts.original.document = bad_line + "\nunchanged";
+      opts.modified.document = bad_line + "_mod\nunchanged";
+      opts.diff_settings.recompute_debounce_ms = 0;
+      return ce::DiffEditor(diff, std::move(opts));
+    });
+    UiTest ui(app.app, {.viewport = {840, 320}});
+    ui.UpdateWindowLifecycleState(WindowLifecycleState::Active);
+    ui.Pump();
+    ui.Pump();
+
+    REQUIRE(diff.GetDiffResult().has_value());
+    REQUIRE(diff.GetDiffResult()->hunks.size() == 1);
+    REQUIRE(diff.GetOriginalDocument()->GetText() == bad_line + "\nunchanged");
+    const auto fields = ui.FindSemantics(UiSemanticSelector::Role(SemanticRole::TextField)).All();
+    REQUIRE(fields.size() == 2);
+    for (const auto& field : fields) {
+      REQUIRE(ce::StrUtil::isValidUTF8(field.value, false));
+      REQUIRE(field.value.find('\0') == std::string::npos);
+    }
   }
 }

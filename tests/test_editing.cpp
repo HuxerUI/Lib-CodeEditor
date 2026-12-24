@@ -149,12 +149,12 @@ TEST_CASE("Virtual wrap preserves text, cursor movement and backspace across a g
   REQUIRE(h.doc->getU8Text() == original);
 }
 
-// Fixed-column virtual wrapping can split a surrogate pair or a longer grapheme across rows.
 TEST_CASE("Virtual wrap keeps a surrogate pair together at a row boundary",
-          "[core][wrap][unicode][long_line][!shouldfail]") {
+          "[core][wrap][unicode][long_line]") {
   RequireWrappedCluster(kSmile);
 }
 
+// Fixed-column virtual wrapping can still split a multi-code-point grapheme across rows.
 TEST_CASE("Virtual wrap keeps extended graphemes on one row", "[core][wrap][unicode][long_line][!shouldfail]") {
   SECTION("combining accent") {
     RequireWrappedCluster(kAccent);

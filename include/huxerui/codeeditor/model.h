@@ -64,24 +64,33 @@ struct EditorControllerState;
 
 /// @brief Shared handle to editable document storage.
 ///
+/// Documents are expected to contain UTF-8 text; callers opening binary files
+/// should handle them at the application layer if text display is not desired.
+/// Storage retains raw bytes losslessly (supporting zero-copy memory mapping and
+/// preserving embedded NULs), while CodeEditor and DiffEditor sanitize any
+/// ill-formed UTF-8 bytes or NULs to U+FFFD at HuxerUI measurement, painting,
+/// clipboard, semantics, and IME boundaries.
+///
 /// Copies observe edits to the same document. Access a document on its editor's
 /// UI thread once it is loaded. Use CreateSnapshot() for an O(1) thread-safe
 /// immutable snapshot, or GetText() to materialize a full UTF-8 copy.
 class Document {
  public:
   /// @brief Creates an in-memory document.
-  /// @param text Initial UTF-8 contents.
+  /// @param text Initial UTF-8 text contents. Ill-formed UTF-8 bytes are retained in storage and displayed as U+FFFD.
   explicit Document(std::string text = {});
 
   /// @brief Opens a file-backed UTF-8 document with in-memory edits.
   /// @param file Readable local file accessible by path on the current platform.
-  /// @return A document backed by the file mapping for its lifetime.
+  /// @return A document backed by the file mapping for its lifetime. Raw bytes are retained without copying;
+  /// any ill-formed UTF-8 sequences are sanitized to U+FFFD at UI boundaries.
   static Document FromFile(const File& file);
 
   /// @brief Opens a read-only memory-mapped UTF-8 document from a platform FileReference.
   /// @param reference Readable ordinary file reference supplied by a picker or platform activation.
   /// @return A file-backed document, or an IoError when the reference cannot be memory-mapped directly
-  /// (for example on non-seekable providers or Web). Call from a worker thread when opening large files.
+  /// (for example on non-seekable providers or Web). Raw bytes are retained without copying; any ill-formed
+  /// UTF-8 sequences are sanitized to U+FFFD at UI boundaries. Call from a worker thread when opening large files.
   static IoResult<Document> FromFileReference(const FileReference& reference);
 
   /// Captures an O(1), immutable, thread-safe snapshot of the current document revision.

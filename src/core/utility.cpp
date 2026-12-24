@@ -56,6 +56,52 @@ inline uint16_t mask16(U16Char ch) {
   return static_cast<uint16_t>(ch) & 0xFFFFu;
 }
 
+// Returns the byte offset of the first ill-formed UTF-8 byte (or NUL when !allow_nul), or text.size() if all valid.
+size_t findFirstInvalidUtf8(std::string_view text, bool allow_nul) {
+  const auto* bytes = reinterpret_cast<const unsigned char*>(text.data());
+  const size_t len = text.size();
+  size_t i = 0;
+  while (i < len) {
+    const unsigned char b = bytes[i];
+    if (b < 0x80u) {
+      if (b == 0u && !allow_nul) return i;
+      ++i;
+    } else {
+      const size_t start = i;
+      bool valid = true;
+      decodeUtf8At(bytes, len, i, &valid);
+      if (!valid) return start;
+    }
+  }
+  return len;
+}
+
+U8String sanitizeUtf8FromOffset(std::string_view text, size_t first_invalid, bool replace_nul) {
+  U8String out;
+  out.reserve(text.size() + 16);
+  out.append(text.data(), first_invalid);
+  const auto* bytes = reinterpret_cast<const unsigned char*>(text.data());
+  const size_t len = text.size();
+  size_t i = first_invalid;
+  while (i < len) {
+    const unsigned char b = bytes[i];
+    if (b < 0x80u) {
+      if (b == 0u && replace_nul) {
+        StrUtil::utf8Append(0xFFFDu, out);
+      } else {
+        out.push_back(static_cast<char>(b));
+      }
+      ++i;
+    } else {
+      // decodeUtf8At maps each ill-formed byte to U+FFFD (1 UTF-16 code unit), preserving
+      // exact 1:1 UTF-16 offset alignment with PieceTree::utf16Length.
+      const uint32_t cp = decodeUtf8At(bytes, len, i);
+      StrUtil::utf8Append(cp, out);
+    }
+  }
+  return out;
+}
+
 }  // namespace
 
 #pragma region[Class: TimeUtil]
@@ -156,26 +202,38 @@ void StrUtil::convertUTF8ToUTF16(const U8String& utf8_str, U16Char** result) {
   *result = allocU16Chars(converted);
 }
 
-void StrUtil::convertUTF16ToUTF8(const U16String& utf16_str, U8String& result) {
-  convertUTF16ToUTF8(utf16_str.data(), utf16_str.size(), result);
+void StrUtil::convertUTF16ToUTF8(const U16String& utf16_str, U8String& result, bool replace_nul) {
+  convertUTF16ToUTF8(utf16_str.data(), utf16_str.size(), result, replace_nul);
 }
 
-void StrUtil::convertUTF16ToUTF8(const U16Char* data, size_t length, U8String& result) {
+void StrUtil::convertUTF16ToUTF8(const U16Char* data, size_t length, U8String& result, bool replace_nul) {
   result.clear();
   if (!data || length == 0) return;
   result.reserve(length);
   for (size_t i = 0; i < length; ++i) {
     uint32_t cp = mask16(data[i]);
     if (cp < 0x80u) {
-      result.push_back(static_cast<char>(cp));
+      if (cp == 0u && replace_nul) {
+        utf8Append(0xFFFDu, result);
+      } else {
+        result.push_back(static_cast<char>(cp));
+      }
       continue;
     }
-    if (cp >= 0xD800u && cp <= 0xDBFFu && i + 1 < length) {
-      const uint32_t low = mask16(data[i + 1]);
-      if (low >= 0xDC00u && low <= 0xDFFFu) {
-        cp = 0x10000u + ((cp - 0xD800u) << 10) + (low - 0xDC00u);
-        ++i;
+    if (cp >= 0xD800u && cp <= 0xDBFFu) {
+      if (i + 1 < length) {
+        const uint32_t low = mask16(data[i + 1]);
+        if (low >= 0xDC00u && low <= 0xDFFFu) {
+          cp = 0x10000u + ((cp - 0xD800u) << 10) + (low - 0xDC00u);
+          ++i;
+        } else {
+          cp = 0xFFFDu;
+        }
+      } else {
+        cp = 0xFFFDu;
       }
+    } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+      cp = 0xFFFDu;
     }
     utf8Append(cp, result);
   }
@@ -203,6 +261,27 @@ U16Char* StrUtil::allocU16Chars(const U16String& utf16_str) {
   return result;
 }
 
+bool StrUtil::isValidUTF8(std::string_view text, bool allow_nul) {
+  return findFirstInvalidUtf8(text, allow_nul) == text.size();
+}
+
+bool StrUtil::sanitizeUTF8InPlace(U8String& text, bool replace_nul) {
+  const size_t first = findFirstInvalidUtf8(text, !replace_nul);
+  if (first == text.size()) {
+    return false;
+  }
+  text = sanitizeUtf8FromOffset(text, first, replace_nul);
+  return true;
+}
+
+U8String StrUtil::sanitizeUTF8(std::string_view text, bool replace_nul) {
+  const size_t first = findFirstInvalidUtf8(text, !replace_nul);
+  if (first == text.size()) {
+    return U8String(text);
+  }
+  return sanitizeUtf8FromOffset(text, first, replace_nul);
+}
+
 uint32_t StrUtil::utf8Next(const char*& it, const char* end) {
   if (it == end) return 0;
   const auto remaining = static_cast<size_t>(end - it);
@@ -227,6 +306,9 @@ uint32_t StrUtil::utf8PeekNext(U8String::const_iterator it, U8String::const_iter
 }
 
 void StrUtil::utf8Append(uint32_t cp, U8String& out) {
+  if (cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu)) {
+    cp = 0xFFFDu;
+  }
   if (cp < 0x80u) {
     out.push_back(static_cast<char>(cp));
   } else if (cp < 0x800u) {

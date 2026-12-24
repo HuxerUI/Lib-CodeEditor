@@ -1068,3 +1068,239 @@ TEST_CASE("DiffEditor center divider button reverts hunk on pointer click", "[ui
   REQUIRE(diff.GetModifiedDocument()->GetLineText(1) == "old_line");
   REQUIRE(diff.GetDiffResult()->IsEmpty());
 }
+
+TEST_CASE("DiffEditor declarative updates defer events, tolerate State writes, and avoid double reload",
+          "[ui][diff][declarative]") {
+  const bool use_string_input = GENERATE(false, true);
+  const auto mode = GENERATE(ce::DiffViewMode::SideBySide, ce::DiffViewMode::Unified);
+  CAPTURE(use_string_input, mode);
+
+  const ce::DiffController diff;
+  std::function<void(int)> select_pair;
+  std::function<void()> bump_unrelated;
+  std::size_t diff_updated_count = 0;
+  std::size_t active_hunk_count = 0;
+  std::size_t observed_hunks = 0;
+  int composition_count = 0;
+
+  const ce::Document orig_doc_0("a\nold_0\nz");
+  const ce::Document mod_doc_0("a\nnew_0\nz");
+  const ce::Document orig_doc_1("a\nold_1\nmid\nold_2\nz");
+  const ce::Document mod_doc_1("a\nnew_1\nmid\nnew_2\nz");
+
+  const DiffUiTestApp app([&] {
+    ++composition_count;
+    const auto pair = UseState(0);
+    const auto unrelated = UseState(0);
+    const auto reported_hunks = UseState<std::size_t>(0);
+    const auto reported_active = UseState<std::optional<std::size_t>>(std::nullopt);
+    select_pair = [pair](int next) { pair = next; };
+    bump_unrelated = [unrelated] { unrelated = unrelated.Get() + 1; };
+    (void)unrelated.Get();
+    observed_hunks = reported_hunks.Get();
+
+    ce::DiffOptions opts;
+    if (use_string_input) {
+      opts.original.document = pair.Get() == 0 ? "a\nold_0\nz" : "a\nold_1\nmid\nold_2\nz";
+      opts.modified.document = pair.Get() == 0 ? "a\nnew_0\nz" : "a\nnew_1\nmid\nnew_2\nz";
+    } else {
+      opts.original.document = pair.Get() == 0 ? orig_doc_0 : orig_doc_1;
+      opts.modified.document = pair.Get() == 0 ? mod_doc_0 : mod_doc_1;
+    }
+    opts.diff_settings.view_mode = mode;
+    opts.diff_settings.recompute_debounce_ms = 0;
+
+    return ce::DiffEditor(diff, std::move(opts))
+        .On<ce::DiffEvents::DiffUpdated>([&, reported_hunks](const ce::DiffUpdatedEvent& event) {
+          ++diff_updated_count;
+          reported_hunks = event.result.hunks.size();
+        })
+        .On<ce::DiffEvents::ActiveHunkChanged>([&, reported_active](const ce::ActiveHunkChangedEvent& event) {
+          ++active_hunk_count;
+          reported_active = event.hunk_index;
+        });
+  });
+
+  UiTest ui(app.app, {.viewport = {840, 360}});
+  ui.UpdateWindowLifecycleState(WindowLifecycleState::Active);
+  ui.Pump();
+  ui.Pump();
+
+  REQUIRE(diff_updated_count == 1);
+  REQUIRE(observed_hunks == 1);
+  REQUIRE(diff.GetDiffResult()->hunks.size() == 1);
+
+  // Switch documents declaratively while DiffUpdated writes parent State<T> (triggering Pass N+1).
+  select_pair(1);
+  ui.Pump();
+  ui.Pump();
+
+  REQUIRE(diff_updated_count == 2);
+  REQUIRE(observed_hunks == 2);
+  REQUIRE(diff.GetDiffResult()->hunks.size() == 2);
+  REQUIRE(diff.GetModifiedDocument()->GetLineText(1) == "new_1");
+  REQUIRE(diff.GetModifiedEditor().GetDocument() == diff.GetModifiedDocument());
+  if (mode == ce::DiffViewMode::SideBySide) {
+    REQUIRE(diff.GetOriginalDocument()->GetLineText(1) == "old_1");
+    REQUIRE(diff.GetOriginalEditor().GetDocument() == diff.GetOriginalDocument());
+  }
+
+  // Verify Pass N+1 and subsequent unrelated recompositions do NOT reload the document or reset cursor/undo.
+  REQUIRE(diff.GetModifiedEditor().SetCursorPosition({2, 2}));
+  REQUIRE(diff.GetModifiedEditor().InsertText("X"));
+  REQUIRE(diff.GetModifiedEditor().CanUndo());
+  const auto updates_before_recompose = diff_updated_count;
+  bump_unrelated();
+  ui.Pump();
+  ui.Pump();
+
+  CHECK(diff_updated_count == updates_before_recompose);
+  CHECK(diff.GetModifiedEditor().GetDocument() == diff.GetModifiedDocument());
+  CHECK(diff.GetModifiedEditor().GetCursorPosition() == ce::TextPosition{2, 3});
+  CHECK(diff.GetModifiedEditor().CanUndo());
+  CHECK(diff.GetModifiedDocument()->GetLineText(2) == "miXd");
+}
+
+TEST_CASE("DiffEditor declarative updates sync language, metadata, key_map, mode, and cache provider factory",
+          "[ui][diff][declarative][providers]") {
+  struct InspectProvider final : ce::DecorationProvider {
+    explicit InspectProvider(ce::DiffSide side_arg, std::string tag_arg,
+                             std::vector<std::tuple<ce::DiffSide, std::string, std::string, std::string>>& log_arg)
+        : side(side_arg), tag(std::move(tag_arg)), log(log_arg) {}
+
+    std::set<ce::DecorationType> GetCapabilities() const override {
+      return {ce::DecorationType::SyntaxHighlight};
+    }
+
+    Task<void> ProvideDecorations(ce::DecorationContext context, ce::DecorationReceiver receiver) override {
+      const std::string lang = context.language_configuration ? context.language_configuration->language_id : "";
+      const std::string meta = context.editor_metadata.has_value() ? std::any_cast<std::string>(context.editor_metadata) : "";
+      log.emplace_back(side, tag, lang + ":" + meta, context.document.GetLineText(0));
+      ce::DecorationResult res;
+      res.syntax_spans.mode = ce::ApplyMode::Merge;
+      receiver.Accept(std::move(res));
+      co_return;
+    }
+
+    ce::DiffSide side;
+    std::string tag;
+    std::vector<std::tuple<ce::DiffSide, std::string, std::string, std::string>>& log;
+  };
+
+  const ce::DiffController diff;
+  std::vector<std::tuple<ce::DiffSide, std::string, std::string, std::string>> deco_log;
+  int factory_calls = 0;
+  int custom_command_calls = 0;
+  std::function<void(int)> set_stage;
+  std::function<void()> bump_unrelated;
+
+  auto lang_cpp = std::make_shared<ce::LanguageConfiguration>(ce::LanguageConfiguration{.language_id = "cpp"});
+  auto lang_py = std::make_shared<ce::LanguageConfiguration>(ce::LanguageConfiguration{.language_id = "python"});
+  auto meta_cpp = std::make_shared<ce::EditorMetadata>(std::string("a.cpp"));
+  auto meta_py = std::make_shared<ce::EditorMetadata>(std::string("b.py"));
+
+  auto key_map_v1 = std::make_shared<ce::EditorKeyMap>(ce::EditorKeyMap::DefaultKeyMap());
+  auto key_map_v2 = std::make_shared<ce::EditorKeyMap>(ce::EditorKeyMap::DefaultKeyMap());
+  key_map_v2->RegisterCommand(
+      {{ce::KeyModifier::CTRL, ce::KeyCode::K}},
+      [&](const ce::KeyBinding&, const ce::EditorController&) { ++custom_command_calls; });
+
+  const DiffUiTestApp app([&] {
+    const auto stage = UseState(0);
+    const auto unrelated = UseState(0);
+    set_stage = [stage](int next) { stage = next; };
+    bump_unrelated = [unrelated] { unrelated = unrelated.Get() + 1; };
+    (void)unrelated.Get();
+
+    ce::DiffOptions opts;
+    opts.diff_settings.recompute_debounce_ms = 0;
+    if (stage.Get() == 0) {
+      opts.original.document = "int old_fn();";
+      opts.modified.document = "int new_fn();";
+      opts.language_configuration = lang_cpp;
+      opts.metadata = meta_cpp;
+      opts.key_map = key_map_v1;
+      opts.diff_settings.view_mode = ce::DiffViewMode::SideBySide;
+    } else if (stage.Get() == 1) {
+      opts.original.document = "def old_fn(): pass";
+      opts.modified.document = "def new_fn(): pass";
+      opts.language_configuration = lang_py;
+      opts.metadata = meta_py;
+      opts.key_map = key_map_v2;
+      opts.diff_settings.view_mode = ce::DiffViewMode::SideBySide;
+    } else if (stage.Get() == 2) {
+      opts.original.document = "def old_fn(): pass";
+      opts.modified.document = "def new_fn(): pass";
+      opts.language_configuration = lang_py;
+      opts.metadata = meta_py;
+      opts.key_map = key_map_v2;
+      opts.diff_settings.view_mode = ce::DiffViewMode::Unified;
+    } else {
+      opts.original.document = "def old_fn(): pass";
+      opts.modified.document = "def new_fn(): pass";
+      opts.language_configuration = lang_py;
+      opts.metadata = meta_py;
+      opts.key_map = key_map_v2;
+      opts.diff_settings.view_mode = ce::DiffViewMode::Unified;
+      opts.diff_settings.show_gutter_markers = false;
+    }
+    const std::string tag = stage.Get() == 0 ? "cpp" : "py";
+    opts.decoration_provider_factory = [&, tag](ce::DiffSide side) {
+      ++factory_calls;
+      return std::vector<std::shared_ptr<ce::DecorationProvider>>{
+          std::make_shared<InspectProvider>(side, tag, deco_log)};
+    };
+    return ce::DiffEditor(diff, std::move(opts));
+  });
+
+  UiTest ui(app.app, {.viewport = {840, 360}});
+  ui.UpdateWindowLifecycleState(WindowLifecycleState::Active);
+  ui.PumpUntil([&] { return deco_log.size() >= 2; });
+  REQUIRE(factory_calls == 2);
+
+  // Unrelated parent recompositions must not re-invoke decoration_provider_factory.
+  bump_unrelated();
+  ui.Pump();
+  bump_unrelated();
+  ui.Pump();
+  REQUIRE(factory_calls == 2);
+
+  // Declaratively switch documents + language + metadata + key_map on the mounted DiffEditor.
+  deco_log.clear();
+  set_stage(1);
+  ui.PumpUntil([&] { return deco_log.size() >= 2; });
+  REQUIRE(factory_calls == 4);
+
+  // Every post-switch decoration request must pair the new language/metadata with the NEW document, never the old one.
+  for (const auto& [side, tag, lang_meta, first_line] : deco_log) {
+    CHECK(tag == "py");
+    CHECK(lang_meta == "python:b.py");
+    CHECK(first_line == (side == ce::DiffSide::Original ? "def old_fn(): pass" : "def new_fn(): pass"));
+  }
+
+  // Declaratively updated key_map must be active on the right pane.
+  ui.TapAt({650.0F, 40.0F}, {.device_kind = PointerDeviceKind::Mouse});
+  ui.Pump();
+  ui.SendKey({.type = KeyEventType::Down, .key = Key::K, .modifiers = {.control = true}});
+  ui.Pump();
+  REQUIRE(custom_command_calls == 1);
+
+  // Declarative SideBySide -> Unified must take effect in Pass N and stay Unified across unrelated recompositions.
+  set_stage(2);
+  ui.Pump();
+  REQUIRE(diff.GetViewMode() == ce::DiffViewMode::Unified);
+  REQUIRE_FALSE(diff.GetOriginalEditor().GetDocument());
+  bump_unrelated();
+  ui.Pump();
+  REQUIRE(diff.GetViewMode() == ce::DiffViewMode::Unified);
+  REQUIRE_FALSE(diff.GetOriginalEditor().GetDocument());
+
+  // Imperative SetViewMode(SideBySide) must survive a subsequent declarative change to an unrelated diff setting.
+  REQUIRE(diff.SetViewMode(ce::DiffViewMode::SideBySide));
+  ui.PumpUntil([&] { return diff.GetOriginalEditor().GetDocument().has_value(); });
+  set_stage(3);
+  ui.Pump();
+  REQUIRE(diff.GetViewMode() == ce::DiffViewMode::SideBySide);
+  REQUIRE_FALSE(diff.GetDiffSettings()->show_gutter_markers);
+  REQUIRE(diff.GetOriginalEditor().GetDocument().has_value());
+}
