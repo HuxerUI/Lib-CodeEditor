@@ -308,6 +308,11 @@ class EditorController {
   /// @param renderer Factory called on the UI thread. An empty factory restores the default rows.
   bool SetCompletionItemRenderer(CompletionItemRenderer renderer) const;
 
+  /// @brief Sets the View factory for the completion documentation panel.
+  /// @param renderer Factory called on the UI thread for the selected item.
+  /// Returning an empty View hides the panel for that item; an empty factory restores the built-in preview.
+  bool SetCompletionDocumentationRenderer(CompletionDocumentationRenderer renderer) const;
+
   /// @brief Sets the provider used to build the next context menu.
   /// @param provider Callback on the UI thread. An empty callback restores the default menu.
   bool SetContextMenuItemProvider(ContextMenuItemProvider provider) const;

@@ -109,6 +109,23 @@ ScrollbarConfig EditorSettings::DefaultScrollbarConfig() {
   };
 }
 
+CompletionPopupConfig EditorSettings::DefaultCompletionPopupConfig() {
+  if constexpr (kMobilePlatform) {
+    return {
+        .panel_width = 300.0F,
+        .max_visible_items = 4,
+        .show_documentation = false,
+        .documentation_width = 240.0F,
+    };
+  }
+  return {
+      .panel_width = 400.0F,
+      .max_visible_items = 8,
+      .show_documentation = true,
+      .documentation_width = 320.0F,
+  };
+}
+
 CoreOptions EditorOptions::DefaultCoreOptions() {
   return {.reveal_selection_end_on_select_all = kMobilePlatform};
 }

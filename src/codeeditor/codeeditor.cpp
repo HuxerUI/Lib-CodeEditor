@@ -281,8 +281,7 @@ const std::vector<std::pair<char32_t, char32_t>> kDefaultAutoClosingPairs = {
     {U'[', U']'},
 };
 
-// Completion panel dimensions follow SweetEditor's Android layout.
-constexpr float kCompletionPanelWidth = 300.0F;
+// Completion panel chrome metrics shared across desktop and mobile sizes.
 constexpr float kCompletionRowHeight = 32.0F;
 constexpr float kCompletionPanelPaddingH = 4.0F;
 constexpr float kCompletionPanelPaddingV = 6.0F;
@@ -292,10 +291,21 @@ constexpr float kCompletionColumnGap = 8.0F;
 constexpr float kCompletionGap = 4.0F;
 constexpr float kCompletionFramePadding = 8.0F;
 constexpr float kCompletionScrollbarSpace = 10.0F;
-constexpr std::size_t kCompletionMaxVisible = 4;
 constexpr float kCompletionLabelSize = 13.0F;
 constexpr float kCompletionDetailSize = 11.0F;
 constexpr float kCompletionBadgeFontSize = 10.0F;
+constexpr float kCompletionDocGap = 6.0F;
+constexpr float kCompletionDocPaddingH = 12.0F;
+constexpr float kCompletionDocPaddingV = 10.0F;
+constexpr float kCompletionMinDocWidth = 180.0F;
+constexpr float kCompletionDocDefaultMaxHeight = 268.0F;
+constexpr float kCompletionDocDetailSize = 12.0F;
+constexpr float kCompletionDocBodySize = 12.0F;
+
+std::string SanitizeMultilineUtf8(std::string_view text) {
+  if (StrUtil::isValidUTF8(text, false)) return std::string(text);
+  return StrUtil::sanitizeUTF8(text, true);
+}
 
 int32_t CompletionKindColor(CompletionItemKind kind) {
   switch (kind) {
@@ -424,6 +434,16 @@ View DefaultCompletionRow(const CompletionItem& item, const CompletionPopupColor
          Spacing(kCompletionColumnGap), CrossAlign(CrossAxisAlignment::Center));
 }
 
+View DefaultCompletionDocumentation(const CompletionItem& item, const CompletionPopupColors& colors) {
+  const std::string detail = SanitizeMultilineUtf8(item.detail);
+  const std::string documentation = SanitizeMultilineUtf8(item.documentation);
+  return Column {
+    detail.empty() ? View{} : Text(detail).Style({Font::Monospace(kCompletionDocDetailSize), colors.label}),
+    detail.empty() ? View{} : Row{}.With(Frame{.height = 1.0F}, Background(colors.border)),
+    Text(documentation).Style({Font::System(kCompletionDocBodySize), colors.detail}),
+  }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch), Focusable(false));
+}
+
 // A merged list references its provider batches. Late results can reorder rows without
 // copying edits or losing a resolved selection among overloads with identical labels.
 using CompletionList = std::vector<std::shared_ptr<CompletionItem>>;
@@ -433,18 +453,24 @@ struct CompletionPopupContent {
   std::size_t selected;
   CompletionItemRenderer renderer;
   CompletionPopupColors colors;
-  Size size;
+  Size list_size;
+  Size doc_size;
+  bool doc_on_left = false;
+  bool align_bottom = false;
+  View custom_doc;
   std::function<void(std::size_t)> accept;
 };
 
 [[huxerui::composable]]
 View CompletionPopupView(CompletionPopupContent content) {
   const auto scroll = UseScrollController();
+  const auto doc_scroll = UseScrollController();
   auto* measurer = &UseTextMeasurer();
-  const float list_height = content.size.height - 2.0F * kCompletionPanelPaddingV;
+  const float list_height = content.list_size.height - 2.0F * kCompletionPanelPaddingV;
   const float scrollbar_space = static_cast<float>(content.items->size()) * kCompletionRowHeight > list_height
       ? kCompletionScrollbarSpace : 0.0F;
-  const float row_width = content.size.width - 2.0F * kCompletionPanelPaddingH - scrollbar_space;
+  const float row_width = content.list_size.width - 2.0F * kCompletionPanelPaddingH - scrollbar_space;
+  const bool show_doc = content.doc_size.width > 0.0F && content.doc_size.height > 0.0F;
 
   Lifecycle([scroll, selected = content.selected, list_height] {
     const auto metrics = scroll.Metrics();
@@ -457,7 +483,20 @@ View CompletionPopupView(CompletionPopupContent content) {
     }
   }, content.items, content.selected, list_height);
 
-  return Column {
+  Lifecycle([doc_scroll] {
+    doc_scroll.ScrollTo(0.0F);
+  }, content.items, content.selected);
+
+  const ScrollBarStyle scrollbar_style{
+      .thickness = 4.0F,
+      .minimum_thumb_extent = 12.0F,
+      .margin = 2.0F,
+      .corner_radius = 2.0F,
+      .track_color = content.colors.scrollbar_track,
+      .thumb_color = content.colors.scrollbar_thumb,
+  };
+
+  View list_card = Column {
     VirtualList(content.items->size(), [content, measurer, row_width, scrollbar_space](std::size_t index) {
       const auto& item = *(*content.items)[index];
       const bool selected = index == content.selected;
@@ -475,16 +514,40 @@ View CompletionPopupView(CompletionPopupContent content) {
        .Key(index);
     }).ItemExtent(kCompletionRowHeight)
       .Controller(scroll)
-      .With(Grow(), ScrollBar{ScrollBarStyle{.thickness = 4.0F, .minimum_thumb_extent = 12.0F,
-                                            .margin = 2.0F, .corner_radius = 2.0F,
-                                            .track_color = content.colors.scrollbar_track,
-                                            .thumb_color = content.colors.scrollbar_thumb}},
-            Semantics{.role = SemanticRole::List}),
-  }.With(Frame{.width = content.size.width, .height = content.size.height},
+      .With(Grow(), ScrollBar{scrollbar_style}, Semantics{.role = SemanticRole::List}),
+  }.With(Frame{.width = content.list_size.width, .height = content.list_size.height},
          Padding(EdgeInsets::Symmetric(kCompletionPanelPaddingH, kCompletionPanelPaddingV)),
          CrossAlign(CrossAxisAlignment::Stretch), Background(content.colors.background),
          Border{content.colors.border}, CornerRadius(12.0F), ClipChildren(),
          Shadow{.color = Color::Rgb(0, 0, 0, 0.26F), .blur_radius = 10.0F});
+
+  View doc_card;
+  if (show_doc) {
+    const auto& selected_item = *(*content.items)[content.selected];
+    View doc_body = content.custom_doc ? content.custom_doc
+                                       : DefaultCompletionDocumentation(selected_item, content.colors);
+    doc_card = Column {
+      ScrollView(Column {
+        std::move(doc_body),
+      }.With(Padding(EdgeInsets::Symmetric(kCompletionDocPaddingH, kCompletionDocPaddingV)),
+             CrossAlign(CrossAxisAlignment::Stretch), Focusable(false)))
+          .Controller(doc_scroll)
+          .With(Grow(), ScrollBar{scrollbar_style}, Focusable(false)),
+    }.With(Frame{.width = content.doc_size.width, .height = content.doc_size.height},
+           CrossAlign(CrossAxisAlignment::Stretch), Background(content.colors.background),
+           Border{content.colors.border}, CornerRadius(12.0F), ClipChildren(), Focusable(false),
+           Shadow{.color = Color::Rgb(0, 0, 0, 0.26F), .blur_radius = 10.0F})
+     .Key("completion-doc");
+  }
+
+  // Keep a stable Row root and list key so toggling the documentation card preserves VirtualList scroll state.
+  return Row {
+    (show_doc && content.doc_on_left) ? doc_card : View{},
+    std::move(list_card).Key("completion-list"),
+    (show_doc && !content.doc_on_left) ? doc_card : View{},
+  }.With(Spacing(kCompletionDocGap),
+         CrossAlign(content.align_bottom ? CrossAxisAlignment::End : CrossAxisAlignment::Start),
+         Focusable(false));
 }
 
 // Converts "(){}[]" style pair strings into the core's bracket pair list.
@@ -860,6 +923,9 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
         next.decoration_overscan_viewport_multiplier != previous.decoration_overscan_viewport_multiplier) {
       RequestDecorations();
     }
+    if (!initial && next.completion_popup != previous.completion_popup && completion_.items) {
+      InvalidateCompletionPopup();
+    }
     return true;
   }
 
@@ -1198,10 +1264,16 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
       geometry_change_handler_();
     }
     UpdateSelectionMenu(result);
-    if (active_ && edited) {
-      if (core_->hasComposition()) DismissCompletion();
-      else RefreshCompletion(result);
+    const bool triggerable_edit = active_ && edited && !defer_events_ && !core_->hasComposition() &&
+                                  (result.source == EditorActionSource::KEYBOARD ||
+                                   result.source == EditorActionSource::IME);
+    if (active_ && edited && !triggerable_edit) {
+      DismissCompletion();
     }
+    const std::uint64_t doc_gen = document_generation_;
+    const std::uint64_t edit_gen = edit_generation_;
+    const std::uint64_t comp_gen = completion_generation_;
+    const TextPosition cursor_before_publish = core_->getCursorPosition();
     if (active_) {
       if (defer_events_) {
         pending_events_.push_back(result);
@@ -1209,6 +1281,14 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
       } else {
         PublishAction(result);
       }
+    }
+    // Trigger/retrigger completion AFTER TextChanged so hosts that synchronize edits to LSP
+    // (synchronously or via TaskScope::Launch/Post) enqueue didChange before ProvideCompletions.
+    // Skip if an event listener switched documents, edited text, moved the caret, or took over completion.
+    if (triggerable_edit && active_ && !core_->hasComposition() &&
+        document_generation_ == doc_gen && edit_generation_ == edit_gen &&
+        completion_generation_ == comp_gen && core_->getCursorPosition() == cursor_before_publish) {
+      RefreshCompletion(result);
     }
     return result.handled;
   }
@@ -1619,6 +1699,12 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     return true;
   }
 
+  bool SetCompletionDocumentationRenderer(CompletionDocumentationRenderer renderer) {
+    completion_doc_renderer_ = std::move(renderer);
+    if (completion_.items) InvalidateCompletionPopup();
+    return true;
+  }
+
   bool SetContextMenuProvider(ContextMenuItemProvider provider) {
     context_menu_provider_ = std::move(provider);
     return true;
@@ -1681,7 +1767,10 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
         !nonnegative(settings.scrollbar.thickness) || !nonnegative(settings.scrollbar.min_thumb) ||
         !nonnegative(settings.scrollbar.thumb_hit_padding) ||
         settings.decoration_scroll_refresh_min_interval_ms < 0 ||
-        !nonnegative(settings.decoration_overscan_viewport_multiplier)) {
+        !nonnegative(settings.decoration_overscan_viewport_multiplier) ||
+        !positive(settings.completion_popup.panel_width) ||
+        settings.completion_popup.max_visible_items == 0 ||
+        !positive(settings.completion_popup.documentation_width)) {
       throw std::invalid_argument("Invalid CodeEditor settings");
     }
   }
@@ -3034,31 +3123,94 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     }
     if (viewport_.width <= 0.0F || viewport_.height <= 0.0F) return;
     const Rect viewport{0.0F, 0.0F, viewport_.width, viewport_.height};
-    const Rect anchor = CursorRect().Intersection(viewport);
+    const Rect raw_anchor = CursorRect().Intersection(viewport);
+
+    auto& shown = completion_presentation_;
+    if (shown && !completion_popup_dirty_ && shown->raw_anchor == raw_anchor && shown->viewport == viewport) return;
+
+    const auto& config = settings_.completion_popup;
     const float vertical_padding = 2.0F * kCompletionPanelPaddingV;
-    const float below = viewport.height - anchor.y - anchor.height;
-    const float available = std::max(anchor.y, below) - kCompletionGap - kCompletionFramePadding - vertical_padding;
-    const float rows = std::min(static_cast<float>(std::min(completion_.items->size(), kCompletionMaxVisible)),
-                                std::max(1.0F, std::floor(available / kCompletionRowHeight)));
-    const Size size{
-        std::min(kCompletionPanelWidth, viewport.width - 2.0F * kCompletionFramePadding),
-        std::min(rows * kCompletionRowHeight + vertical_padding, viewport.height - 2.0F * kCompletionFramePadding),
+    const float below = viewport.height - raw_anchor.y - raw_anchor.height;
+    const float available_height = std::max(raw_anchor.y, below) - kCompletionGap - kCompletionFramePadding;
+    const float max_popup_height = std::min(available_height, viewport.height - 2.0F * kCompletionFramePadding);
+    const float list_available = max_popup_height - vertical_padding;
+    const float rows = std::min(static_cast<float>(std::min(completion_.items->size(), config.max_visible_items)),
+                                std::max(1.0F, std::floor(list_available / kCompletionRowHeight)));
+    const float usable_width = viewport.width - 2.0F * kCompletionFramePadding;
+    const Size list_size{
+        std::min(config.panel_width, usable_width),
+        std::min(rows * kCompletionRowHeight + vertical_padding, max_popup_height),
     };
-    if (anchor.IsEmpty() || size.width <= 2.0F * kCompletionPanelPaddingH + kCompletionScrollbarSpace ||
-        size.height <= vertical_padding) {
+    if (raw_anchor.IsEmpty() || list_size.width <= 2.0F * kCompletionPanelPaddingH + kCompletionScrollbarSpace ||
+        list_size.height <= vertical_padding) {
       DismissCompletion();
       return;
     }
 
-    auto& shown = completion_presentation_;
-    if (shown && shown->anchor != anchor) {
-      if (popup_.UpdateAnchor(shown->layer, anchor)) {
-        shown->anchor = anchor;
+    const CompletionItem& selected_item = *(*completion_.items)[completion_.selected];
+    View custom_doc;
+    bool wants_doc = false;
+    if (config.show_documentation) {
+      if (completion_doc_renderer_) {
+        try {
+          custom_doc = completion_doc_renderer_(selected_item);
+        } catch (const std::exception& error) {
+          std::fprintf(stderr, "CodeEditor completion documentation renderer: %s\n", error.what());
+        } catch (...) {
+          std::fputs("CodeEditor completion documentation renderer failed\n", stderr);
+        }
+        wants_doc = static_cast<bool>(custom_doc);
+      } else {
+        wants_doc = !selected_item.documentation.empty();
+      }
+    }
+
+    // Keep the candidate list anchored to the caret column regardless of whether the side
+    // documentation panel opens on the right or flips to the left near the right viewport edge.
+    const float list_left = std::clamp(
+        raw_anchor.x, kCompletionFramePadding,
+        std::max(kCompletionFramePadding, viewport.width - kCompletionFramePadding - list_size.width));
+    Size doc_size;
+    bool doc_on_left = false;
+    if (wants_doc) {
+      const float right_avail = (viewport.width - kCompletionFramePadding) - (list_left + list_size.width) - kCompletionDocGap;
+      const float left_avail = (list_left - kCompletionFramePadding) - kCompletionDocGap;
+      const float min_doc_width = std::min(config.documentation_width, kCompletionMinDocWidth);
+      const bool prefer_right = right_avail >= config.documentation_width || right_avail >= left_avail;
+      const float chosen_avail = prefer_right ? right_avail : left_avail;
+      if (chosen_avail >= min_doc_width) {
+        doc_on_left = !prefer_right;
+        const float doc_width = std::min(config.documentation_width, chosen_avail);
+        const float doc_preferred_height = std::max(
+            list_size.height,
+            std::min(static_cast<float>(config.max_visible_items) * kCompletionRowHeight + vertical_padding,
+                     kCompletionDocDefaultMaxHeight));
+        doc_size = {doc_width, std::min(doc_preferred_height, max_popup_height)};
+      }
+    }
+
+    const float total_height = std::max(list_size.height, doc_size.height);
+    const bool align_bottom = below < total_height + kCompletionGap + kCompletionFramePadding && raw_anchor.y > below;
+    Rect effective_anchor = raw_anchor;
+    if (doc_size.width > 0.0F && doc_on_left) {
+      effective_anchor.x = list_left - doc_size.width - kCompletionDocGap;
+    }
+
+    if (shown && shown->effective_anchor != effective_anchor) {
+      if (popup_.UpdateAnchor(shown->layer, effective_anchor)) {
+        shown->effective_anchor = effective_anchor;
+        shown->raw_anchor = raw_anchor;
+        shown->viewport = viewport;
       } else {
         shown.reset();
       }
     }
-    if (shown && !completion_popup_dirty_ && shown->size == size) return;
+    if (shown && !completion_popup_dirty_ && shown->list_size == list_size && shown->doc_size == doc_size &&
+        shown->doc_on_left == doc_on_left && shown->align_bottom == align_bottom) {
+      shown->raw_anchor = raw_anchor;
+      shown->viewport = viewport;
+      return;
+    }
 
     const auto weak = weak_from_this();
     const auto items = completion_.items;
@@ -3069,7 +3221,11 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
         .colors = {theme_.completion_bg_color, theme_.completion_border_color, theme_.completion_selected_bg_color,
                    theme_.completion_label_color, theme_.completion_detail_color, theme_.scrollbar_track_color,
                    theme_.scrollbar_thumb_color},
-        .size = size,
+        .list_size = list_size,
+        .doc_size = doc_size,
+        .doc_on_left = doc_on_left,
+        .align_bottom = align_bottom,
+        .custom_doc = std::move(custom_doc),
         .accept = [weak, items](std::size_t index) {
           const auto editor = weak.lock();
           if (editor && editor->active_ && editor->completion_.items == items) {
@@ -3080,9 +3236,15 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     };
     ViewFactory factory = [content] { return CompletionPopupView(content); };
     if (shown && popup_.Update(shown->layer, factory)) {
-      shown->size = size;
+      shown->raw_anchor = raw_anchor;
+      shown->effective_anchor = effective_anchor;
+      shown->viewport = viewport;
+      shown->list_size = list_size;
+      shown->doc_size = doc_size;
+      shown->doc_on_left = doc_on_left;
+      shown->align_bottom = align_bottom;
     } else {
-      const auto layer = popup_.ShowAtAnchor(editor_anchor_, anchor, std::move(factory), {
+      const auto layer = popup_.ShowAtAnchor(editor_anchor_, effective_anchor, std::move(factory), {
           .gap = kCompletionGap,
           .viewport_margin = kCompletionFramePadding,
           .retain_anchor_focus = true,
@@ -3090,7 +3252,8 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
             if (const auto editor = weak.lock()) editor->DismissCompletion();
           },
       });
-      shown = CompletionPresentation{layer, anchor, size};
+      shown = CompletionPresentation{layer, raw_anchor, effective_anchor, viewport, list_size, doc_size,
+                                     doc_on_left, align_bottom};
     }
     completion_popup_dirty_ = false;
   }
@@ -3169,8 +3332,13 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
   };
   struct CompletionPresentation {
     LayerId layer;
-    Rect anchor;
-    Size size;
+    Rect raw_anchor;
+    Rect effective_anchor;
+    Rect viewport;
+    Size list_size;
+    Size doc_size;
+    bool doc_on_left = false;
+    bool align_bottom = false;
   };
   CompletionState completion_;
   std::optional<CompletionPresentation> completion_presentation_;
@@ -3179,6 +3347,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
   std::vector<std::shared_ptr<CompletionResult>> completion_results_;
   std::vector<TaskHandle> completion_tasks_;
   CompletionItemRenderer completion_renderer_;
+  CompletionDocumentationRenderer completion_doc_renderer_;
   std::uint64_t completion_generation_ = 0;
   std::vector<std::shared_ptr<NewLineActionProvider>> newline_providers_;
 
@@ -3369,6 +3538,12 @@ bool EditorController::DismissCompletion() const {
 
 bool EditorController::SetCompletionItemRenderer(CompletionItemRenderer renderer) const {
   return state_->Invoke([&](EditorSession& editor) { return editor.SetCompletionRenderer(std::move(renderer)); });
+}
+
+bool EditorController::SetCompletionDocumentationRenderer(CompletionDocumentationRenderer renderer) const {
+  return state_->Invoke([&](EditorSession& editor) {
+    return editor.SetCompletionDocumentationRenderer(std::move(renderer));
+  });
 }
 
 bool EditorController::SetContextMenuItemProvider(ContextMenuItemProvider provider) const {

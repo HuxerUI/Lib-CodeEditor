@@ -198,6 +198,24 @@ class DocumentSnapshot {
   friend struct detail::DocumentAccess;
 };
 
+/// @brief Dimensions and documentation preview settings for the completion popup.
+struct CompletionPopupConfig {
+  /// Preferred width of the completion candidate list in logical layout units.
+  /// Clamped to the available viewport width when smaller.
+  float panel_width = 400.0F;
+  /// Maximum number of candidate rows shown before scrolling.
+  /// Clamped to the available vertical space around the caret.
+  std::size_t max_visible_items = 8;
+  /// Whether to show a side documentation panel when the selected item supplies
+  /// documentation or a custom documentation renderer returns content.
+  bool show_documentation = true;
+  /// Preferred width of the side documentation panel in logical layout units.
+  /// Shrinks gracefully or hides when the viewport lacks horizontal space.
+  float documentation_width = 320.0F;
+
+  bool operator==(const CompletionPopupConfig&) const = default;
+};
+
 /// @brief Value snapshot of the editor's layout, editing, and interaction settings.
 struct EditorSettings {
   /// Positive base font size in logical layout units before applying scale.
@@ -252,12 +270,17 @@ struct EditorSettings {
   std::int64_t decoration_scroll_refresh_min_interval_ms = 16;
   /// Extra decoration analysis range on each side, measured in visible line counts.
   float decoration_overscan_viewport_multiplier = 1.5F;
+  /// Dimensions and documentation preview policy for the code completion popup.
+  /// Defaults to 400x8 rows with documentation enabled on desktop and Web, and
+  /// 300x4 rows without a side documentation panel on Android and iOS.
+  CompletionPopupConfig completion_popup = DefaultCompletionPopupConfig();
 
   bool operator==(const EditorSettings&) const = default;
 
  private:
   static bool DefaultGutterSticky();
   static ScrollbarConfig DefaultScrollbarConfig();
+  static CompletionPopupConfig DefaultCompletionPopupConfig();
 };
 
 /// @brief UI-thread access to settings for one mounted editor.

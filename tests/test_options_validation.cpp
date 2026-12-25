@@ -10,6 +10,9 @@ TEST_CASE("CodeEditor rejects invalid declarative settings before mounting") {
   SECTION("tab stop") { options.settings.tab_size = 0; }
   SECTION("line spacing") { options.settings.line_spacing_mult = -1; }
   SECTION("decoration interval") { options.settings.decoration_scroll_refresh_min_interval_ms = -1; }
+  SECTION("completion panel width") { options.settings.completion_popup.panel_width = 0.0F; }
+  SECTION("completion max visible items") { options.settings.completion_popup.max_visible_items = 0; }
+  SECTION("completion documentation width") { options.settings.completion_popup.documentation_width = -10.0F; }
   REQUIRE_THROWS_AS(ce::CodeEditor(ce::EditorController{}, options), std::invalid_argument);
 }
 

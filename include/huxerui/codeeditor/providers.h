@@ -350,7 +350,7 @@ struct CompletionItem {
   std::string sort_key;
   /// Category used to choose a visual indicator.
   CompletionItemKind kind = CompletionItemKind::Text;
-  /// Plain text or Markdown source for a custom completion renderer.
+  /// Plain text or Markdown source shown in the completion documentation panel or a custom renderer.
   std::string documentation;
   /// Optional deferred details. Acceptance waits for this task so imports and insertion share one undo step.
   std::function<Task<CompletionDetails>()> resolve;
@@ -409,6 +409,13 @@ class CompletionProvider {
 /// non-focusable content to keep keyboard input on the editor. The item is
 /// borrowed for the call. Capture any data the returned View needs by value.
 using CompletionItemRenderer = std::function<View(const CompletionItem&, bool selected)>;
+
+/// Builds the content of the completion documentation panel on the UI thread.
+///
+/// Return an empty View to hide the documentation panel for the selected item.
+/// Return non-focusable content to keep keyboard input on the editor. The item
+/// is borrowed for the call. Capture any data the returned View needs by value.
+using CompletionDocumentationRenderer = std::function<View(const CompletionItem&)>;
 
 /// @brief Context supplied when the editor handles a newline command.
 struct NewLineContext {

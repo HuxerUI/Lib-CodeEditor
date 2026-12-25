@@ -3339,3 +3339,224 @@ TEST_CASE("PushDecorationProvider replays pre-mount snapshots, applies synchrono
   CHECK(editor.GetLinkTargetAt({2, 1}).empty());
   CHECK(editor.GetLinkTargetAt({2, 6}) == "pull-link");
 }
+
+TEST_CASE("TextChanged publishes before completion triggers and respects listener re-entrancy",
+          "[ui][completion][events]") {
+  struct TracingProvider final : ce::CompletionProvider {
+    std::vector<std::string>* trace = nullptr;
+    int provided = 0;
+
+    bool IsTriggerCharacter(std::string_view character) const override {
+      if (character == ".") {
+        trace->push_back("is-trigger");
+        return true;
+      }
+      return false;
+    }
+
+    Task<ce::CompletionResult> ProvideCompletions(ce::CompletionContext) override {
+      trace->push_back("provide-completions");
+      ++provided;
+      co_return ce::CompletionResult{.items = {{.label = "size"}}};
+    }
+  };
+
+  std::vector<std::string> trace;
+  const ce::EditorController editor;
+  const auto provider = std::make_shared<TracingProvider>();
+  provider->trace = &trace;
+  bool hijack_in_listener = false;
+  std::optional<TaskScope> app_tasks;
+
+  const TestApplication app([&] {
+    app_tasks = UseTaskScope();
+    return ce::CodeEditor(editor, {.document = "obj", .completion_providers = {provider}})
+        .On<ce::EditorEvents::TextChanged>([&](const ce::TextChangedEvent&) {
+          trace.push_back("text-changed");
+          if (hijack_in_listener) {
+            REQUIRE(editor.SetCursorPosition({0, 0}));
+            return;
+          }
+          app_tasks->Post([&] { trace.push_back("async-did-change"); });
+        });
+  });
+
+  UiTest ui(app.app, {.viewport = {600, 300}});
+  ui.TapAt({80, 12});
+  REQUIRE(editor.SetCursorPosition({0, 3}));
+
+  const auto type_text = [&](std::string text) {
+    const auto input = ui.ActiveTextInput();
+    REQUIRE(input);
+    const TextInputCommand command{.kind = TextInputCommandKind::CommitText, .text = std::move(text)};
+    REQUIRE(ui.SendTextInput({input->session_id, {command}}).result_code == TextInputResultCode::Ok);
+  };
+
+  // TextChanged runs synchronously first, and tasks queued inside it run in FIFO order before ProvideCompletions.
+  type_text(".");
+  ui.PumpUntil([&] { return provider->provided == 1; });
+  REQUIRE(trace == std::vector<std::string>{
+      "text-changed", "is-trigger", "async-did-change", "provide-completions"});
+
+  // If a TextChanged listener moves the caret, outer Dispatch skips the stale trigger.
+  trace.clear();
+  hijack_in_listener = true;
+  REQUIRE(editor.SetCursorPosition({0, 4}));
+  type_text(".");
+  ui.Pump();
+  ui.Pump();
+  CHECK(provider->provided == 1);
+  CHECK(trace == std::vector<std::string>{"text-changed"});
+}
+
+TEST_CASE("CompletionPopupConfig controls visible rows and width and applies live updates",
+          "[ui][completion][popup]") {
+  const ce::EditorSettings defaults;
+#if !defined(__ANDROID__) && !(defined(__APPLE__) && TARGET_OS_IOS)
+  CHECK(defaults.completion_popup.panel_width == Catch::Approx(400.0F));
+  CHECK(defaults.completion_popup.max_visible_items == 8);
+  CHECK(defaults.completion_popup.show_documentation);
+  CHECK(defaults.completion_popup.documentation_width == Catch::Approx(320.0F));
+#endif
+
+  const ce::EditorController editor;
+  const TestApplication app([&] { return ce::CodeEditor(editor, {.document = "obj."}); });
+  UiTest ui(app.app, {.viewport = {900, 520}});
+  ui.TapAt({80, 12});
+  REQUIRE(editor.SetCursorPosition({0, 4}));
+
+  std::vector<ce::CompletionItem> items;
+  items.reserve(12);
+  for (int i = 0; i < 12; ++i) {
+    const std::string idx = (i < 10 ? "0" : "") + std::to_string(i);
+    items.push_back({.label = "item_" + idx, .detail = "int()", .sort_key = idx});
+  }
+  REQUIRE(editor.ShowCompletionItems(std::move(items)));
+  ui.PumpUntil([&] { return ui.Find(UiSelector::Text("item_00")).Exists(); });
+  ui.Pump(300ms);
+  ui.Pump();
+
+  const auto list_bounds = [&] {
+    return ui.FindSemantics(UiSemanticSelector::Role(SemanticRole::List)).One().bounds;
+  };
+  const auto default_bounds = list_bounds();
+  CHECK(default_bounds.width == Catch::Approx(392.0F).margin(4.0F));
+  CHECK(default_bounds.height == Catch::Approx(8.0F * 32.0F).margin(4.0F));
+  CHECK(ui.Find(UiSelector::Text("item_07")).One().in_viewport);
+
+  // Live settings update expands width and visible rows immediately.
+  auto settings = *editor.GetSettings()->Get();
+  settings.completion_popup.panel_width = 440.0F;
+  settings.completion_popup.max_visible_items = 10;
+  REQUIRE(editor.GetSettings()->Apply(settings));
+  ui.Pump();
+  ui.Pump();
+  const auto larger_bounds = list_bounds();
+  CHECK(larger_bounds.width > default_bounds.width + 30.0F);
+  CHECK(larger_bounds.height == Catch::Approx(10.0F * 32.0F).margin(4.0F));
+  CHECK(ui.Find(UiSelector::Text("item_09")).One().in_viewport);
+
+  // Shrinking settings clamps visible rows and panel width immediately.
+  settings.completion_popup.panel_width = 260.0F;
+  settings.completion_popup.max_visible_items = 3;
+  REQUIRE(editor.GetSettings()->Apply(settings));
+  ui.Pump();
+  ui.Pump();
+  const auto smaller_bounds = list_bounds();
+  CHECK(smaller_bounds.width < default_bounds.width - 100.0F);
+  CHECK(smaller_bounds.height == Catch::Approx(3.0F * 32.0F).margin(4.0F));
+}
+
+TEST_CASE("Completion documentation panel shows resolved docs, flips left near right edge without moving list, "
+          "and supports custom renderer",
+          "[ui][completion][documentation]") {
+  const ce::EditorController editor;
+  const std::string line = std::string(96, 'a');
+  const TestApplication app([&] { return ce::CodeEditor(editor, {.document = line}); });
+  UiTest ui(app.app, {.viewport = {900, 420}});
+  ui.TapAt({80, 12});
+  REQUIRE(editor.SetCursorPosition({0, 2}));
+
+  auto make_items = [] {
+    ce::CompletionItem resolved_item{
+        .label = "gamma",
+        .sort_key = "c",
+        .resolve = []() -> Task<ce::CompletionDetails> {
+          co_return ce::CompletionDetails{
+              .detail = "void gamma(int count)",
+              .documentation = "Resolved gamma documentation body",
+          };
+        },
+    };
+    return std::vector<ce::CompletionItem>{
+        {.label = "alpha",
+         .detail = "int alpha(int x)",
+         .sort_key = "a",
+         .documentation = "Alpha documentation body"},
+        {.label = "beta", .detail = "void beta()", .sort_key = "b"},
+        std::move(resolved_item),
+    };
+  };
+
+  REQUIRE(editor.ShowCompletionItems(make_items()));
+  ui.PumpUntil([&] { return ui.Find(UiSelector::Text("Alpha documentation body")).Exists(); });
+  ui.Pump(300ms);
+  ui.Pump();
+
+  const auto list_bounds = [&] {
+    return ui.FindSemantics(UiSemanticSelector::Role(SemanticRole::List)).One().bounds;
+  };
+  const auto right_list_x = list_bounds().x;
+  const auto right_doc_bounds = ui.Find(UiSelector::Text("Alpha documentation body")).One().bounds;
+  CHECK(right_doc_bounds.x > right_list_x);
+
+  // Switching to an item without documentation hides the panel without shifting the list.
+  ui.PressKey(Key::ArrowDown);
+  ui.PumpUntil([&] { return !ui.Find(UiSelector::Text("Alpha documentation body")).Exists(); });
+  ui.Pump();
+  CHECK(list_bounds().x == Catch::Approx(right_list_x).margin(1.0F));
+
+  // Switching to a deferred item triggers resolve() and populates the documentation panel.
+  ui.PressKey(Key::ArrowDown);
+  ui.PumpUntil([&] { return ui.Find(UiSelector::Text("Resolved gamma documentation body")).Exists(); });
+  CHECK(ui.Find(UiSelector::Text("void gamma(int count)")).Exists());
+
+  // Near the right viewport edge, the doc panel flips to the left while keeping the list x fixed.
+  REQUIRE(editor.DismissCompletion());
+  REQUIRE(editor.SetCursorPosition({0, 88}));
+  ui.Pump();
+  REQUIRE(editor.ShowCompletionItems(make_items()));
+  ui.PumpUntil([&] { return ui.Find(UiSelector::Text("Alpha documentation body")).Exists(); });
+  ui.Pump(300ms);
+  ui.Pump();
+  const auto flipped_list_bounds = list_bounds();
+  const auto left_doc_bounds = ui.Find(UiSelector::Text("Alpha documentation body")).One().bounds;
+  CHECK(left_doc_bounds.x < flipped_list_bounds.x);
+
+  ui.PressKey(Key::ArrowDown);
+  ui.PumpUntil([&] { return !ui.Find(UiSelector::Text("Alpha documentation body")).Exists(); });
+  ui.Pump();
+  CHECK(list_bounds().x == Catch::Approx(flipped_list_bounds.x).margin(1.0F));
+
+  // Custom documentation renderer overrides built-in text and hides when returning an empty View.
+  REQUIRE(editor.SetCompletionDocumentationRenderer([](const ce::CompletionItem& item) -> View {
+    if (item.label == "alpha") return Text("CUSTOM:" + item.label);
+    return {};
+  }));
+  ui.PressKey(Key::ArrowUp);
+  ui.PumpUntil([&] { return ui.Find(UiSelector::Text("CUSTOM:alpha")).Exists(); });
+  CHECK_FALSE(ui.Find(UiSelector::Text("Alpha documentation body")).Exists());
+
+  ui.PressKey(Key::ArrowDown);
+  ui.PumpUntil([&] { return !ui.Find(UiSelector::Text("CUSTOM:alpha")).Exists(); });
+
+  // Clearing the custom renderer restores the built-in documentation preview; disabling hides it.
+  REQUIRE(editor.SetCompletionDocumentationRenderer({}));
+  ui.PressKey(Key::ArrowUp);
+  ui.PumpUntil([&] { return ui.Find(UiSelector::Text("Alpha documentation body")).Exists(); });
+
+  auto settings = *editor.GetSettings()->Get();
+  settings.completion_popup.show_documentation = false;
+  REQUIRE(editor.GetSettings()->Apply(settings));
+  ui.PumpUntil([&] { return !ui.Find(UiSelector::Text("Alpha documentation body")).Exists(); });
+}
