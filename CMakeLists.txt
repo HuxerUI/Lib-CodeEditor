@@ -169,7 +169,7 @@ if (HUXERUI_CODEEDITOR_BUILD_TESTS)
                 huxerui_use_library(codeeditor_lsp_tests
                         TARGET HuxerUI::LocalNetwork
                         URL "https://github.com/HuxerUI/Lib-LocalNetwork.git"
-                        COMMIT "df1a7e87d7c367b32333fc702ab0edfad7551fae"
+                        COMMIT "a48215c82e8bd9ef8cbb0533fbf546efd51f6bf2"
                 )
             endif ()
             target_sources(codeeditor_lsp_tests PRIVATE tests/test_lsp_tcp.cpp)

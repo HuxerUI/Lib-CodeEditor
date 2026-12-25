@@ -633,7 +633,7 @@ View SearchPanel(DemoSearch search, State<std::size_t> document_revision, bool d
   }.With(Padding(EdgeInsets::Symmetric(8.0F, 6.0F)), Spacing(5.0F),
          CrossAlign(CrossAxisAlignment::Stretch),
          Background(colors.surface_container_high),
-         Border{.color = colors.outline, .width = 1.0F},
+         Border(colors.outline, 1.0F),
          CornerRadius(6.0F),
          Shadow{.color = Color::Rgb(0, 0, 0, dark ? 0.36F : 0.12F), .blur_radius = 12.0F});
 
@@ -702,7 +702,7 @@ View GotoLinePanel(State<bool> open, State<TextEditingValue> input, ViewHandle f
   }.With(Frame{.width = 296.0F}, Padding(EdgeInsets::Symmetric(8.0F, 6.0F)), Spacing(5.0F),
          CrossAlign(CrossAxisAlignment::Stretch),
          Background(colors.surface_container_high),
-         Border{.color = colors.outline, .width = 1.0F},
+         Border(colors.outline, 1.0F),
          CornerRadius(6.0F),
          Shadow{.color = Color::Rgb(0, 0, 0, dark ? 0.36F : 0.12F), .blur_radius = 12.0F});
 }
@@ -1540,7 +1540,7 @@ View EditorWorkbench(State<DemoSettings> settings, DemoSearch search, State<bool
           }.With(Spacing(8.0F), Padding(EdgeInsets::Symmetric(12.0F, 8.0F)),
                  CrossAlign(CrossAxisAlignment::Center),
                  Background(colors.surface_container_high),
-                 Border{.color = colors.outline, .width = 1.0F},
+                 Border(colors.outline, 1.0F),
                  CornerRadius(6.0F)),
         }.With(Align(HorizontalAlignment::Center, VerticalAlignment::Center));
 
@@ -1550,11 +1550,11 @@ View EditorWorkbench(State<DemoSettings> settings, DemoSearch search, State<bool
               .Style({Font::System(13.0F).WithWeight(FontWeight::Medium), colors.on_surface})
               .With(Padding(EdgeInsets::Symmetric(16.0F, 10.0F)),
                     Background(colors.surface_container_high),
-                    Border{.color = colors.primary, .width = 1.0F},
+                    Border(colors.primary, 1.0F),
                     CornerRadius(6.0F)),
         }.With(Align(HorizontalAlignment::Center, VerticalAlignment::Center),
                Background(WithOpacity(colors.primary_container, 0.22F)),
-               Border{.color = colors.primary, .width = 1.5F})
+               Border(colors.primary, 1.5F))
       : View{};
 
   View editor_stage = Stack {

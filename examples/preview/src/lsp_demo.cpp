@@ -215,7 +215,7 @@ View TipCard(std::string text, std::optional<ce::LspParameterOffsets> active = {
     Text(label).Style({Font::Monospace(12.0F), colors.on_surface}).LineLimit(9).Overflow(TextOverflow::Ellipsis),
     hint.empty() ? View{} : Text(hint).Style({Font::System(11.0F), colors.on_surface_variant}),
   }.With(Frame{.max_width = 440.0F}, Padding(10.0F), Spacing(4.0F), Background(colors.surface_container_high),
-         Border{.color = colors.outline, .width = 1.0F}, CornerRadius(6.0F));
+         Border(colors.outline, 1.0F), CornerRadius(6.0F));
 }
 
 }  // namespace
@@ -387,7 +387,7 @@ View DialogPanel(std::string title, std::vector<View> rows) {
     Text(title).Style({Font::System(18.0F).WithWeight(FontWeight::SemiBold), colors.on_surface}),
     Views(std::move(rows)),
   }.With(Frame{.width = 480.0F}, Padding(18.0F), Spacing(12.0F), CrossAlign(CrossAxisAlignment::Stretch),
-         Background(colors.surface_container), Border{.color = colors.outline, .width = 1.0F}, CornerRadius(6.0F));
+         Background(colors.surface_container), Border(colors.outline, 1.0F), CornerRadius(6.0F));
 }
 
 [[huxerui::composable]]
