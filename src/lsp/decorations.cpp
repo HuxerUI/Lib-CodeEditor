@@ -157,6 +157,10 @@ class OccurrenceProvider final : public DecorationProvider {
 
   std::set<DecorationType> GetCapabilities() const override { return {DecorationType::DocumentHighlight}; }
 
+  DecorationTrigger GetTriggers() const override {
+    return DecorationTrigger::TextChange | DecorationTrigger::ViewportChange | DecorationTrigger::CursorChange;
+  }
+
   Task<void> ProvideDecorations(DecorationContext context, DecorationReceiver receiver) override {
     auto doc = document_.lock();
     if (!doc || !doc->Current() || receiver.IsCancelled()) co_return;
@@ -268,6 +272,9 @@ LineDecorations<InlayHint> DecodeInlayHints(const DocumentSnapshot& snapshot, co
 }
 
 void LspDocument::InstallDecorations() {
+  diagnostic_provider =
+      std::make_shared<PushDecorationProvider>(std::set<DecorationType>{DecorationType::Diagnostic});
+  editor.AddDecorationProvider(diagnostic_provider);
   if (auto provider = CreateSemanticProvider(*this)) decorations.push_back(std::move(provider));
   if (options.inlay_hints && session->Supports("inlayHintProvider")) {
     decorations.push_back(std::make_shared<ViewportDecorations>(weak_from_this(), DecorationType::InlayHint));
@@ -281,13 +288,17 @@ void LspDocument::InstallDecorations() {
 
 void LspDocument::RefreshDecorations(DecorationType type) {
   // Indexing may change decorations without changing the text. Only retire
-  // the requested family's cache, keeping the other valid for the next frame.
+  // the requested family's cache and refresh that provider alone.
   for (const auto& provider : decorations) {
-    if (provider->Invalidate(type)) editor.RequestDecorationRefresh();
+    if (provider->Invalidate(type)) editor.RequestDecorationRefresh(provider);
   }
 }
 
 void LspDocument::RemoveDecorations() {
+  if (diagnostic_provider) editor.RemoveDecorationProvider(diagnostic_provider);
+  diagnostic_provider.reset();
+  if (fold_provider) editor.RemoveDecorationProvider(fold_provider);
+  fold_provider.reset();
   if (occurrences) editor.RemoveDecorationProvider(occurrences);
   occurrences.reset();
   for (const auto& provider : decorations) editor.RemoveDecorationProvider(provider);

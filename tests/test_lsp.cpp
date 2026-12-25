@@ -179,7 +179,12 @@ TEST_CASE("Folding refresh keeps nested collapse state and ignores obsolete requ
 
 TEST_CASE("Unsupported folding leaves application folds alone", "[lsp][folds]") {
   WithDocument("incremental", "a\nb", [](auto& binding, const auto& editor) -> Task<void> {
-    REQUIRE(editor.SetFoldRegions({{0, 1}}));
+    const auto folds = std::make_shared<ce::PushDecorationProvider>(
+        std::set<ce::DecorationType>{ce::DecorationType::FoldRegion});
+    REQUIRE(editor.AddDecorationProvider(folds));
+    ce::DecorationResult result;
+    result.fold_regions.values = {{0, 1}};
+    folds->Publish(std::move(result));
     REQUIRE(editor.FoldAt(0));
     auto updated = co_await binding.RefreshFoldingRangesAsync();
     CHECK_FALSE(updated);
@@ -315,7 +320,12 @@ TEST_CASE("CodeLens queries preserve arguments and resolve only requested curren
     CHECK(resolved->item->command_id == "refs");
     CHECK(resolved->item->text == "2 references");
     CHECK(resolved->arguments_json == R"([42,{"line":0}])");
-    REQUIRE(editor.SetBatchLineCodeLens({{0, {*lenses[0].item, *resolved->item}}}));
+    const auto lens_provider = std::make_shared<ce::PushDecorationProvider>(
+        std::set<ce::DecorationType>{ce::DecorationType::CodeLens});
+    REQUIRE(editor.AddDecorationProvider(lens_provider));
+    ce::DecorationResult lens_result;
+    lens_result.code_lens_items.values[0] = {*lenses[0].item, *resolved->item};
+    lens_provider->Publish(std::move(lens_result));
     auto changed = co_await binding.ResolveCodeLensAsync(lenses[2]);
     CHECK_FALSE(changed);
     CHECK_FALSE(editor.CanUndo());

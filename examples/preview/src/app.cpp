@@ -1084,6 +1084,7 @@ ce::EditorOptions MakeEditorOptions(
     const FontFamily& font_family,
     State<std::vector<std::size_t>> breakpoints,
     std::map<std::string, std::shared_ptr<demo::SweetLineDecorationProvider>>& provider_cache,
+    const std::shared_ptr<ce::PushDecorationProvider>& breakpoint_backgrounds,
     const std::shared_ptr<DemoCompletionProvider>& completion,
     demo::SweetLineDecorationProvider::TruncationCallback on_truncation_changed
 ) {
@@ -1115,6 +1116,7 @@ ce::EditorOptions MakeEditorOptions(
     it->second->SetSyntaxEnabled(settings.syntax_enabled);
   }
   options.decoration_providers.push_back(it->second);
+  options.decoration_providers.push_back(breakpoint_backgrounds);
   options.theme = settings.dark ? ce::EditorTheme::Dark() : ce::EditorTheme::Light();
   options.settings.font_family = font_family;
   options.settings.wrap_mode = settings.wrap ? ce::WrapMode::WORD_BREAK : ce::WrapMode::NONE;
@@ -1166,6 +1168,8 @@ View EditorWorkbench(State<DemoSettings> settings, DemoSearch search, State<bool
   const auto file_drop_hover = UseState(false);
 
   const std::shared_ptr<ProvidersByKey> providers = UseState(std::make_shared<ProvidersByKey>());
+  const std::shared_ptr<ce::PushDecorationProvider> breakpoint_backgrounds = UseState(
+      std::make_shared<ce::PushDecorationProvider>(std::set<ce::DecorationType>{ce::DecorationType::LineBackground}));
   const std::shared_ptr<DemoCompletionProvider> completion = UseState(std::make_shared<DemoCompletionProvider>());
 #ifdef CODEEDITOR_PREVIEW_LSP
   const auto language_server = UseState(std::shared_ptr<demo::LspDemo>{});
@@ -1194,8 +1198,8 @@ View EditorWorkbench(State<DemoSettings> settings, DemoSearch search, State<bool
   const bool dark = settings->dark;
 
   const auto commit_sample = [active_sample, search, goto_open, diff_controller_state, diff_mount_id, editor_mount_id,
-                              diff_stats, breakpoints, cursor, selection, history, live_line_count, live_byte_length,
-                              syntax_truncation, providers, sidebar_open,
+                              diff_stats, breakpoints, breakpoint_backgrounds, cursor, selection, history,
+                              live_line_count, live_byte_length, syntax_truncation, providers, sidebar_open,
 #ifdef CODEEDITOR_PREVIEW_LSP
                               language_server,
 #endif
@@ -1211,6 +1215,7 @@ View EditorWorkbench(State<DemoSettings> settings, DemoSearch search, State<bool
     if (search.Mode() != SearchMode::Closed) search.Close();
     goto_open = false;
     breakpoints = std::vector<std::size_t>{};
+    breakpoint_backgrounds->Clear();
     cursor = ce::TextPosition{};
     selection = std::nullopt;
     history = EditHistory{};
@@ -1356,7 +1361,7 @@ View EditorWorkbench(State<DemoSettings> settings, DemoSearch search, State<bool
 
   const FontFamily font_family = settings->maple ? LoadMapleFamily(settings->ligatures) : FontFamily::Monospace();
   auto options = MakeEditorOptions(
-      *sample, settings, font_family, breakpoints, *providers, completion,
+      *sample, settings, font_family, breakpoints, *providers, breakpoint_backgrounds, completion,
       [active_sample, syntax_truncation, sample_id = sample->id](const demo::SyntaxTruncationStatus& status) {
         if (active_sample.Get() && active_sample.Get()->id == sample_id) {
           syntax_truncation = status;
@@ -1465,22 +1470,25 @@ View EditorWorkbench(State<DemoSettings> settings, DemoSearch search, State<bool
         .On<ce::EditorEvents::CodeLensClicked>([status = search.status](const ce::CodeLensClickEvent& event) {
           status = event.command_id + " (Ln " + std::to_string(event.line + 1) + ")";
         })
-        .On<ce::EditorEvents::GutterClicked>([status = search.status, breakpoints, editor](
+        .On<ce::EditorEvents::GutterClicked>([status = search.status, breakpoints, breakpoint_backgrounds, editor](
                                                  const ce::GutterClickEvent& event) {
           std::vector<std::size_t> lines = breakpoints;
           const auto found = std::find(lines.begin(), lines.end(), event.line);
           if (found == lines.end()) {
             lines.push_back(event.line);
-            editor.SetLineBackground(
-                event.line, {Color::Rgb(244, 63, 94, 0.14F), Color::Rgb(244, 63, 94, 0.24F)});
             status = "Breakpoint: Ln " + std::to_string(event.line + 1);
           } else {
             lines.erase(found);
-            editor.SetLineBackground(event.line, {});
             status = "Cleared breakpoint: Ln " + std::to_string(event.line + 1);
           }
+          ce::DecorationResult backgrounds;
+          const ce::LineBackground style{Color::Rgb(244, 63, 94, 0.14F), Color::Rgb(244, 63, 94, 0.24F)};
+          for (std::size_t line : lines) {
+            backgrounds.line_backgrounds.values[line] = style;
+          }
+          breakpoint_backgrounds->Publish(std::move(backgrounds));
           breakpoints = std::move(lines);
-          editor.RequestDecorationRefresh();
+          editor.RequestDecorationRefresh(ce::DecorationType::GutterIcon);
         })
         .On<ce::EditorEvents::InlayHintClicked>([status = search.status](const ce::InlayHintClickEvent& event) {
           status = "Inlay: Ln " + std::to_string(event.line + 1) + ", Col " + std::to_string(event.column + 1);

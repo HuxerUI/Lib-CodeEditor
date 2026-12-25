@@ -251,17 +251,28 @@ class EditorController {
   /// @brief Returns a copy of the provider metadata, or an empty std::any when absent.
   EditorMetadata GetMetadata() const;
 
-  /// @brief Registers a provider and schedules a decoration refresh.
+  /// @brief Registers a provider and schedules an initial decoration request (or attaches a PushDecorationProvider).
   /// @param provider Shared provider instance with declared decoration capabilities.
   /// @return True if registered. Empty or already registered instances return false.
   bool AddDecorationProvider(std::shared_ptr<DecorationProvider> provider) const;
 
-  /// @brief Unregisters a provider, clears its declared decoration families, and refreshes remaining providers.
+  /// @brief Unregisters a provider, cancels its request, and removes its decorations without disturbing other providers.
   /// @param provider The registered instance to remove.
   bool RemoveDecorationProvider(const std::shared_ptr<DecorationProvider>& provider) const;
 
-  /// @brief Retires outstanding decoration requests and schedules a fresh request for the viewport.
+  /// @brief Retires outstanding decoration requests across all pull-based providers and schedules fresh requests.
+  /// Attached PushDecorationProvider instances keep their current state until Publish() or Clear().
   bool RequestDecorationRefresh() const;
+
+  /// @brief Retires outstanding requests for pull-based providers advertising @p type and schedules fresh requests.
+  /// @param type Decoration family to refresh.
+  /// @return True if the editor session is active and at least one registered provider advertises @p type.
+  bool RequestDecorationRefresh(DecorationType type) const;
+
+  /// @brief Retires any outstanding request for @p provider and schedules a fresh request for it alone.
+  /// @param provider Registered decoration provider to refresh.
+  /// @return True if the editor session is active and @p provider is registered.
+  bool RequestDecorationRefresh(const std::shared_ptr<DecorationProvider>& provider) const;
 
   /// @brief Registers a source for subsequent completion requests.
   /// @param provider Shared provider instance. Empty or already registered instances are rejected.
@@ -324,146 +335,6 @@ class EditorController {
   /// @brief Registers several text styles together.
   /// @param styles Style definitions keyed by the IDs referenced by StyleSpan.
   bool RegisterBatchTextStyles(std::map<std::uint32_t, EditorTextStyle> styles) const;
-
-  /// @brief Replaces one layer of highlight spans on a line.
-  /// @param line Zero-based logical line.
-  /// @param layer Highlight layer to update.
-  /// @param spans UTF-16 spans and their style IDs. An empty list clears the layer on the line.
-  bool SetLineSpans(std::size_t line, SpanLayer layer, std::vector<StyleSpan> spans) const;
-
-  /// @brief Replaces one layer of highlight spans on the supplied lines.
-  /// @param layer Highlight layer to update.
-  /// @param spans Replacement spans keyed by logical line. An empty list clears that line's layer.
-  bool SetBatchLineSpans(SpanLayer layer, LineDecorations<StyleSpan> spans) const;
-
-  /// @brief Replaces inlay hints on a logical line.
-  /// @param line Zero-based line to update.
-  /// @param hints Replacement decorations. An empty list clears this family on the line.
-  bool SetLineInlayHints(std::size_t line, std::vector<InlayHint> hints) const;
-
-  /// @brief Replaces inlay hints on the supplied lines.
-  /// @param hints Replacements keyed by logical line. An empty list clears the family on that line.
-  bool SetBatchLineInlayHints(LineDecorations<InlayHint> hints) const;
-
-  /// @brief Replaces phantom text on a logical line.
-  /// @param line Zero-based line to update.
-  /// @param phantoms Replacement decorations. An empty list clears this family on the line.
-  bool SetLinePhantomTexts(std::size_t line, std::vector<PhantomText> phantoms) const;
-
-  /// @brief Replaces phantom text on the supplied lines.
-  /// @param phantoms Replacements keyed by logical line. An empty list clears the family on that line.
-  bool SetBatchLinePhantomTexts(LineDecorations<PhantomText> phantoms) const;
-
-  /// @brief Replaces gutter icons on a logical line.
-  /// @param line Zero-based line to update.
-  /// @param icons Replacement decorations. An empty list clears this family on the line.
-  bool SetLineGutterIcons(std::size_t line, std::vector<GutterIcon> icons) const;
-
-  /// @brief Replaces gutter icons on the supplied lines.
-  /// @param icons Replacements keyed by logical line. An empty list clears the family on that line.
-  bool SetBatchLineGutterIcons(LineDecorations<GutterIcon> icons) const;
-
-  /// @brief Sets or clears full-row background colors on a logical line.
-  /// @param line Zero-based line to update.
-  /// @param background Text-area and optional gutter background colors. Transparent colors clear the line.
-  bool SetLineBackground(std::size_t line, LineBackground background) const;
-
-  /// @brief Sets or clears full-row background colors on the supplied lines.
-  /// @param backgrounds Replacement backgrounds keyed by logical line. Transparent colors clear that line.
-  bool SetBatchLineBackgrounds(std::map<std::size_t, LineBackground> backgrounds) const;
-
-  /// @brief Replaces code lens items on a logical line.
-  /// @param line Zero-based line to update.
-  /// @param items Replacement decorations. An empty list clears this family on the line.
-  bool SetLineCodeLens(std::size_t line, std::vector<CodeLensItem> items) const;
-
-  /// @brief Replaces code lens items on the supplied lines.
-  /// @param items Replacements keyed by logical line. An empty list clears the family on that line.
-  bool SetBatchLineCodeLens(LineDecorations<CodeLensItem> items) const;
-
-  /// @brief Replaces link ranges on a logical line.
-  /// @param line Zero-based line to update.
-  /// @param links Replacement decorations. An empty list clears this family on the line.
-  bool SetLineLinks(std::size_t line, std::vector<LinkSpan> links) const;
-
-  /// @brief Replaces link ranges on the supplied lines.
-  /// @param links Replacements keyed by logical line. An empty list clears the family on that line.
-  bool SetBatchLineLinks(LineDecorations<LinkSpan> links) const;
-
-  /// @brief Replaces diagnostics on a logical line.
-  /// @param line Zero-based line to update.
-  /// @param diagnostics Replacement decorations. An empty list clears this family on the line.
-  bool SetLineDiagnostics(std::size_t line, std::vector<Diagnostic> diagnostics) const;
-
-  /// @brief Replaces diagnostics on the supplied lines.
-  /// @param diagnostics Replacements keyed by logical line. An empty list clears the family on that line.
-  bool SetBatchLineDiagnostics(LineDecorations<Diagnostic> diagnostics) const;
-
-  /// @brief Replaces occurrence highlights on a logical line.
-  /// Changing the text anywhere in the document clears all occurrence highlights, including during Undo() and Redo().
-  /// @param line Zero-based line to update.
-  /// @param highlights Replacement decorations. An empty list clears this family on the line.
-  bool SetLineDocumentHighlights(std::size_t line, std::vector<DocumentHighlight> highlights) const;
-
-  /// @brief Replaces occurrence highlights on the supplied lines.
-  /// Changing the text anywhere in the document clears all occurrence highlights, including during Undo() and Redo().
-  /// @param highlights Replacements keyed by logical line. An empty list clears the family on that line.
-  bool SetBatchLineDocumentHighlights(LineDecorations<DocumentHighlight> highlights) const;
-
-  /// @brief Replaces the document's indent guides.
-  /// @param guides Guide ranges in document coordinates.
-  bool SetIndentGuides(std::vector<IndentGuide> guides) const;
-
-  /// @brief Replaces the document's bracket guides.
-  /// @param guides Parent, branch, and end positions in document coordinates.
-  bool SetBracketGuides(std::vector<BracketGuide> guides) const;
-
-  /// @brief Replaces the document's control-flow guides.
-  /// @param guides Guide endpoints in document coordinates.
-  bool SetFlowGuides(std::vector<FlowGuide> guides) const;
-
-  /// @brief Replaces the document's separator guides.
-  /// @param guides Separator positions and styles for individual logical lines.
-  bool SetSeparatorGuides(std::vector<SeparatorGuide> guides) const;
-
-  /// @brief Replaces the document's fold regions.
-  /// @param regions Fold start and end lines.
-  bool SetFoldRegions(std::vector<FoldRegion> regions) const;
-
-  /// @brief Clears document highlight spans.
-  /// @param layer Layer to clear. An empty value clears all span layers.
-  bool ClearHighlights(std::optional<SpanLayer> layer = std::nullopt) const;
-
-  /// @brief Removes the document's inlay hints.
-  bool ClearInlayHints() const;
-
-  /// @brief Removes phantom text decorations.
-  bool ClearPhantomTexts() const;
-
-  /// @brief Removes the document's gutter icons.
-  bool ClearGutterIcons() const;
-
-  /// @brief Removes the document's explicit line background colors.
-  bool ClearLineBackgrounds() const;
-
-  /// @brief Removes the document's code lens items.
-  bool ClearCodeLens() const;
-
-  /// @brief Removes link decorations.
-  bool ClearLinks() const;
-
-  /// @brief Removes indent, bracket, control-flow, and separator guides.
-  bool ClearGuides() const;
-
-  /// @brief Removes the document's diagnostic ranges.
-  bool ClearDiagnostics() const;
-
-  /// @brief Removes the document's occurrence highlights.
-  bool ClearDocumentHighlights() const;
-
-  /// @brief Clears the decorations currently applied to the document.
-  /// Registered providers can publish new decorations on later requests.
-  bool ClearAllDecorations() const;
 
   /// @brief Returns the inclusive range of logical lines in the viewport.
   /// @return An empty range when the viewport or session is unavailable.

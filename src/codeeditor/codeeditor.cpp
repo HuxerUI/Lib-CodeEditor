@@ -649,8 +649,10 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
 
   void Close() {
     active_ = false;
+    closed_ = true;
     text_input_->Detach();
-    CancelDecorations();
+    CancelAllDecorations();
+    decoration_pipeline_.ResetDocument();
     CancelPendingDiff();
     DismissCompletion();
     HideMenus();
@@ -773,7 +775,8 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     DismissCompletion();
     DismissInlineSuggestion();
     HideMenus();
-    CancelDecorations();
+    CancelAllDecorations();
+    decoration_pipeline_.ResetDocument();
     ++document_generation_;
     previous_requested_revision_ = edit_generation_;
     pending_changes_.clear();
@@ -1159,7 +1162,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     const bool moving = result.hasActiveInteraction() || result.needsViewportMotion();
     if (moving != viewport_in_motion_) {
       viewport_in_motion_ = moving;
-      if (!moving) decorations_pending_ = true;
+      if (!moving) ScheduleMatchingSlots(DecorationTrigger::ViewportChange);
       Invalidate();
     }
     if (result.pointer_cursor_changed && set_cursor_) {
@@ -1171,11 +1174,13 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     if (edited) {
       ++edit_generation_;
       pending_changes_.insert(pending_changes_.end(), result.text_changes.begin(), result.text_changes.end());
+      decoration_pipeline_.AdjustForEdit(result.text_changes);
+      ScheduleMatchingSlots(DecorationTrigger::TextChange);
       if (invalidate_semantics_) invalidate_semantics_();
+    } else if (result.selection_changed || result.cursor_changed) {
+      ScheduleMatchingSlots(DecorationTrigger::CursorChange);
     }
     if (result.selection_changed || result.cursor_changed || edited) {
-      CancelDecorations();
-      decorations_pending_ = true;
       blink_on_ = true;
       blink_deadline_ = frame_time_ + 0.5;
       if (!edited && result.cursor_changed) DismissCompletion();
@@ -1321,7 +1326,6 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
         HideSelectionMenu(SelectionMenuPhase::Pending);
         selection_menu_deadline_ = frame_time_ + 0.10;
       }
-      decorations_pending_ = true;
       if (geometry_change_handler_) geometry_change_handler_();
     }
     return RebuildModel();
@@ -1342,7 +1346,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     RebuildModel();
     UpdateCompletionPopup();
     const double decoration_interval = settings_.decoration_scroll_refresh_min_interval_ms / 1000.0;
-    if (decorations_pending_ && !core_->getVisibleLineRange().isEmpty() &&
+    if (HasPendingDecorationSlots() && !core_->getVisibleLineRange().isEmpty() &&
         (!viewport_in_motion_ || now >= last_decoration_time_ + decoration_interval)) {
       RefreshDecorations();
     }
@@ -1351,7 +1355,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     double wake = std::numeric_limits<double>::infinity();
     if (animation_) wake = std::min(wake, animation_deadline_ - now);
     if (focused_) wake = std::min(wake, blink_deadline_ - now);
-    if (decorations_pending_ && !core_->getVisibleLineRange().isEmpty()) {
+    if (HasPendingDecorationSlots() && !core_->getVisibleLineRange().isEmpty()) {
       wake = std::min(wake, last_decoration_time_ + decoration_interval - now);
     }
     if (selection_menu_phase_ == SelectionMenuPhase::Pending) wake = std::min(wake, selection_menu_deadline_ - now);
@@ -1479,10 +1483,12 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
   }
 
   bool AddDecorationProvider(std::shared_ptr<DecorationProvider> provider) {
-    if (!provider || std::ranges::find(decoration_providers_, provider) != decoration_providers_.end()) return false;
+    if (!provider || FindDecorationSlot(provider) != nullptr) return false;
     std::set<DecorationType> types;
+    DecorationTrigger triggers = DecorationTrigger::TextChange | DecorationTrigger::ViewportChange;
     try {
       types = provider->GetCapabilities();
+      triggers = provider->GetTriggers();
     } catch (const std::exception& error) {
       std::fprintf(stderr, "CodeEditor decoration provider capabilities: %s\n", error.what());
       return false;
@@ -1490,27 +1496,65 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
       std::fputs("CodeEditor decoration provider capabilities failed\n", stderr);
       return false;
     }
-    decoration_providers_.push_back(std::move(provider));
-    decoration_capabilities_.push_back(std::move(types));
-    return RequestDecorations();
+    // When a DecorationType transitions from 1 provider to 2+, refresh the existing
+    // provider once so its retained slot populates for flicker-free merging.
+    for (DecorationType type : types) {
+      if (decoration_pipeline_.ProviderCount(type) == 1) {
+        for (auto& existing : decoration_slots_) {
+          if (existing.capabilities.contains(type)) ScheduleSlot(existing);
+        }
+      }
+    }
+    const std::uint64_t id = ++next_decoration_slot_id_;
+    decoration_pipeline_.AddProvider(id, types);
+    decoration_slots_.push_back(DecorationSlot{
+        .id = id,
+        .provider = std::move(provider),
+        .capabilities = std::move(types),
+        .triggers = triggers,
+        .pending = true,
+    });
+    if (auto* push = dynamic_cast<PushDecorationProvider*>(decoration_slots_.back().provider.get())) {
+      AttachPushSlot(decoration_slots_.back(), *push);
+    }
+    Invalidate();
+    return true;
   }
 
   bool RemoveDecorationProvider(const std::shared_ptr<DecorationProvider>& provider) {
-    const auto found = std::ranges::find(decoration_providers_, provider);
-    if (found == decoration_providers_.end()) return false;
-    const auto types = decoration_capabilities_.begin() + (found - decoration_providers_.begin());
-    for (auto type : *types) {
-      detail::DecorationBatch::Clear(type, *core_, [this](const auto& result) { Dispatch(result); });
-    }
-    decoration_capabilities_.erase(types);
-    decoration_providers_.erase(found);
-    return RequestDecorations();
+    const auto found = std::ranges::find_if(
+        decoration_slots_, [&](const DecorationSlot& slot) { return slot.provider == provider; });
+    if (found == decoration_slots_.end()) return false;
+    const std::uint64_t id = found->id;
+    CancelSlot(*found);
+    decoration_slots_.erase(found);
+    decoration_pipeline_.RemoveProvider(id, *core_, *document_, [this](const auto& result) { Dispatch(result); });
+    return true;
   }
 
   bool RequestDecorations() {
-    CancelDecorations();
-    decorations_pending_ = true;
+    for (auto& slot : decoration_slots_) ScheduleSlot(slot);
+    if (decoration_slots_.empty()) pending_changes_.clear();
     Invalidate();
+    return true;
+  }
+
+  bool RequestDecorations(DecorationType type) {
+    bool matched = false;
+    for (auto& slot : decoration_slots_) {
+      if (slot.capabilities.contains(type)) {
+        ScheduleSlot(slot);
+        matched = true;
+      }
+    }
+    return matched;
+  }
+
+  bool RequestDecorations(const std::shared_ptr<DecorationProvider>& provider) {
+    if (!provider) return false;
+    DecorationSlot* slot = FindDecorationSlot(provider);
+    if (!slot) return false;
+    ScheduleSlot(*slot);
     return true;
   }
 
@@ -1819,8 +1863,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
       const auto visible = core_->getVisibleLineRange();
       if (visible.start != last_visible_range_.start || visible.end != last_visible_range_.end) {
         last_visible_range_ = visible;
-        CancelDecorations();
-        decorations_pending_ = true;
+        ScheduleMatchingSlots(DecorationTrigger::ViewportChange);
       }
     }
     if (inline_suggestion_) inline_rect_ = PositionRect({inline_suggestion_->line, inline_suggestion_->column});
@@ -1913,13 +1956,92 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     return {{last, CaretAffinity::UPSTREAM}};
   }
 
-  void CancelDecorations() {
-    for (const auto& receiver : decoration_receivers_) detail::DecorationReceiverAccess::Cancel(receiver);
-    decoration_receivers_.clear();
-    for (const auto& task : decoration_tasks_) task.Cancel();
-    decoration_tasks_.clear();
-    decoration_batch_.reset();
-    ++decoration_generation_;
+  struct DecorationSlot {
+    std::uint64_t id = 0;
+    std::shared_ptr<DecorationProvider> provider;
+    std::set<DecorationType> capabilities;
+    DecorationTrigger triggers = DecorationTrigger::TextChange | DecorationTrigger::ViewportChange;
+    std::optional<TaskHandle> task;
+    std::optional<DecorationReceiver> receiver;
+    std::uint64_t generation = 0;
+    IntRange request_visible;
+    bool pending = false;
+  };
+
+  static bool HasTrigger(DecorationTrigger mask, DecorationTrigger flag) noexcept {
+    return (static_cast<std::uint8_t>(mask) & static_cast<std::uint8_t>(flag)) != 0;
+  }
+
+  DecorationSlot* FindDecorationSlot(const std::shared_ptr<DecorationProvider>& provider) {
+    const auto it = std::ranges::find_if(
+        decoration_slots_, [&](const DecorationSlot& slot) { return slot.provider == provider; });
+    return it != decoration_slots_.end() ? &(*it) : nullptr;
+  }
+
+  DecorationSlot* FindDecorationSlot(std::uint64_t id) {
+    const auto it = std::ranges::find_if(decoration_slots_, [id](const DecorationSlot& slot) { return slot.id == id; });
+    return it != decoration_slots_.end() ? &(*it) : nullptr;
+  }
+
+  bool HasPendingDecorationSlots() const {
+    return std::ranges::any_of(decoration_slots_, &DecorationSlot::pending);
+  }
+
+  void CancelSlot(DecorationSlot& slot) {
+    if (slot.receiver) {
+      detail::DecorationReceiverAccess::Cancel(*slot.receiver);
+      slot.receiver.reset();
+    }
+    if (slot.task) {
+      slot.task->Cancel();
+      slot.task.reset();
+    }
+    ++slot.generation;
+  }
+
+  void AttachPushSlot(DecorationSlot& slot, PushDecorationProvider& push) {
+    CancelSlot(slot);
+    slot.pending = false;
+    const std::uint64_t slot_id = slot.id;
+    const std::uint64_t generation = slot.generation;
+    auto receiver = detail::DecorationReceiverAccess::Create(
+        tasks_,
+        [weak = weak_from_this(), slot_id, generation](DecorationResult result) {
+          if (const auto editor = weak.lock()) editor->QueueDecorations(slot_id, generation, std::move(result));
+        },
+        [weak = weak_from_this(), slot_id, generation](DecorationResult result) {
+          if (const auto editor = weak.lock()) {
+            editor->ApplyDecorationsImmediately(slot_id, generation, std::move(result));
+          }
+        });
+    slot.receiver = receiver;
+    detail::DecorationReceiverAccess::AttachPushProvider(push, std::move(receiver));
+  }
+
+  void ScheduleSlot(DecorationSlot& slot) {
+    if (auto* push = dynamic_cast<PushDecorationProvider*>(slot.provider.get())) {
+      // An already-attached push provider retains its edit-shifted slot in DecorationPipeline;
+      // only re-attach after LoadDocument() cancelled its receiver.
+      if (!slot.receiver) AttachPushSlot(slot, *push);
+      return;
+    }
+    CancelSlot(slot);
+    slot.pending = true;
+    Invalidate();
+  }
+
+  void ScheduleMatchingSlots(DecorationTrigger trigger) {
+    for (auto& slot : decoration_slots_) {
+      if (HasTrigger(slot.triggers, trigger)) ScheduleSlot(slot);
+    }
+  }
+
+  void CancelAllDecorations() {
+    for (auto& slot : decoration_slots_) {
+      CancelSlot(slot);
+      slot.pending = false;
+    }
+    ++decoration_flush_generation_;
     decoration_apply_posted_ = false;
   }
 
@@ -1935,53 +2057,89 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
   }
 
   void RefreshDecorations() {
-    decorations_pending_ = false;
     last_decoration_time_ = frame_time_;
-    CancelDecorations();
-    if (decoration_providers_.empty()) {
+    if (decoration_slots_.empty()) {
       pending_changes_.clear();
       return;
     }
+    std::vector<std::uint64_t> to_run;
+    to_run.reserve(decoration_slots_.size());
+    for (const auto& slot : decoration_slots_) {
+      if (slot.pending) to_run.push_back(slot.id);
+    }
+    if (to_run.empty()) return;
+
     const auto visible = core_->getVisibleLineRange();
     const auto count = document_->getLineCount();
     const auto last = static_cast<std::int32_t>(std::min<std::size_t>(count - 1, INT32_MAX));
     const double overscan = static_cast<double>(visible.length()) * settings_.decoration_overscan_viewport_multiplier;
     const auto margin = static_cast<std::int32_t>(std::min<double>(last, std::ceil(overscan)));
     const IntRange requested{visible.start - std::min(margin, visible.start), visible.end + std::min(margin, last - visible.end)};
+    const bool has_pending_edits = !pending_changes_.empty();
+    // When edits were already consumed by an earlier refresh, expose previous == current revision
+    // so newly scheduled providers (e.g. DecorationTrigger::None) rebuild from context.document.
+    const std::uint64_t previous_revision = has_pending_edits ? previous_requested_revision_ : edit_generation_;
+    std::vector<TextChange> changes = has_pending_edits ? std::exchange(pending_changes_, {}) : std::vector<TextChange>{};
+    if (has_pending_edits) previous_requested_revision_ = edit_generation_;
+
     const DecorationContext context{visible, requested, count, core_->getCursorPosition(),
-                                    std::exchange(pending_changes_, {}), language_, metadata_,
+                                    std::move(changes), language_, metadata_,
                                     document_handle_.CreateSnapshot(),
                                     document_generation_, !viewport_in_motion_,
-                                    previous_requested_revision_, edit_generation_};
-    previous_requested_revision_ = edit_generation_;
-    decoration_batch_.emplace(visible, decoration_capabilities_);
-    for (std::size_t index = 0; index < decoration_providers_.size(); ++index) {
+                                    previous_revision, edit_generation_};
+    // Iterate over snapshotted IDs and re-resolve each slot in case Launch/callback mutates decoration_slots_.
+    for (std::uint64_t slot_id : to_run) {
+      DecorationSlot* slot = FindDecorationSlot(slot_id);
+      if (!slot || !slot->pending) continue;
+      slot->pending = false;
+      CancelSlot(*slot);
+      slot->request_visible = visible;
+      const std::uint64_t generation = slot->generation;
+      const auto provider = slot->provider;
       auto receiver = detail::DecorationReceiverAccess::Create(tasks_,
-          [weak = weak_from_this(), index, generation = decoration_generation_](DecorationResult result) {
-            if (const auto editor = weak.lock()) editor->QueueDecorations(generation, index, std::move(result));
+          [weak = weak_from_this(), slot_id, generation](DecorationResult result) {
+            if (const auto editor = weak.lock()) editor->QueueDecorations(slot_id, generation, std::move(result));
           });
-      decoration_tasks_.push_back(tasks_.Launch(
-          [provider = decoration_providers_[index], context, receiver] {
-            return CollectDecorations(provider, context, receiver);
-          }));
-      decoration_receivers_.push_back(std::move(receiver));
+      slot->receiver = receiver;
+      auto task = tasks_.Launch([provider, context, receiver] {
+        return CollectDecorations(provider, context, receiver);
+      });
+      if (DecorationSlot* current = FindDecorationSlot(slot_id); current && current->generation == generation) {
+        current->task = std::move(task);
+      } else {
+        task.Cancel();
+      }
     }
   }
 
-  void QueueDecorations(std::uint64_t generation, std::size_t index, DecorationResult result) {
-    if (!active_ || generation != decoration_generation_ || !decoration_batch_) return;
-    decoration_batch_->Accept(index, std::move(result));
+  void ApplyDecorationsImmediately(std::uint64_t slot_id, std::uint64_t generation, DecorationResult result) {
+    // Check closed_ rather than active_ so pre-mount PushDecorationProvider snapshots apply during Initialize().
+    if (closed_) return;
+    DecorationSlot* slot = FindDecorationSlot(slot_id);
+    if (!slot || slot->generation != generation) return;
+    decoration_pipeline_.Accept(slot_id, core_->getVisibleLineRange(), std::move(result));
+    // Retire any queued async flush since Apply() below drains all dirty families synchronously.
+    if (decoration_apply_posted_) {
+      decoration_apply_posted_ = false;
+      ++decoration_flush_generation_;
+    }
+    decoration_pipeline_.Apply(*core_, *document_,
+                               [&](const auto& action) { Dispatch(action); });
+  }
+
+  void QueueDecorations(std::uint64_t slot_id, std::uint64_t generation, DecorationResult result) {
+    if (!active_) return;
+    DecorationSlot* slot = FindDecorationSlot(slot_id);
+    if (!slot || slot->generation != generation) return;
+    decoration_pipeline_.Accept(slot_id, slot->request_visible, std::move(result));
     if (std::exchange(decoration_apply_posted_, true)) return;
-    tasks_.Post([weak = weak_from_this(), generation] {
+    const std::uint64_t flush_gen = decoration_flush_generation_;
+    tasks_.Post([weak = weak_from_this(), flush_gen] {
       const auto editor = weak.lock();
-      if (!editor || !editor->active_ || generation != editor->decoration_generation_) return;
+      if (!editor || !editor->active_ || flush_gen != editor->decoration_flush_generation_) return;
       editor->decoration_apply_posted_ = false;
-      // A core result can change viewport geometry. Keep the batch alive until
-      // all of this delivery's writes have been dispatched.
-      auto batch = std::move(editor->decoration_batch_);
-      editor->decoration_batch_.reset();
-      batch->Apply(*editor->core_, *editor->document_, [&](const auto& action) { editor->Dispatch(action); });
-      if (generation == editor->decoration_generation_) editor->decoration_batch_ = std::move(batch);
+      editor->decoration_pipeline_.Apply(*editor->core_, *editor->document_,
+                                         [&](const auto& action) { editor->Dispatch(action); });
     });
   }
 
@@ -2979,18 +3137,16 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
   std::uint64_t edit_generation_ = 0;
   std::uint64_t previous_requested_revision_ = 0;
   bool active_ = false;
+  bool closed_ = false;
   bool defer_events_ = false;
   bool document_event_pending_ = false;
   std::vector<EditorActionResult> pending_events_;
 
-  std::vector<std::shared_ptr<DecorationProvider>> decoration_providers_;
-  std::vector<std::set<DecorationType>> decoration_capabilities_;
-  std::vector<TaskHandle> decoration_tasks_;
-  std::vector<DecorationReceiver> decoration_receivers_;
-  std::optional<detail::DecorationBatch> decoration_batch_;
-  std::uint64_t decoration_generation_ = 0;
+  std::vector<DecorationSlot> decoration_slots_;
+  detail::DecorationPipeline decoration_pipeline_;
+  std::uint64_t next_decoration_slot_id_ = 0;
+  std::uint64_t decoration_flush_generation_ = 0;
   bool decoration_apply_posted_ = false;
-  bool decorations_pending_ = false;
   mutable std::uint64_t cached_semantics_doc_gen_ = 0;
   mutable std::uint64_t cached_semantics_edit_gen_ = 0;
   mutable bool cached_semantics_full_ = false;
@@ -3127,18 +3283,6 @@ std::optional<EditorSettingsHandle> EditorController::GetSettings() const {
   return state_->Invoke([this](EditorSession&) { return std::optional(EditorSettingsHandle(state_)); });
 }
 
-namespace {
-
-template <class T>
-auto LineEntries(LineDecorations<T> values) {
-  std::vector<std::pair<std::size_t, std::vector<T>>> entries;
-  entries.reserve(values.size());
-  for (auto& [line, items] : values) entries.emplace_back(line, std::move(items));
-  return entries;
-}
-
-}  // namespace
-
 bool EditorController::LoadDocument(Document document) const {
   return state_->Invoke([&](EditorSession& editor) { return editor.LoadDocument(std::move(document)); });
 }
@@ -3185,6 +3329,14 @@ bool EditorController::RemoveDecorationProvider(const std::shared_ptr<Decoration
 
 bool EditorController::RequestDecorationRefresh() const {
   return state_->Invoke([](EditorSession& editor) { return editor.RequestDecorations(); });
+}
+
+bool EditorController::RequestDecorationRefresh(DecorationType type) const {
+  return state_->Invoke([type](EditorSession& editor) { return editor.RequestDecorations(type); });
+}
+
+bool EditorController::RequestDecorationRefresh(const std::shared_ptr<DecorationProvider>& provider) const {
+  return state_->Invoke([&](EditorSession& editor) { return editor.RequestDecorations(provider); });
 }
 
 bool EditorController::AddCompletionProvider(std::shared_ptr<CompletionProvider> provider) const {
@@ -3441,46 +3593,6 @@ bool EditorController::ClearSearch() const {
   return state_->Invoke([](EditorSession& editor) { return editor.Dispatch(editor.Core().clearSearch()); });
 }
 
-bool EditorController::ClearInlayHints() const {
-  return state_->Invoke([](EditorSession& editor) { return editor.Dispatch(editor.Core().clearInlayHints()); });
-}
-
-bool EditorController::ClearPhantomTexts() const {
-  return state_->Invoke([](EditorSession& editor) { return editor.Dispatch(editor.Core().clearPhantomTexts()); });
-}
-
-bool EditorController::ClearGutterIcons() const {
-  return state_->Invoke([](EditorSession& editor) { return editor.Dispatch(editor.Core().clearGutterIcons()); });
-}
-
-bool EditorController::ClearLineBackgrounds() const {
-  return state_->Invoke([](EditorSession& editor) { return editor.Dispatch(editor.Core().clearLineBackgrounds()); });
-}
-
-bool EditorController::ClearCodeLens() const {
-  return state_->Invoke([](EditorSession& editor) { return editor.Dispatch(editor.Core().clearCodeLens()); });
-}
-
-bool EditorController::ClearLinks() const {
-  return state_->Invoke([](EditorSession& editor) { return editor.Dispatch(editor.Core().clearLinks()); });
-}
-
-bool EditorController::ClearGuides() const {
-  return state_->Invoke([](EditorSession& editor) { return editor.Dispatch(editor.Core().clearGuides()); });
-}
-
-bool EditorController::ClearDiagnostics() const {
-  return state_->Invoke([](EditorSession& editor) { return editor.Dispatch(editor.Core().clearDiagnostics()); });
-}
-
-bool EditorController::ClearDocumentHighlights() const {
-  return state_->Invoke([](EditorSession& editor) { return editor.Dispatch(editor.Core().clearDocumentHighlights()); });
-}
-
-bool EditorController::ClearAllDecorations() const {
-  return state_->Invoke([](EditorSession& editor) { return editor.Dispatch(editor.Core().clearAllDecorations()); });
-}
-
 bool EditorController::CancelLinkedEditing() const {
   return state_->Invoke([](EditorSession& editor) { return editor.Dispatch(editor.Core().cancelLinkedEditing()); });
 }
@@ -3527,107 +3639,6 @@ bool EditorController::ReplaceAllSearchMatches(std::string replacement) const {
 
 bool EditorController::RegisterTextStyle(std::uint32_t id, EditorTextStyle style) const {
   return state_->Invoke([&](EditorSession& editor) { return editor.Dispatch(editor.Core().registerTextStyle(id, ToCoreStyle(style))); });
-}
-
-bool EditorController::SetLineSpans(std::size_t line, SpanLayer layer, std::vector<StyleSpan> spans) const {
-  return state_->Invoke([&](EditorSession& editor) { return editor.Dispatch(editor.Core().setLineSpans(line, layer, std::move(spans))); });
-}
-
-bool EditorController::SetBatchLineSpans(SpanLayer layer, LineDecorations<StyleSpan> spans) const {
-  return state_->Invoke([&](EditorSession& editor) { return editor.Dispatch(editor.Core().setBatchLineSpans(layer, LineEntries(std::move(spans)))); });
-}
-
-bool EditorController::SetLineInlayHints(std::size_t line, std::vector<InlayHint> values) const {
-  return state_->Invoke([&](EditorSession& editor) { return editor.Dispatch(editor.Core().setLineInlayHints(line, std::move(values))); });
-}
-
-bool EditorController::SetBatchLineInlayHints(LineDecorations<InlayHint> values) const {
-  return state_->Invoke([&](EditorSession& editor) { return editor.Dispatch(editor.Core().setBatchLineInlayHints(LineEntries(std::move(values)))); });
-}
-
-bool EditorController::SetLinePhantomTexts(std::size_t line, std::vector<PhantomText> values) const {
-  return state_->Invoke([&](EditorSession& editor) { return editor.Dispatch(editor.Core().setLinePhantomTexts(line, std::move(values))); });
-}
-
-bool EditorController::SetBatchLinePhantomTexts(LineDecorations<PhantomText> values) const {
-  return state_->Invoke([&](EditorSession& editor) { return editor.Dispatch(editor.Core().setBatchLinePhantomTexts(LineEntries(std::move(values)))); });
-}
-
-bool EditorController::SetLineGutterIcons(std::size_t line, std::vector<GutterIcon> values) const {
-  return state_->Invoke([&](EditorSession& editor) { return editor.Dispatch(editor.Core().setLineGutterIcons(line, std::move(values))); });
-}
-
-bool EditorController::SetBatchLineGutterIcons(LineDecorations<GutterIcon> values) const {
-  return state_->Invoke([&](EditorSession& editor) { return editor.Dispatch(editor.Core().setBatchLineGutterIcons(LineEntries(std::move(values)))); });
-}
-
-bool EditorController::SetLineBackground(std::size_t line, LineBackground background) const {
-  return state_->Invoke([&](EditorSession& editor) {
-    return editor.Dispatch(editor.Core().setLineBackground(line, detail::ToCoreLineBackground(background)));
-  });
-}
-
-bool EditorController::SetBatchLineBackgrounds(std::map<std::size_t, LineBackground> backgrounds) const {
-  return state_->Invoke([&](EditorSession& editor) {
-    Vector<std::pair<size_t, CoreLineBackground>> entries;
-    entries.reserve(backgrounds.size());
-    for (const auto& [line, background] : backgrounds) {
-      entries.emplace_back(line, detail::ToCoreLineBackground(background));
-    }
-    return editor.Dispatch(editor.Core().setBatchLineBackgrounds(std::move(entries)));
-  });
-}
-
-bool EditorController::SetLineCodeLens(std::size_t line, std::vector<CodeLensItem> values) const {
-  return state_->Invoke([&](EditorSession& editor) { return editor.Dispatch(editor.Core().setLineCodeLens(line, std::move(values))); });
-}
-
-bool EditorController::SetBatchLineCodeLens(LineDecorations<CodeLensItem> values) const {
-  return state_->Invoke([&](EditorSession& editor) { return editor.Dispatch(editor.Core().setBatchLineCodeLens(LineEntries(std::move(values)))); });
-}
-
-bool EditorController::SetLineLinks(std::size_t line, std::vector<LinkSpan> values) const {
-  return state_->Invoke([&](EditorSession& editor) { return editor.Dispatch(editor.Core().setLineLinks(line, std::move(values))); });
-}
-
-bool EditorController::SetBatchLineLinks(LineDecorations<LinkSpan> values) const {
-  return state_->Invoke([&](EditorSession& editor) { return editor.Dispatch(editor.Core().setBatchLineLinks(LineEntries(std::move(values)))); });
-}
-
-bool EditorController::SetLineDiagnostics(std::size_t line, std::vector<Diagnostic> values) const {
-  return state_->Invoke([&](EditorSession& editor) { return editor.Dispatch(editor.Core().setLineDiagnostics(line, std::move(values))); });
-}
-
-bool EditorController::SetBatchLineDiagnostics(LineDecorations<Diagnostic> values) const {
-  return state_->Invoke([&](EditorSession& editor) { return editor.Dispatch(editor.Core().setBatchLineDiagnostics(LineEntries(std::move(values)))); });
-}
-
-bool EditorController::SetLineDocumentHighlights(std::size_t line, std::vector<DocumentHighlight> values) const {
-  return state_->Invoke([&](EditorSession& editor) { return editor.Dispatch(editor.Core().setLineDocumentHighlights(line, std::move(values))); });
-}
-
-bool EditorController::SetBatchLineDocumentHighlights(LineDecorations<DocumentHighlight> values) const {
-  return state_->Invoke([&](EditorSession& editor) { return editor.Dispatch(editor.Core().setBatchLineDocumentHighlights(LineEntries(std::move(values)))); });
-}
-
-bool EditorController::SetIndentGuides(std::vector<IndentGuide> values) const {
-  return state_->Invoke([&](EditorSession& editor) { return editor.Dispatch(editor.Core().setIndentGuides(std::move(values))); });
-}
-
-bool EditorController::SetBracketGuides(std::vector<BracketGuide> values) const {
-  return state_->Invoke([&](EditorSession& editor) { return editor.Dispatch(editor.Core().setBracketGuides(std::move(values))); });
-}
-
-bool EditorController::SetFlowGuides(std::vector<FlowGuide> values) const {
-  return state_->Invoke([&](EditorSession& editor) { return editor.Dispatch(editor.Core().setFlowGuides(std::move(values))); });
-}
-
-bool EditorController::SetSeparatorGuides(std::vector<SeparatorGuide> values) const {
-  return state_->Invoke([&](EditorSession& editor) { return editor.Dispatch(editor.Core().setSeparatorGuides(std::move(values))); });
-}
-
-bool EditorController::SetFoldRegions(std::vector<FoldRegion> values) const {
-  return state_->Invoke([&](EditorSession& editor) { return editor.Dispatch(editor.Core().setFoldRegions(std::move(values))); });
 }
 
 bool EditorController::InsertSnippet(std::string snippet) const {
@@ -3747,12 +3758,6 @@ bool EditorController::RegisterBatchTextStyles(std::map<std::uint32_t, EditorTex
     entries.reserve(styles.size());
     for (const auto& [id, style] : styles) entries.emplace_back(id, ToCoreStyle(style));
     return editor.Dispatch(editor.Core().registerBatchTextStyles(std::move(entries)));
-  });
-}
-
-bool EditorController::ClearHighlights(std::optional<SpanLayer> layer) const {
-  return state_->Invoke([&](EditorSession& editor) {
-    return editor.Dispatch(layer ? editor.Core().clearHighlights(*layer) : editor.Core().clearHighlights());
   });
 }
 

@@ -107,6 +107,11 @@ class Decorations {
 
   const Vector<InlayHint>& getLineInlayHints(size_t line) const;
 
+  template <typename Fn>
+  void forEachInlayHint(Fn&& fn) const {
+    m_inlay_hints_.forEach(std::forward<Fn>(fn));
+  }
+
   void clearInlayHints();
 
   void setLinePhantomTexts(size_t line, Vector<PhantomText>&& phantoms);
@@ -133,11 +138,21 @@ class Decorations {
 
   const Vector<Diagnostic>& getLineDiagnostics(size_t line) const;
 
+  template <typename Fn>
+  void forEachDiagnostic(Fn&& fn) const {
+    m_diagnostics_.forEach(std::forward<Fn>(fn));
+  }
+
   void clearDiagnostics();
 
   void setLineDocumentHighlights(size_t line, Vector<DocumentHighlight>&& highlights);
 
   const Vector<DocumentHighlight>& getLineDocumentHighlights(size_t line) const;
+
+  template <typename Fn>
+  void forEachDocumentHighlight(Fn&& fn) const {
+    m_document_highlights_.forEach(std::forward<Fn>(fn));
+  }
 
   void clearDocumentHighlights();
 
@@ -147,11 +162,21 @@ class Decorations {
 
   const Vector<GutterIcon>& getLineGutterIcons(size_t line) const;
 
+  template <typename Fn>
+  void forEachGutterIcon(Fn&& fn) const {
+    m_gutter_icons_.forEach(std::forward<Fn>(fn));
+  }
+
   void clearGutterIcons();
 
   void setLineBackground(size_t line, CoreLineBackground background);
 
   CoreLineBackground getLineBackground(size_t line) const;
+
+  template <typename Fn>
+  void forEachLineBackground(Fn&& fn) const {
+    m_line_backgrounds_.forEach(std::forward<Fn>(fn));
+  }
 
   bool hasLineBackgrounds() const { return !m_line_backgrounds_.empty(); }
 
@@ -178,6 +203,11 @@ class Decorations {
   void setLineLinks(size_t line, Vector<LinkSpan>&& links);
 
   const Vector<LinkSpan>& getLineLinks(size_t line) const;
+
+  template <typename Fn>
+  void forEachLink(Fn&& fn) const {
+    m_links_.forEach(std::forward<Fn>(fn));
+  }
 
   const LinkSpan* findLinkAt(size_t line, size_t column) const;
 

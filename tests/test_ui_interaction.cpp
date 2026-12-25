@@ -210,15 +210,19 @@ TEST_CASE("Changing settings on the same document preserves both sides of the un
 
 TEST_CASE("DocumentLoaded can install language rules, links and folds for each new file", "[ui][ide][session]") {
   const ce::EditorController editor;
+  const auto decorations = std::make_shared<ce::PushDecorationProvider>(
+      std::set<ce::DecorationType>{ce::DecorationType::Link, ce::DecorationType::FoldRegion});
   unsigned loaded = 0;
   const UiTestApp app([&] {
-    return ce::CodeEditor(editor, {.document = "first {\nbody\n}"})
+    return ce::CodeEditor(editor, {.document = "first {\nbody\n}", .decoration_providers = {decorations}})
         .On<ce::EditorEvents::DocumentLoaded>([&] {
           ++loaded;
           const auto name = editor.GetDocument()->GetLineText(0);
           editor.SetLanguageConfiguration(ce::LanguageConfiguration{.language_id = "cpp"});
-          editor.SetLineLinks(0, {{0, 3, name}});
-          editor.SetFoldRegions({{0, 2}});
+          ce::DecorationResult result;
+          result.links.values[0] = {{0, 3, name}};
+          result.fold_regions.values = {{0, 2}};
+          decorations->Publish(std::move(result));
           editor.FoldAt(0);
         });
   });
@@ -388,10 +392,16 @@ TEST_CASE("UI interactive decorations deliver string IDs for GutterIcon, InlayHi
 
   UiTest ui(app.app, {.viewport = {480, 260}});
   ui.UpdateWindowLifecycleState(WindowLifecycleState::Active);
-  REQUIRE(editor.SetLineGutterIcons(0, {{"bp.main"}}));
-  REQUIRE(editor.SetLineInlayHints(0, {ce::InlayHint::Icon(9, "hint.return_type")}));
-  REQUIRE(editor.SetLineLinks(1, {{8, 4, "https://huxerui.dev/docs"}}));
-  REQUIRE(editor.SetFoldRegions({{0, 2}}));
+  const auto decorations = std::make_shared<ce::PushDecorationProvider>(std::set<ce::DecorationType>{
+      ce::DecorationType::GutterIcon, ce::DecorationType::InlayHint, ce::DecorationType::Link,
+      ce::DecorationType::FoldRegion});
+  REQUIRE(editor.AddDecorationProvider(decorations));
+  ce::DecorationResult result;
+  result.gutter_icons.values[0] = {{"bp.main"}};
+  result.inlay_hints.values[0] = {ce::InlayHint::Icon(9, "hint.return_type")};
+  result.links.values[1] = {{8, 4, "https://huxerui.dev/docs"}};
+  result.fold_regions.values = {{0, 2}};
+  decorations->Publish(std::move(result));
   ui.Pump();
 
   // Ctrl+Click link on line 1 activates LinkClicked.
@@ -594,7 +604,12 @@ TEST_CASE("A folded code block can be copied without losing hidden text", "[ui][
   const UiTestApp app([&] { return ce::CodeEditor(editor, {.document = block + "tail"}); });
   UiTest ui(app.app);
   ui.Pump();
-  REQUIRE(editor.SetFoldRegions({{0, 2}}));
+  const auto folds = std::make_shared<ce::PushDecorationProvider>(
+      std::set<ce::DecorationType>{ce::DecorationType::FoldRegion});
+  REQUIRE(editor.AddDecorationProvider(folds));
+  ce::DecorationResult fold_result;
+  fold_result.fold_regions.values = {{0, 2}};
+  folds->Publish(std::move(fold_result));
   REQUIRE(editor.FoldAt(0));
   REQUIRE_FALSE(editor.IsLineVisible(1));
   REQUIRE(editor.SetSelection({{0, 0}, {3, 0}}));
@@ -1208,7 +1223,20 @@ TEST_CASE("UI GutterClicked and LineBackground support DAP breakpoint toggle and
   ui.UpdateWindowLifecycleState(WindowLifecycleState::Active);
   ui.PumpUntil([&] { return provider->calls >= 1; });
 
-  REQUIRE(editor.SetFoldRegions({{0, 4}}));
+  const auto folds = std::make_shared<ce::PushDecorationProvider>(
+      std::set<ce::DecorationType>{ce::DecorationType::FoldRegion});
+  const auto icons = std::make_shared<ce::PushDecorationProvider>(
+      std::set<ce::DecorationType>{ce::DecorationType::GutterIcon});
+  const auto backgrounds = std::make_shared<ce::PushDecorationProvider>(
+      std::set<ce::DecorationType>{ce::DecorationType::LineBackground});
+  REQUIRE(editor.AddDecorationProvider(folds));
+  REQUIRE(editor.AddDecorationProvider(icons));
+  REQUIRE(editor.AddDecorationProvider(backgrounds));
+  {
+    ce::DecorationResult fold_result;
+    fold_result.fold_regions.values = {{0, 4}};
+    folds->Publish(std::move(fold_result));
+  }
   REQUIRE(editor.SetCursorPosition({2, 4}));
   ui.Pump();
 
@@ -1226,7 +1254,11 @@ TEST_CASE("UI GutterClicked and LineBackground support DAP breakpoint toggle and
   CHECK(editor.GetCursorPosition() == ce::TextPosition{2, 4});
 
   // 2) Add breakpoint icon on line 1, then tap the icon -> emits BOTH GutterIconClicked and GutterClicked(icon_id).
-  REQUIRE(editor.SetLineGutterIcons(1, {{"breakpoint"}}));
+  {
+    ce::DecorationResult icon_result;
+    icon_result.gutter_icons.values[1] = {{"breakpoint"}};
+    icons->Publish(std::move(icon_result));
+  }
   ui.Pump();
   gutter_clicks.clear();
   icon_clicks.clear();
@@ -1267,13 +1299,19 @@ TEST_CASE("UI GutterClicked and LineBackground support DAP breakpoint toggle and
   ui.Pump();
   CHECK(gutter_clicks.empty());
 
-  // 5) Imperative SetLineBackground / SetBatchLineBackgrounds / ClearLineBackgrounds render cleanly.
-  REQUIRE(editor.SetLineBackground(2, {Color::Argb32(0x45FFD54FU), Color::Argb32(0x60FFD54FU)}));
-  REQUIRE(editor.SetBatchLineBackgrounds({
-      {0, {Color::Argb32(0x2238BDF8U), Color::Transparent()}},
-      {3, {Color::Argb32(0x22F87171U), Color::Argb32(0x33F87171U)}},
-  }));
+  // 5) PushDecorationProvider line background snapshots and Clear() render cleanly alongside provider.
+  {
+    ce::DecorationResult bg_single;
+    bg_single.line_backgrounds.values[2] = {Color::Argb32(0x45FFD54FU), Color::Argb32(0x60FFD54FU)};
+    backgrounds->Publish(std::move(bg_single));
+  }
+  {
+    ce::DecorationResult bg_batch;
+    bg_batch.line_backgrounds.values[0] = {Color::Argb32(0x2238BDF8U), Color::Transparent()};
+    bg_batch.line_backgrounds.values[3] = {Color::Argb32(0x22F87171U), Color::Argb32(0x33F87171U)};
+    backgrounds->Publish(std::move(bg_batch));
+  }
   ui.Pump();
-  REQUIRE(editor.ClearLineBackgrounds());
+  backgrounds->Clear();
   ui.Pump();
 }

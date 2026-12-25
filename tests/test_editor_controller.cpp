@@ -854,7 +854,14 @@ TEST_CASE("Merged diagnostics respect replacement modes regardless of provider d
   });
   UiTest ui(app.app);
   ui.PumpUntil([&] { return lint->receiver && syntax->receiver && build->receiver; });
-  REQUIRE(editor.SetLineDiagnostics(0, {{14, 3, ce::DiagnosticSeverity::DIAG_ERROR}}));
+  {
+    ce::DecorationResult seed;
+    seed.diagnostics.mode = ce::ApplyMode::ReplaceAll;
+    seed.diagnostics.values[0].push_back({14, 3, ce::DiagnosticSeverity::DIAG_ERROR});
+    seed.links.values[0].push_back({14, 3, "seed"});
+    REQUIRE(build->receiver->Accept(std::move(seed)));
+    ui.PumpUntil([&] { return editor.GetLinkTargetAt({0, 14}) == "seed"; });
+  }
   const ce::Diagnostic warning{0, 3, ce::DiagnosticSeverity::DIAG_WARNING};
   const ce::Diagnostic error{4, 3, ce::DiagnosticSeverity::DIAG_ERROR};
   const ce::Diagnostic info{8, 5, ce::DiagnosticSeverity::DIAG_INFO};
@@ -862,6 +869,7 @@ TEST_CASE("Merged diagnostics respect replacement modes regardless of provider d
     ce::DecorationResult update;
     update.diagnostics.mode = mode;
     update.diagnostics.values[0].push_back(diagnostic);
+    update.links.mode = ce::ApplyMode::ReplaceAll;
     update.links.values[0].push_back({diagnostic.column, diagnostic.length, "ready"});
     REQUIRE(provider->receiver->Accept(std::move(update)));
   };
@@ -871,13 +879,24 @@ TEST_CASE("Merged diagnostics respect replacement modes regardless of provider d
   if (!reverse) send(build, ce::ApplyMode::ReplaceAll, info);
   ui.PumpUntil([&] {
     return editor.GetLinkTargetAt({0, 0}) == "ready" && editor.GetLinkTargetAt({0, 4}) == "ready"
-           && editor.GetLinkTargetAt({0, 8}) == "ready";
+           && editor.GetLinkTargetAt({0, 8}) == "ready" && editor.GetLinkTargetAt({0, 14}).empty();
   });
   const auto actual = ui.CaptureSnapshot();
-  REQUIRE(editor.SetLineDiagnostics(0, {warning, error, info}));
+  REQUIRE(editor.RemoveDecorationProvider(lint));
+  REQUIRE(editor.RemoveDecorationProvider(syntax));
+  REQUIRE(editor.RemoveDecorationProvider(build));
+  const auto reference = std::make_shared<ce::PushDecorationProvider>(
+      std::set<ce::DecorationType>{ce::DecorationType::Diagnostic, ce::DecorationType::Link});
+  REQUIRE(editor.AddDecorationProvider(reference));
+  ce::DecorationResult expected;
+  expected.diagnostics.values[0] = {warning, error, info};
+  expected.links.values[0] = {{warning.column, warning.length, "ready"},
+                              {error.column, error.length, "ready"},
+                              {info.column, info.length, "ready"}};
+  reference->Publish(std::move(expected));
   ui.Pump();
   CHECK(ui.CaptureSnapshot() == actual);
-  REQUIRE(editor.ClearDiagnostics());
+  reference->Clear();
   ui.Pump();
   CHECK(ui.CaptureSnapshot() != actual);
 }
@@ -1946,11 +1965,13 @@ TEST_CASE("Custom bracket matching and automatic closing can be toggled independ
 TEST_CASE("ReplaceAll publishes only the net scroll change for a decoration family", "[ui][decoration][scroll]") {
   struct Provider final : ce::DecorationProvider {
     std::optional<ce::DecorationReceiver> latest;
+    ce::IntRange last_visible;
     std::set<ce::DecorationType> GetCapabilities() const override {
       return {ce::DecorationType::CodeLens, ce::DecorationType::PhantomText, ce::DecorationType::Link};
     }
     Task<void> ProvideDecorations(ce::DecorationContext context, ce::DecorationReceiver receiver) override {
-      if (context.visible_line_range.contains(50)) latest = std::move(receiver);
+      latest = std::move(receiver);
+      last_visible = context.visible_line_range;
       co_return;
     }
   };
@@ -1963,12 +1984,22 @@ TEST_CASE("ReplaceAll publishes only the net scroll change for a decoration fami
         .On<ce::EditorEvents::ScrollChanged>([&](const auto& event) { events.push_back(event.scroll_y); });
   });
   UiTest ui(app.app, {.viewport = {360, 180}});
-  ui.Pump();
-  if (lens) REQUIRE(editor.SetLineCodeLens(0, {{0, "run", "Run"}}));
-  else REQUIRE(editor.SetLinePhantomTexts(0, {{0, "a\nb"}}));
-  ui.Pump();
-  REQUIRE(editor.ScrollToLine(50, ce::ScrollBehavior::GOTO_TOP));
   ui.PumpUntil([&] { return provider->latest.has_value(); });
+  {
+    auto initial = LinkUpdate("initial");
+    if (lens) {
+      initial.code_lens_items.mode = ce::ApplyMode::ReplaceAll;
+      initial.code_lens_items.values[0].push_back({0, "run", "Run"});
+    } else {
+      initial.phantom_texts.mode = ce::ApplyMode::ReplaceAll;
+      initial.phantom_texts.values[0].push_back({0, "a\nb"});
+    }
+    REQUIRE(provider->latest->Accept(std::move(initial)));
+    ui.PumpUntil([&] { return editor.GetLinkTargetAt({0, 0}) == "initial"; });
+  }
+  provider->latest.reset();
+  REQUIRE(editor.ScrollToLine(50, ce::ScrollBehavior::GOTO_TOP));
+  ui.PumpUntil([&] { return provider->latest.has_value() && provider->last_visible.contains(50); });
   const auto before = editor.GetScrollMetrics();
   const auto row = editor.GetPositionRect({50, 0});
   REQUIRE(before);
@@ -2001,9 +2032,11 @@ TEST_CASE("ReplaceAll publishes only the net scroll change for a decoration fami
 
 TEST_CASE("CodeLens updates preserve visible text and report the adjusted scroll once", "[ui][layout][scroll]") {
   const ce::EditorController editor;
+  const auto lenses = std::make_shared<ce::PushDecorationProvider>(
+      std::set<ce::DecorationType>{ce::DecorationType::CodeLens});
   std::vector<double> events;
   const TestApplication app([&] {
-    return ce::CodeEditor(editor, {.document = std::string(99, '\n')})
+    return ce::CodeEditor(editor, {.document = std::string(99, '\n'), .decoration_providers = {lenses}})
         .On<ce::EditorEvents::ScrollChanged>([&](const auto& event) { events.push_back(event.scroll_y); });
   });
   UiTest ui(app.app, {.viewport = {360, 180}});
@@ -2015,12 +2048,14 @@ TEST_CASE("CodeLens updates preserve visible text and report the adjusted scroll
   REQUIRE(before);
   REQUIRE(row);
   events.clear();
-  REQUIRE(editor.SetLineCodeLens(5, {{0, "test", "Test"}}));
+  ce::DecorationResult update;
+  update.code_lens_items.values[5] = {{0, "test", "Test"}};
+  lenses->Publish(std::move(update));
   ui.Pump();
   REQUIRE(events.size() == 1);
   CHECK(events.front() == Catch::Approx(before->scroll_y + row->height));
   CHECK(editor.GetPositionRect({50, 0})->y == Catch::Approx(row->y).margin(0.01));
-  REQUIRE(editor.ClearAllDecorations());
+  lenses->Clear();
   ui.Pump();
   ui.Pump();
   REQUIRE(events.size() == 2);
@@ -2030,6 +2065,8 @@ TEST_CASE("CodeLens updates preserve visible text and report the adjusted scroll
 
 TEST_CASE("A late wrap measurement publishes the corrected end position only once", "[ui][layout][scroll]") {
   const ce::EditorController editor;
+  const auto decorations = std::make_shared<ce::PushDecorationProvider>(
+      std::set<ce::DecorationType>{ce::DecorationType::FoldRegion, ce::DecorationType::IndentGuide});
   std::vector<double> events;
   std::string text;
   for (int i = 0; i < 20; ++i) text += std::string(400, 'W') + "\n";
@@ -2038,29 +2075,32 @@ TEST_CASE("A late wrap measurement publishes the corrected end position only onc
     return ce::CodeEditor(editor, {
         .document = text,
         .settings = {.fold_arrow_mode = ce::FoldArrowMode::AUTO, .wrap_mode = ce::WrapMode::CHAR_BREAK},
+        .decoration_providers = {decorations},
     })
         .On<ce::EditorEvents::ScrollChanged>([&](const auto& event) { events.push_back(event.scroll_y); });
   });
   UiTest ui(app.app, {.viewport = {260, 180}});
   ui.Pump();
-  REQUIRE(editor.SetFoldRegions({{60, 70, false}}));
+  ce::DecorationResult folds;
+  folds.fold_regions.values = {{60, 70, false}};
+  decorations->Publish(std::move(folds));
   for (size_t line = 0; line < 20; ++line) REQUIRE(editor.GetPositionRect({line, 0}));
   REQUIRE(editor.SetCursorPosition({99, 0}));
   const double end = editor.GetScrollMetrics()->max_scroll_y;
   REQUIRE(editor.SetScroll(0, end));
   ui.Pump();
   events.clear();
-  REQUIRE(editor.ClearAllDecorations());
+  decorations->Clear();
   ui.Pump();
   for (size_t line = 0; line < 20; ++line) REQUIRE(editor.GetPositionRect({line, 0}));
   REQUIRE(editor.GetScrollMetrics()->max_scroll_y < end);
   CHECK(events.empty());
-  REQUIRE(editor.ClearGuides());
+  decorations->Clear();
   ui.Pump();
   ui.Pump();
   REQUIRE(events.size() == 1);
   // Force another model rebuild at the corrected limit.
-  REQUIRE(editor.ClearGuides());
+  decorations->Clear();
   ui.Pump();
   ui.Pump();
   REQUIRE(events.size() == 1);
@@ -2306,7 +2346,12 @@ TEST_CASE("CodeEditor routes custom chords, newline providers, folds and search 
   REQUIRE(skip->last_context->column == 1);
   REQUIRE(action->last_context->line_text == "!first");
   REQUIRE(editor.GetDocument()->GetText() == "!\nextrafirst\nword\nend");
-  REQUIRE(editor.SetFoldRegions({{1, 3}}));
+  const auto folds = std::make_shared<ce::PushDecorationProvider>(
+      std::set<ce::DecorationType>{ce::DecorationType::FoldRegion});
+  REQUIRE(editor.AddDecorationProvider(folds));
+  ce::DecorationResult fold_result;
+  fold_result.fold_regions.values = {{1, 3}};
+  folds->Publish(std::move(fold_result));
   REQUIRE(editor.FoldAt(1));
   REQUIRE_FALSE(editor.IsLineVisible(2));
   REQUIRE(editor.UnfoldAt(1));
@@ -2382,8 +2427,13 @@ TEST_CASE("CodeEditor draws hover underlines for links and CodeLens") {
     return ce::CodeEditor(editor, {.document = std::string("Link target\nCodeLens target"), .theme = theme});
   });
   UiTest ui(app.app, {.viewport = {400, 240}});
-  REQUIRE(editor.SetLineLinks(0, {{0, 4, "https://example.com"}}));
-  REQUIRE(editor.SetLineCodeLens(1, {{0, "run_target", "Run"}}));
+  const auto decorations = std::make_shared<ce::PushDecorationProvider>(
+      std::set<ce::DecorationType>{ce::DecorationType::Link, ce::DecorationType::CodeLens});
+  REQUIRE(editor.AddDecorationProvider(decorations));
+  ce::DecorationResult result;
+  result.links.values[0] = {{0, 4, "https://example.com"}};
+  result.code_lens_items.values[1] = {{0, "run_target", "Run"}};
+  decorations->Publish(std::move(result));
   ui.Pump();
   ui.TapAt({200, 100}, {.device_kind = PointerDeviceKind::Mouse});
 
@@ -2582,7 +2632,12 @@ TEST_CASE("CodeEditor delivers string IDs for CodeLens clicks and updates inline
         .On<ce::EditorEvents::CodeLensClicked>([&](const auto& event) { lens_clicked = event; });
   });
   UiTest ui(app.app, {.viewport = {420, 250}});
-  REQUIRE(editor.SetLineCodeLens(1, {{0, "cmd.inspect", "Inspect"}}));
+  const auto lenses = std::make_shared<ce::PushDecorationProvider>(
+      std::set<ce::DecorationType>{ce::DecorationType::CodeLens});
+  REQUIRE(editor.AddDecorationProvider(lenses));
+  ce::DecorationResult lens_result;
+  lens_result.code_lens_items.values[1] = {{0, "cmd.inspect", "Inspect"}};
+  lenses->Publish(std::move(lens_result));
   ui.Pump();
 
   const auto line_rect = editor.GetPositionRect({1, 0});
@@ -2925,7 +2980,12 @@ TEST_CASE("CodeEditor and DiffEditor sanitize ill-formed UTF-8 and binary bytes 
     ui.Pump();
 
     // Exercise inlay hints and inline suggestions carrying raw invalid UTF-8 / NULs.
-    REQUIRE(editor.SetLineInlayHints(0, {ce::InlayHint::Text(1, std::string("bad\0\xFF", 5))}));
+    const auto hints = std::make_shared<ce::PushDecorationProvider>(
+        std::set<ce::DecorationType>{ce::DecorationType::InlayHint});
+    REQUIRE(editor.AddDecorationProvider(hints));
+    ce::DecorationResult hint_result;
+    hint_result.inlay_hints.values[0] = {ce::InlayHint::Text(1, std::string("bad\0\xFF", 5))};
+    hints->Publish(std::move(hint_result));
     REQUIRE(editor.ShowInlineSuggestion({0, 1, std::string("ghost\0\xFE", 7)}));
     ui.Pump();
 
@@ -3001,4 +3061,281 @@ TEST_CASE("CodeEditor and DiffEditor sanitize ill-formed UTF-8 and binary bytes 
       REQUIRE(field.value.find('\0') == std::string::npos);
     }
   }
+}
+
+TEST_CASE("Shared DecorationType providers isolate fast and slow deliveries, edits, and removal without flicker",
+          "[ui][ide][decoration]") {
+  struct ManualSlotProvider final : ce::DecorationProvider {
+    std::set<ce::DecorationType> caps;
+    std::optional<ce::DecorationReceiver> latest;
+    ce::DecorationContext last_context;
+    int calls = 0;
+
+    explicit ManualSlotProvider(std::set<ce::DecorationType> caps_arg) : caps(std::move(caps_arg)) {}
+
+    std::set<ce::DecorationType> GetCapabilities() const override { return caps; }
+
+    Task<void> ProvideDecorations(ce::DecorationContext context, ce::DecorationReceiver receiver) override {
+      ++calls;
+      last_context = std::move(context);
+      latest = std::move(receiver);
+      co_return;
+    }
+  };
+
+  const ce::EditorController editor;
+  const auto fast = std::make_shared<ManualSlotProvider>(
+      std::set<ce::DecorationType>{ce::DecorationType::Link, ce::DecorationType::InlayHint});
+  const auto slow = std::make_shared<ManualSlotProvider>(
+      std::set<ce::DecorationType>{ce::DecorationType::Link, ce::DecorationType::InlayHint});
+
+  const TestApplication app([&] {
+    return ce::CodeEditor(editor, {
+        .document = "header\nfast slow color\ntail",
+        .decoration_providers = {fast, slow},
+    });
+  });
+  UiTest ui(app.app, {.viewport = {420, 200}});
+  ui.PumpUntil([&] { return fast->latest.has_value() && slow->latest.has_value(); });
+
+  // 1) Initial delivery from both providers on line 1 (with reverse column order on InlayHint).
+  {
+    ce::DecorationResult f_res;
+    f_res.links.mode = ce::ApplyMode::ReplaceRange;
+    f_res.links.values[1].push_back({0, 4, "fast-v1"});
+    f_res.inlay_hints.mode = ce::ApplyMode::ReplaceRange;
+    f_res.inlay_hints.values[1].push_back(ce::InlayHint::Color(10, static_cast<int32_t>(0xFF38BDF8U)));
+    REQUIRE(fast->latest->Accept(std::move(f_res)));
+
+    ce::DecorationResult s_res;
+    s_res.links.mode = ce::ApplyMode::ReplaceRange;
+    s_res.links.values[1].push_back({5, 4, "slow-v1"});
+    s_res.inlay_hints.mode = ce::ApplyMode::ReplaceRange;
+    s_res.inlay_hints.values[1].push_back(ce::InlayHint::Text(5, "arg:"));
+    REQUIRE(slow->latest->Accept(std::move(s_res)));
+  }
+  ui.PumpUntil([&] {
+    return editor.GetLinkTargetAt({1, 0}) == "fast-v1" && editor.GetLinkTargetAt({1, 5}) == "slow-v1";
+  });
+
+  // 2) Refresh: fast provider submits ReplaceRange while slow provider has not returned yet (or skips on cache hit).
+  // Slow provider's decorations on line 1 MUST remain visible with zero flicker.
+  fast->latest.reset();
+  slow->latest.reset();
+  REQUIRE(editor.RequestDecorationRefresh());
+  ui.PumpUntil([&] { return fast->latest.has_value() && slow->latest.has_value(); });
+  {
+    ce::DecorationResult f_res;
+    f_res.links.mode = ce::ApplyMode::ReplaceRange;
+    f_res.links.values[1].push_back({0, 4, "fast-v2"});
+    f_res.inlay_hints.mode = ce::ApplyMode::ReplaceRange;
+    f_res.inlay_hints.values[1].push_back(ce::InlayHint::Color(10, static_cast<int32_t>(0xFFA78BFAU)));
+    REQUIRE(fast->latest->Accept(std::move(f_res)));
+  }
+  ui.PumpUntil([&] { return editor.GetLinkTargetAt({1, 0}) == "fast-v2"; });
+  CHECK(editor.GetLinkTargetAt({1, 5}) == "slow-v1");
+
+  // 3) Insert a newline above line 1: line 1 shifts to line 2.
+  // Fast provider returns immediately for line 2 while slow provider is still in-flight:
+  // slow provider's retained slot shifts cleanly to line 2 without jumping back to line 1 or disappearing.
+  fast->latest.reset();
+  slow->latest.reset();
+  REQUIRE(editor.ReplaceText({{0, 0}, {0, 0}}, "prepended\n"));
+  ui.PumpUntil([&] { return fast->latest.has_value() && slow->latest.has_value(); });
+  {
+    ce::DecorationResult f_res;
+    f_res.links.mode = ce::ApplyMode::ReplaceRange;
+    f_res.links.values[2].push_back({0, 4, "fast-v3"});
+    REQUIRE(fast->latest->Accept(std::move(f_res)));
+  }
+  ui.PumpUntil([&] { return editor.GetLinkTargetAt({2, 0}) == "fast-v3"; });
+  CHECK(editor.GetLinkTargetAt({1, 5}).empty());
+  CHECK(editor.GetLinkTargetAt({2, 5}) == "slow-v1");
+
+  // 4) Remove slow provider: removes only slow's decorations while fast stays intact and its receiver is NOT cancelled.
+  const int fast_calls_before_remove = fast->calls;
+  const auto fast_receiver = *fast->latest;
+  REQUIRE(editor.RemoveDecorationProvider(slow));
+  ui.Pump();
+  CHECK(editor.GetLinkTargetAt({2, 5}).empty());
+  CHECK(editor.GetLinkTargetAt({2, 0}) == "fast-v3");
+  CHECK_FALSE(fast_receiver.IsCancelled());
+  CHECK(fast->calls == fast_calls_before_remove);
+}
+
+TEST_CASE("DecorationTrigger and targeted RequestDecorationRefresh avoid cancelling unrelated providers",
+          "[ui][ide][decoration]") {
+  struct TriggeredProvider final : ce::DecorationProvider {
+    std::set<ce::DecorationType> caps;
+    ce::DecorationTrigger triggers;
+    std::optional<ce::DecorationReceiver> latest;
+    ce::DecorationContext last_context;
+    int calls = 0;
+
+    TriggeredProvider(std::set<ce::DecorationType> caps_arg, ce::DecorationTrigger triggers_arg)
+        : caps(std::move(caps_arg)), triggers(triggers_arg) {}
+
+    std::set<ce::DecorationType> GetCapabilities() const override { return caps; }
+
+    ce::DecorationTrigger GetTriggers() const override { return triggers; }
+
+    Task<void> ProvideDecorations(ce::DecorationContext context, ce::DecorationReceiver receiver) override {
+      ++calls;
+      last_context = std::move(context);
+      latest = std::move(receiver);
+      co_return;
+    }
+  };
+
+  const ce::EditorController editor;
+  // Default triggers (TextChange | ViewportChange) exclude CursorChange.
+  const auto syntax = std::make_shared<LinkProvider>();
+  const auto cursor = std::make_shared<TriggeredProvider>(
+      std::set<ce::DecorationType>{ce::DecorationType::DocumentHighlight},
+      ce::DecorationTrigger::TextChange | ce::DecorationTrigger::ViewportChange | ce::DecorationTrigger::CursorChange);
+  const auto manual = std::make_shared<TriggeredProvider>(
+      std::set<ce::DecorationType>{ce::DecorationType::GutterIcon}, ce::DecorationTrigger::None);
+  const auto unregistered = std::make_shared<TriggeredProvider>(
+      std::set<ce::DecorationType>{ce::DecorationType::CodeLens}, ce::DecorationTrigger::None);
+
+  const TestApplication app([&] {
+    return ce::CodeEditor(editor, {
+        .document = "alpha beta\ngamma delta\n",
+        .decoration_providers = {syntax, cursor, manual},
+    });
+  });
+  UiTest ui(app.app, {.viewport = {420, 200}});
+  ui.PumpUntil([&] { return syntax->latest.has_value() && cursor->calls == 1 && manual->calls == 1; });
+
+  const auto syntax_recv = *syntax->latest;
+  const auto cursor_recv = *cursor->latest;
+  const auto manual_recv = *manual->latest;
+
+  // 1) Moving caret / changing selection cancels and re-runs ONLY CursorChange providers.
+  REQUIRE(editor.SetCursorPosition({0, 6}));
+  REQUIRE(editor.SetSelection({{0, 6}, {0, 10}}));
+  ui.PumpUntil([&] { return cursor->calls == 2; });
+  CHECK(cursor_recv.IsCancelled());
+  CHECK_FALSE(syntax_recv.IsCancelled());
+  CHECK_FALSE(manual_recv.IsCancelled());
+  CHECK(manual->calls == 1);
+  // Original syntax receiver is still alive and can publish after cursor moves.
+  REQUIRE(syntax_recv.Accept(LinkUpdate("still-alive")));
+  ui.PumpUntil([&] { return editor.GetLinkTargetAt({0, 0}) == "still-alive"; });
+
+  // 2) Targeted RequestDecorationRefresh(DecorationType) cancels & re-runs only matching providers.
+  const auto cursor_recv_2 = *cursor->latest;
+  CHECK_FALSE(editor.RequestDecorationRefresh(ce::DecorationType::CodeLens));
+  REQUIRE(editor.RequestDecorationRefresh(ce::DecorationType::GutterIcon));
+  ui.PumpUntil([&] { return manual->calls == 2; });
+  CHECK(manual_recv.IsCancelled());
+  CHECK_FALSE(syntax_recv.IsCancelled());
+  CHECK_FALSE(cursor_recv_2.IsCancelled());
+  CHECK(cursor->calls == 2);
+
+  // 3) Targeted RequestDecorationRefresh(provider) cancels & re-runs only that provider.
+  const auto manual_recv_2 = *manual->latest;
+  CHECK_FALSE(editor.RequestDecorationRefresh(unregistered));
+  syntax->latest.reset();
+  REQUIRE(editor.RequestDecorationRefresh(syntax));
+  ui.PumpUntil([&] { return syntax->latest.has_value(); });
+  CHECK(syntax_recv.IsCancelled());
+  CHECK_FALSE(cursor_recv_2.IsCancelled());
+  CHECK_FALSE(manual_recv_2.IsCancelled());
+  CHECK(cursor->calls == 2);
+  CHECK(manual->calls == 2);
+
+  // 4) Text edit schedules TextChange providers (syntax + cursor), skipping DecorationTrigger::None (manual).
+  const auto syntax_recv_2 = *syntax->latest;
+  syntax->latest.reset();
+  REQUIRE(editor.ReplaceText({{0, 0}, {0, 0}}, "!"));
+  ui.PumpUntil([&] { return syntax->latest.has_value() && cursor->calls == 3; });
+  CHECK(syntax_recv_2.IsCancelled());
+  CHECK(cursor_recv_2.IsCancelled());
+  CHECK_FALSE(manual_recv_2.IsCancelled());
+  CHECK(manual->calls == 2);
+
+  // 5) Manual refresh after skipped edits gives empty text_changes with previous_text_revision == text_revision.
+  const auto prior_manual_rev = manual->last_context.text_revision;
+  REQUIRE(editor.RequestDecorationRefresh(manual));
+  ui.PumpUntil([&] { return manual->calls == 3; });
+  CHECK(manual->last_context.text_changes.empty());
+  CHECK(manual->last_context.text_revision > prior_manual_rev);
+  CHECK(manual->last_context.previous_text_revision == manual->last_context.text_revision);
+}
+
+TEST_CASE("PushDecorationProvider replays pre-mount snapshots, applies synchronously on UI thread, "
+          "accepts background pushes, and isolates shared families",
+          "[ui][ide][decoration][push]") {
+  const ce::EditorController editor;
+  const auto push = std::make_shared<ce::PushDecorationProvider>(
+      std::set<ce::DecorationType>{ce::DecorationType::Link, ce::DecorationType::FoldRegion});
+  const auto pull = std::make_shared<LinkProvider>();
+
+  // Pre-mount Publish is retained and replayed as soon as the editor mounts.
+  {
+    ce::DecorationResult initial;
+    initial.links.values[1] = {{0, 4, "push-premount"}};
+    initial.fold_regions.values = {{1, 3}};
+    push->Publish(std::move(initial));
+  }
+
+  const TestApplication app([&] {
+    return ce::CodeEditor(editor, {
+        .document = "top\nhead body\nmid\nend\n",
+        .decoration_providers = {push, pull},
+    });
+  });
+  UiTest ui(app.app, {.viewport = {420, 200}});
+  ui.PumpUntil([&] { return pull->latest.has_value(); });
+  CHECK(editor.GetLinkTargetAt({1, 1}) == "push-premount");
+  REQUIRE(editor.FoldAt(1));
+  CHECK_FALSE(editor.IsLineVisible(2));
+  REQUIRE(editor.UnfoldAt(1));
+
+  // Sibling pull provider shares DecorationType::Link without clobbering push.
+  {
+    ce::DecorationResult pull_result;
+    pull_result.links.mode = ce::ApplyMode::ReplaceRange;
+    pull_result.links.values[1] = {{5, 4, "pull-link"}};
+    REQUIRE(pull->latest->Accept(std::move(pull_result)));
+    ui.PumpUntil([&] { return editor.GetLinkTargetAt({1, 6}) == "pull-link"; });
+  }
+  CHECK(editor.GetLinkTargetAt({1, 1}) == "push-premount");
+
+  // UI-thread Publish replaces push's own slot synchronously without touching pull's link.
+  {
+    ce::DecorationResult next;
+    next.links.values[1] = {{0, 4, "push-sync"}};
+    next.fold_regions.values = {{1, 2}};
+    push->Publish(std::move(next));
+  }
+  CHECK(editor.GetLinkTargetAt({1, 1}) == "push-sync");
+  CHECK(editor.GetLinkTargetAt({1, 6}) == "pull-link");
+  REQUIRE(editor.FoldAt(1));
+  CHECK_FALSE(editor.IsLineVisible(2));
+  CHECK(editor.IsLineVisible(3));
+  REQUIRE(editor.UnfoldAt(1));
+
+  // Edits above shift push's decorations in place, and RequestDecorationRefresh() does not clobber them.
+  REQUIRE(editor.InsertTextAt({0, 0}, "\n"));
+  CHECK(editor.GetLinkTargetAt({2, 1}) == "push-sync");
+  CHECK(editor.GetLinkTargetAt({2, 6}) == "pull-link");
+  REQUIRE(editor.RequestDecorationRefresh());
+  ui.Pump();
+  CHECK(editor.GetLinkTargetAt({2, 1}) == "push-sync");
+
+  // Off-thread Publish posts safely to the UI thread.
+  std::thread worker([&] {
+    ce::DecorationResult bg;
+    bg.links.values[2] = {{0, 4, "push-bg"}};
+    push->Publish(std::move(bg));
+  });
+  worker.join();
+  ui.PumpUntil([&] { return editor.GetLinkTargetAt({2, 1}) == "push-bg"; });
+
+  // Clear() clears only push's slot and preserves pull's contribution.
+  push->Clear();
+  CHECK(editor.GetLinkTargetAt({2, 1}).empty());
+  CHECK(editor.GetLinkTargetAt({2, 6}) == "pull-link");
 }

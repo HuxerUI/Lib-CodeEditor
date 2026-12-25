@@ -7,7 +7,9 @@
 /// can also be retained and used by background work. Text positions use
 /// zero-based logical lines and UTF-16 code-unit columns.
 
+#include <cstdint>
 #include <functional>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <string_view>
@@ -54,13 +56,56 @@ enum class DecorationType {
   Link,
 };
 
-/// @brief How one decoration update combines with the current document decorations.
+/// @brief Editor state changes that automatically schedule a decoration provider.
+///
+/// Providers also run when initially attached, after loading a document or
+/// changing language configuration or metadata, and when targeted by
+/// EditorController::RequestDecorationRefresh().
+enum class DecorationTrigger : std::uint8_t {
+  /// Only runs on attachment, document/configuration changes, and explicit refresh calls.
+  None = 0,
+  /// Runs after document text edits, including undo and redo.
+  TextChange = 1 << 0,
+  /// Runs when the visible line range or viewport settle state changes.
+  ViewportChange = 1 << 1,
+  /// Runs when the caret position or selection changes.
+  CursorChange = 1 << 2,
+};
+
+/// Combines two decoration trigger masks.
+constexpr DecorationTrigger operator|(DecorationTrigger left, DecorationTrigger right) noexcept {
+  return static_cast<DecorationTrigger>(static_cast<std::uint8_t>(left) | static_cast<std::uint8_t>(right));
+}
+
+/// Intersects two decoration trigger masks.
+constexpr DecorationTrigger operator&(DecorationTrigger left, DecorationTrigger right) noexcept {
+  return static_cast<DecorationTrigger>(static_cast<std::uint8_t>(left) & static_cast<std::uint8_t>(right));
+}
+
+/// Inverts a decoration trigger mask.
+constexpr DecorationTrigger operator~(DecorationTrigger value) noexcept {
+  return static_cast<DecorationTrigger>(~static_cast<std::uint8_t>(value) & 0x07U);
+}
+
+/// Adds triggers to an existing mask.
+constexpr DecorationTrigger& operator|=(DecorationTrigger& left, DecorationTrigger right) noexcept {
+  left = left | right;
+  return left;
+}
+
+/// Restricts an existing mask to the shared triggers.
+constexpr DecorationTrigger& operator&=(DecorationTrigger& left, DecorationTrigger right) noexcept {
+  left = left & right;
+  return left;
+}
+
+/// @brief How one decoration update combines with the provider's prior decorations in a family.
 enum class ApplyMode {
-  /// Adds values to the existing family.
+  /// Appends values to this provider's existing decorations in the family.
   Merge,
-  /// Replaces the family within the request's inclusive visible line range.
+  /// Replaces this provider's decorations within the request's inclusive visible line range.
   ReplaceRange,
-  /// Replaces the family throughout the document.
+  /// Replaces all of this provider's decorations in the family across the document.
   ReplaceAll,
 };
 
@@ -77,7 +122,8 @@ struct DecorationUpdate {
 /// @brief Updates produced for one decoration request.
 ///
 /// Each family is applied independently when the provider advertises it.
-/// Across providers, the strongest mode is ReplaceAll, followed by ReplaceRange and Merge.
+/// When multiple providers share a family, each provider's mode scopes only its own
+/// contribution while preserving other providers' existing decorations.
 struct DecorationResult {
   /// Syntax spans keyed by logical line.
   DecorationUpdate<LineDecorations<StyleSpan>> syntax_spans;
@@ -181,11 +227,57 @@ class DecorationProvider {
   /// Returns the families this provider can publish. Read when registering the provider.
   virtual std::set<DecorationType> GetCapabilities() const = 0;
 
+  /// Returns the automatic triggers that schedule this provider. Read when registering the provider.
+  virtual DecorationTrigger GetTriggers() const {
+    return DecorationTrigger::TextChange | DecorationTrigger::ViewportChange;
+  }
+
   /// @brief Starts processing a viewport decoration request.
   /// @param context Owned request snapshot with document text and revision information.
   /// @param receiver Delivery handle for publishing updates.
   /// @return A task that runs on the UI thread and can be cancelled when superseded.
   virtual Task<void> ProvideDecorations(DecorationContext context, DecorationReceiver receiver) = 0;
+};
+
+/// @brief Push-driven DecorationProvider for external state such as breakpoints,
+/// debug execution lines, build errors, or LSP pushed diagnostics.
+///
+/// Publish() and Clear() replace the provider's snapshot for all declared
+/// capabilities and push immediately to attached editors without requiring a
+/// custom DecorationProvider subclass, coroutine, or RequestDecorationRefresh().
+/// Calls on the UI thread apply synchronously; off-thread calls post to the UI thread.
+/// Text edits shift already-published decorations in place without replaying the
+/// cached snapshot; loading a new document replays the latest snapshot unless Clear() is called.
+class PushDecorationProvider final : public DecorationProvider {
+ public:
+  /// @brief Creates a push provider advertising the supplied decoration families.
+  /// @param capabilities Decoration families this provider publishes.
+  explicit PushDecorationProvider(std::set<DecorationType> capabilities);
+
+  /// @brief Replaces the provider's decoration snapshot and pushes it to attached editors.
+  /// @param result Snapshot to publish. Declared families left in ApplyMode::Merge are
+  /// promoted to ApplyMode::ReplaceAll so omitted lines clear cleanly.
+  void Publish(DecorationResult result);
+
+  /// @brief Clears all declared decoration families owned by this provider on attached editors.
+  void Clear();
+
+  /// Returns the decoration families declared at construction.
+  std::set<DecorationType> GetCapabilities() const override;
+
+  /// Returns DecorationTrigger::None so edits, scrolling, and caret movement never cancel this provider.
+  DecorationTrigger GetTriggers() const override;
+
+  /// Binds a live editor receiver and replays the latest published snapshot, if any.
+  Task<void> ProvideDecorations(DecorationContext context, DecorationReceiver receiver) override;
+
+ private:
+  friend struct detail::DecorationReceiverAccess;
+
+  std::set<DecorationType> capabilities_;
+  mutable std::mutex mutex_;
+  std::optional<DecorationResult> latest_;
+  std::vector<DecorationReceiver> receivers_;
 };
 
 /// @brief Semantic category used by the completion panel to present an item.

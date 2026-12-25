@@ -38,7 +38,7 @@ void LspDocument::ClearDiagnostics() {
   diagnostic_items = nullptr;
   if (diagnostics.empty()) return;
   diagnostics.clear();
-  if (editor.GetDocument() == active) editor.ClearDiagnostics();
+  if (diagnostic_provider && editor.GetDocument() == active) diagnostic_provider->Clear();
 }
 
 void LspDocument::Close() {
@@ -70,11 +70,14 @@ void LspDocument::Publish(Json& params) {
     }
   }
   // Each publication replaces the previous diagnostics, including an empty publication.
-  ClearDiagnostics();
   diagnostics = std::move(next);
   // Some servers identify fixes through opaque diagnostic data and source codes.
-  if (session->Supports("codeActionProvider")) diagnostic_items = std::move(params.at("diagnostics"));
-  if (!lines.empty()) editor.SetBatchLineDiagnostics(std::move(lines));
+  diagnostic_items = session->Supports("codeActionProvider") ? std::move(params.at("diagnostics")) : Json(nullptr);
+  if (diagnostic_provider) {
+    DecorationResult result;
+    result.diagnostics.values = std::move(lines);
+    diagnostic_provider->Publish(std::move(result));
+  }
 }
 
 }  // namespace detail

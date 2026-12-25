@@ -180,8 +180,21 @@ Task<bool> RefreshFolds(DocumentRequest request) {
     }
     return regions;
   });
-  // The editor already normalizes duplicates and preserves matching collapsed regions.
-  co_return request.Current() && request.doc->editor.SetFoldRegions(std::move(regions));
+  if (!request.Current()) co_return false;
+  // Register lazily on the first valid server reply so servers without folding support
+  // never touch application-owned FoldRegion providers.
+  if (!request.doc->fold_provider) {
+    request.doc->fold_provider =
+        std::make_shared<PushDecorationProvider>(std::set<DecorationType>{DecorationType::FoldRegion});
+    if (!request.doc->editor.AddDecorationProvider(request.doc->fold_provider)) {
+      request.doc->fold_provider.reset();
+      co_return false;
+    }
+  }
+  DecorationResult result;
+  result.fold_regions.values = std::move(regions);
+  request.doc->fold_provider->Publish(std::move(result));
+  co_return true;
 }
 
 Task<CompletionDetails> ResolveCompletion(std::weak_ptr<LspDocument> source, int version,
