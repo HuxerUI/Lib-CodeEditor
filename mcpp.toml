@@ -15,7 +15,7 @@ id        = "org.huxerui.lib.codeeditor"
 namespace = "huxerui::codeeditor"
 
 [dependencies]
-huxerui.huxerui      = "0.9.6"
+huxerui.huxerui      = "0.9.7"
 compat.nlohmann-json = "3.12.0"
 
 [targets.codeeditor]
