@@ -12,6 +12,9 @@
 .DS_Store
 Thumbs.db
 
+/target/
+/.mcpp/
+
 # Local backup directories
 /codeeditor-backup/
 

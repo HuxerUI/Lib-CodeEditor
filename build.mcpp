@@ -1,0 +1,33 @@
+// Select UI and LSP sources (with desktop stdio transport where supported) and run huxerui.rules.
+// Headless engine sources (src/core/*.cpp) are declared in mcpp.toml [build] sources.
+
+import std;
+import mcpp;
+import huxerui.rules;
+
+int main() {
+    huxerui::rules::options options{
+        .sources = {
+            "src/codeeditor/codeeditor.cpp",
+            "src/codeeditor/decoration_pipeline.cpp",
+            "src/codeeditor/diff_editor.cpp",
+            "src/codeeditor/model.cpp",
+            "src/codeeditor/text_input_bridge.cpp",
+            "src/codeeditor/theme.cpp",
+            "src/lsp/actions.cpp",
+            "src/lsp/client.cpp",
+            "src/lsp/decorations.cpp",
+            "src/lsp/editor.cpp",
+            "src/lsp/features.cpp",
+            "src/lsp/transport.cpp",
+        },
+    };
+    const std::string_view os = mcpp::target_os();
+    const std::string_view env = mcpp::target_env();
+    if (os == "windows") {
+        options.sources.push_back("src/lsp/process_windows.cpp");
+    } else if (os == "macos" || (os == "linux" && env != "android")) {
+        options.sources.push_back("src/lsp/process_posix.cpp");
+    }
+    return huxerui::rules::configure(std::move(options)) ? 0 : 1;
+}

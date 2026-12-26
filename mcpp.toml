@@ -1,0 +1,72 @@
+[package]
+namespace   = "huxerui"
+name        = "codeeditor"
+version     = "0.1.0"
+standard    = "c++23"
+license     = "MIT"
+repo        = "https://github.com/HuxerUI/Lib-CodeEditor"
+description = "High-performance declarative code editor, diff editor, and LSP client library for HuxerUI"
+
+# The library's public identity.
+[package.metadata.huxerui]
+library   = "HuxerUI::CodeEditor"
+name      = "CodeEditor"
+id        = "org.huxerui.lib.codeeditor"
+namespace = "huxerui::codeeditor"
+
+[dependencies]
+huxerui.huxerui      = "0.9.6"
+compat.nlohmann-json = "3.12.0"
+
+[targets.codeeditor]
+kind = "lib"
+
+# The module an mcpp consumer imports (`import huxerui.codeeditor;`); a CMake consumer includes `<huxerui/codeeditor.h>`.
+[lib]
+path = "modules/codeeditor.cppm"
+
+[build]
+# Pure headless engine sources (matching CMake's `codeeditor_core`).
+# UI and LSP sources (`src/codeeditor/*.cpp`, `src/lsp/*.cpp`) are registered by build.mcpp via huxerui.rules.
+sources = [
+    "src/core/buffer.cpp",
+    "src/core/decoration.cpp",
+    "src/core/diff.cpp",
+    "src/core/document.cpp",
+    "src/core/editor_core.cpp",
+    "src/core/editor_core_ime.cpp",
+    "src/core/editor_types.cpp",
+    "src/core/foundation.cpp",
+    "src/core/gesture.cpp",
+    "src/core/ime_types.cpp",
+    "src/core/interaction.cpp",
+    "src/core/keymap.cpp",
+    "src/core/layout.cpp",
+    "src/core/line_height_tree.cpp",
+    "src/core/linked_editing.cpp",
+    "src/core/piece_tree.cpp",
+    "src/core/render_composer.cpp",
+    "src/core/search.cpp",
+    "src/core/text_edit_utils.cpp",
+    "src/core/undo.cpp",
+    "src/core/utility.cpp",
+    "src/core/visual.cpp",
+]
+include_dirs         = ["include", "src"]
+private_include_dirs = ["src"]
+defines              = ["CODEEDITOR_SEARCH_IMPL_STD=1"]
+
+[target.windows.build]
+defines = ["NOMINMAX", "WIN32_LEAN_AND_MEAN", "CODEEDITOR_LSP_STDIO"]
+
+[target.macos.build]
+defines = ["CODEEDITOR_LSP_STDIO"]
+
+[target.'cfg(all(os = "linux", not(env = "android")))'.build]
+defines = ["CODEEDITOR_LSP_STDIO"]
+
+[target.'cfg(env = "android")'.runtime]
+libraries = ["log"]
+
+[target.'cfg(os = "emscripten")']
+requires_abi = { exceptions = true }
