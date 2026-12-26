@@ -157,4 +157,4 @@ The `HuxerUI::CodeEditor` library is self-contained and has no external dependen
 
 ## License
 
-Component code license is pending. SweetLine follows its upstream license.
+CodeEditor is distributed under the [MIT License](LICENSE). SweetLine follows its upstream license.
