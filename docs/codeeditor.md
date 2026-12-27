@@ -10,9 +10,23 @@ Create a controller with `UseCodeEditor()` during composition and pass it to `Co
 
 `EditorOptions::document` accepts a UTF-8 string or a shared `Document` handle and defaults to empty text. The editor creates an in-memory document when it mounts with text or receives a different text value. Equal text inputs and copies of the same handle reuse the active document and its editing history. A different handle or a call to `LoadDocument` replaces the document and publishes `DocumentLoaded`. The mounted session keeps its settings, theme, keymap, metadata, and providers.
 
-Create a document with `Document(text)`, `Document::FromFile(file)`, or `Document::FromFileReference(reference)`. All three use a copy-on-write B-tree piece tree and keep edits in memory. External file changes do not automatically reload the editor.
+Create a document with `Document(std::move(text))` for owned text or `Document::FromBuffer(buffer)` to index a retained SDK `BufferReference` or slice without copying. Keep the referenced bytes unchanged until the last document or snapshot releases them. All documents use a copy-on-write B-tree piece tree and keep edits in memory.
 
-On Windows, both file APIs read local files up to and including 4 MiB into owned memory. Once opened, these files can be rewritten, truncated, or replaced without changing existing documents or snapshots. Larger Windows files and nonempty local files on other platforms use read-only memory mapping. Keep mapped bytes unchanged until the last document or snapshot releases them. Windows allows rename sharing but may still reject some replacement operations and blocks in-place writes.
+### Opening files
+
+`Document::Open` accepts a local `File` or a picker `FileReference` and returns `IoResult<Document>`. It reads raw bytes, preserving the BOM, embedded NULs, malformed UTF-8 and line endings. An empty file opens successfully. Check `Succeeded()` before accessing the document.
+
+Use `co_await Document::OpenAsync(file, mode)` from a HuxerUI task for large files and asynchronous providers. The task owns its input and builds the index on a worker where available. On single-threaded Web builds, indexing runs on the calling thread.
+
+| `FileLoadMode` | Storage |
+| --- | --- |
+| `Auto` (default) | Copies files up to and including 4 MiB into memory. Larger files require a read-only mapping. |
+| `InMemory` | Copies all bytes into independent memory. Use this when other tools might overwrite or truncate the file. |
+| `MemoryMapped` | Maps nonempty files directly, regardless of size. Use only for stable sources. |
+
+When a provider does not report a size, `Auto` reads at most 4 MiB plus one byte to decide whether a mapping is required. If mapping is unavailable, opening a larger file fails. The editor never imports a temporary copy or silently switches to an unbounded read.
+
+Keep mapped files unchanged until all documents and snapshots release them. On Windows, local mappings allow rename sharing but block in-place writes and may prevent some replacement operations. On POSIX, modifying the underlying file can invalidate the editor's indexes and truncation can crash the process. File change notifications cannot protect a mapping. The application decides when to reload a document.
 
 `GetDocument()` returns the current shared handle. Read it with `GetText()`, `GetLineText()`, `GetLineSlice()`, `GetLineColumns()`, `GetByteLength()`, and `GetLineCount()`, or capture an O(1) immutable, thread-safe `DocumentSnapshot` via `CreateSnapshot()`. The document handle remains readable on the UI thread after the editor is unmounted.
 

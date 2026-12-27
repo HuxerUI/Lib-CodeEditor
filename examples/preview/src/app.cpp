@@ -1279,65 +1279,34 @@ View EditorWorkbench(State<DemoSettings> settings, DemoSearch search, State<bool
     });
   };
 
-  const auto open_file_reference = [syntaxes, cache_dir, tasks, load_generation, loading_message, local_title,
+  const auto open_file_reference = [syntaxes, tasks, load_generation, loading_message, local_title,
                                     local_meta, local_id, commit_sample, search](FileReference ref) {
     const std::uint64_t ticket = load_generation.Get() + 1;
     load_generation = ticket;
     const std::string display_name = ref.Name().empty() ? "file" : ref.Name();
     loading_message = "Opening " + display_name + "...";
-    tasks.Launch([ref = std::move(ref), display_name, bundle = syntaxes.Get(), dir = cache_dir.Get(), ticket,
+    tasks.Launch([ref = std::move(ref), display_name, bundle = syntaxes.Get(), ticket,
                   load_generation, loading_message, local_title, local_meta, local_id, commit_sample,
                   search]() -> Task<void> {
-      std::shared_ptr<demo::LoadedSample> loaded;
-      std::string error_detail;
       try {
-        auto opened = co_await RunWorker([ref, bundle, ticket] {
-          return demo::LoadFileReferenceSample(ref, *bundle, ticket);
-        });
-        if (opened.Succeeded()) {
-          loaded = std::make_shared<demo::LoadedSample>(std::move(opened).Value());
-        } else {
-          error_detail = opened.Error().message;
-          if (opened.Error().code == IoErrorCode::Unsupported && dir.has_value()) {
-            // Stream-copy into a two-slot cache file so non-mappable providers stay bounded in memory
-            // without overwriting a previously memory-mapped import while it is still active.
-            co_await dir->CreateDirectoriesAsync();
-            const File imported = dir->Child("codeeditor_preview_import_" + std::to_string(ticket % 2U) + ".tmp");
-            if (co_await ref.ImportToAsync(imported, true)) {
-              loaded = co_await RunWorker([imported, display_name, bundle] {
-                return std::make_shared<demo::LoadedSample>(
-                    demo::LoadLocalFileSample(imported, *bundle, display_name));
-              });
-            }
-          }
-          if (!loaded && opened.Error().code == IoErrorCode::Unsupported && !dir.has_value()) {
-            auto read = co_await ref.ReadStringAsync();
-            if (read.Succeeded()) {
-              loaded = std::make_shared<demo::LoadedSample>(
-                  demo::LoadInMemoryLocalSample(display_name, std::move(read.Value()), *bundle));
-            } else {
-              error_detail = read.Error().message;
-            }
-          }
+        auto opened = co_await demo::LoadFileReferenceSampleAsync(ref, *bundle, ticket);
+        if (load_generation.Get() != ticket) co_return;
+        loading_message = std::string{};
+        if (!opened.Succeeded()) {
+          search.status = "Unable to open " + display_name + ": " + opened.Error().message;
+          co_return;
         }
+        auto loaded = std::make_shared<demo::LoadedSample>(std::move(opened).Value());
+        local_title = loaded->title;
+        local_meta = demo::FormatByteSize(loaded->byte_length);
+        local_id = loaded->id;
+        commit_sample(std::move(loaded));
       } catch (const std::exception& error) {
         if (load_generation.Get() == ticket) {
           loading_message = std::string{};
           search.status = std::string("Open failed: ") + error.what();
         }
-        co_return;
       }
-      if (load_generation.Get() != ticket) co_return;
-      loading_message = std::string{};
-      if (!loaded) {
-        search.status = error_detail.empty() ? ("Unable to read " + display_name)
-                                             : ("Unable to open " + display_name + ": " + error_detail);
-        co_return;
-      }
-      local_title = loaded->title;
-      local_meta = demo::FormatByteSize(loaded->byte_length);
-      local_id = loaded->id;
-      commit_sample(std::move(loaded));
     });
   };
 

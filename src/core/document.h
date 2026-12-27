@@ -6,7 +6,6 @@
 #include <list>
 #include <utility>
 
-#include "core/buffer.h"
 #include "core/decoration.h"
 #include "core/foundation.h"
 #include "core/piece_tree.h"
@@ -21,7 +20,7 @@ class CoreDocument {
   explicit CoreDocument(U8String&& original_string);
   explicit CoreDocument(const U8String& original_string);
   explicit CoreDocument(const U16String& original_string);
-  explicit CoreDocument(UniquePtr<TextBuffer>&& original_buffer);
+  explicit CoreDocument(const TextBufferPage& original_page);
   ~CoreDocument();
 
   // --- Document metrics ---

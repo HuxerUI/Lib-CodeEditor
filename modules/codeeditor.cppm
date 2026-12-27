@@ -105,6 +105,7 @@ export namespace huxerui::codeeditor {
     using huxerui::codeeditor::EditorStyle;
     using huxerui::codeeditor::EditorTextStyle;
     using huxerui::codeeditor::EditorTheme;
+    using huxerui::codeeditor::FileLoadMode;
     using huxerui::codeeditor::FlowGuide;
     using huxerui::codeeditor::FoldArrowMode;
     using huxerui::codeeditor::FoldRegion;

@@ -29,7 +29,6 @@ path = "modules/codeeditor.cppm"
 # Pure headless engine sources (matching CMake's `codeeditor_core`).
 # UI and LSP sources (`src/codeeditor/*.cpp`, `src/lsp/*.cpp`) are registered by build.mcpp via huxerui.rules.
 sources = [
-    "src/core/buffer.cpp",
     "src/core/decoration.cpp",
     "src/core/diff.cpp",
     "src/core/document.cpp",

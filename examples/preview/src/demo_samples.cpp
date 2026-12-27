@@ -21,6 +21,15 @@ double ElapsedMs(std::chrono::steady_clock::time_point start) {
   return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
 }
 
+void TryLoadCachedDocument(LoadedSample& sample, const fs::path& path) {
+  const auto start = std::chrono::steady_clock::now();
+  auto opened = ce::Document::Open(huxerui::File(path.u8string()));
+  if (!opened.Succeeded()) return;
+  sample.document = std::move(opened).Value();
+  sample.load_ms = ElapsedMs(start);
+  sample.loaded_from_file = true;
+}
+
 std::string LowerAscii(std::string_view input) {
   std::string out(input);
   for (char& ch : out) {
@@ -364,10 +373,7 @@ LoadedSample LoadBuiltinSample(const SampleDescriptor& sample, const huxerui::Re
         result.generated_now = WriteStructuredCppFile(path, lines);
       }
       if (HasCachedFile(path, min_bytes)) {
-        const auto open_start = std::chrono::steady_clock::now();
-        result.document = ce::Document::FromFile(huxerui::File(path.string()));
-        result.load_ms = ElapsedMs(open_start);
-        result.loaded_from_file = true;
+        TryLoadCachedDocument(result, path);
       }
     }
     if (!result.loaded_from_file) {
@@ -384,10 +390,7 @@ LoadedSample LoadBuiltinSample(const SampleDescriptor& sample, const huxerui::Re
         result.generated_now = WriteMinifiedJsonFile(path, kTargetBytes);
       }
       if (HasCachedFile(path, kTargetBytes - 2048U)) {
-        const auto open_start = std::chrono::steady_clock::now();
-        result.document = ce::Document::FromFile(huxerui::File(path.string()));
-        result.load_ms = ElapsedMs(open_start);
-        result.loaded_from_file = true;
+        TryLoadCachedDocument(result, path);
       }
     }
     if (!result.loaded_from_file) {
@@ -405,33 +408,12 @@ LoadedSample LoadBuiltinSample(const SampleDescriptor& sample, const huxerui::Re
   return result;
 }
 
-LoadedSample LoadLocalFileSample(const huxerui::File& file, const SyntaxBundle& syntaxes, std::string display_name) {
+huxerui::Task<huxerui::IoResult<LoadedSample>> LoadFileReferenceSampleAsync(
+    huxerui::FileReference reference, const SyntaxBundle& syntaxes, std::uint64_t ticket) {
   const auto started = std::chrono::steady_clock::now();
-  const std::string name = !display_name.empty() ? std::move(display_name)
-                                                 : (file.Name().empty() ? file.Path() : file.Name());
-  auto [language, syntax_json] = DetectSyntaxByFilename(name, syntaxes);
-
-  LoadedSample result;
-  result.id = "local:" + file.Path();
-  result.folder = "local";
-  result.title = name;
-  result.language = std::move(language);
-  result.syntax_json = std::move(syntax_json);
-  result.document = ce::Document::FromFile(file);
-  result.loaded_from_file = true;
-  result.load_ms = ElapsedMs(started);
-  result.line_count = result.document.GetLineCount();
-  result.byte_length = result.document.GetByteLength();
-  result.rich_decorations = result.line_count <= 25000U;
-  return result;
-}
-
-huxerui::IoResult<LoadedSample> LoadFileReferenceSample(const huxerui::FileReference& reference,
-                                                        const SyntaxBundle& syntaxes, std::uint64_t ticket) {
-  const auto started = std::chrono::steady_clock::now();
-  auto opened = ce::Document::FromFileReference(reference);
+  auto opened = co_await ce::Document::OpenAsync(reference);
   if (!opened.Succeeded()) {
-    return huxerui::IoResult<LoadedSample>::Failure(std::move(opened).Error());
+    co_return huxerui::IoResult<LoadedSample>::Failure(std::move(opened).Error());
   }
 
   const auto local = reference.AsFile();
@@ -452,25 +434,7 @@ huxerui::IoResult<LoadedSample> LoadFileReferenceSample(const huxerui::FileRefer
   result.line_count = result.document.GetLineCount();
   result.byte_length = result.document.GetByteLength();
   result.rich_decorations = result.line_count <= 25000U;
-  return huxerui::IoResult<LoadedSample>::Success(std::move(result));
-}
-
-LoadedSample LoadInMemoryLocalSample(std::string filename, std::string content, const SyntaxBundle& syntaxes) {
-  const auto started = std::chrono::steady_clock::now();
-  auto [language, syntax_json] = DetectSyntaxByFilename(filename, syntaxes);
-
-  LoadedSample result;
-  result.id = "local-mem:" + filename;
-  result.folder = "local";
-  result.title = std::move(filename);
-  result.language = std::move(language);
-  result.syntax_json = std::move(syntax_json);
-  result.document = ce::Document(std::move(content));
-  result.load_ms = ElapsedMs(started);
-  result.line_count = result.document.GetLineCount();
-  result.byte_length = result.document.GetByteLength();
-  result.rich_decorations = result.line_count <= 25000U;
-  return result;
+  co_return huxerui::IoResult<LoadedSample>::Success(std::move(result));
 }
 
 std::string FormatCount(std::size_t count) {

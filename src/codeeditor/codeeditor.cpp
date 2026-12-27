@@ -46,14 +46,6 @@
 #include <vector>
 
 namespace huxerui::codeeditor {
-namespace detail {
-
-struct DocumentAccess {
-  static const std::shared_ptr<CoreDocument>& Core(const Document& document) { return document.core_; }
-};
-
-}  // namespace detail
-
 namespace {
 
 using namespace huxerui;
@@ -610,6 +602,10 @@ CoreRenderStyles MakeRenderStyles(const EditorTheme& theme) {
 
 namespace detail {
 
+struct DocumentAccess {
+  static const std::shared_ptr<CoreDocument>& Core(const Document& document) { return document.core_; }
+};
+
 namespace {
 
 Document ResolveDocument(const EditorOptions& options) {
@@ -632,7 +628,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
             measurer, options.settings.editor_text_size, options.settings.font_family)),
         core_(std::make_shared<EditorCore>(text_measurer_, options.core_options)),
         document_handle_(ResolveDocument(options)),
-        document_(detail::DocumentAccess::Core(document_handle_)),
+        document_(DocumentAccess::Core(document_handle_)),
         measurer_(measurer), tasks_(std::move(tasks)), menu_(std::move(menu)),
         popup_(std::move(popup)), editor_anchor_(std::move(editor_anchor)),
         clipboard_(std::move(clipboard)), events_(std::move(events)), controller_(std::move(controller)),
@@ -697,9 +693,9 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
       for (const auto& provider : options.newline_action_providers) AddProvider(newline_providers_, provider);
     }
     if (previous && options.document != previous->document) {
-      const Document resolved = ResolveDocument(options);
-      if (detail::DocumentAccess::Core(resolved) != document_) {
-        LoadDocument(resolved);
+      Document resolved = ResolveDocument(options);
+      if (resolved != document_handle_) {
+        LoadDocument(std::move(resolved));
       }
     }
   }
@@ -833,7 +829,8 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
   }
 
   bool LoadDocument(Document document) {
-    if (!detail::DocumentAccess::Core(document)) return false;
+    auto document_core = DocumentAccess::Core(document);
+    if (!document_core) return false;
     text_input_->Detach();
     DismissCompletion();
     DismissInlineSuggestion();
@@ -847,7 +844,7 @@ class EditorSession : public std::enable_shared_from_this<EditorSession> {
     cached_semantics_doc_gen_ = 0;
     direct_scroll_active_ = false;
     document_handle_ = std::move(document);
-    document_ = detail::DocumentAccess::Core(document_handle_);
+    document_ = std::move(document_core);
     // A new client gives pending platform callbacks a stale session ID.
     text_input_ = CreateTextInput();
     Dispatch(core_->loadDocument(document_));

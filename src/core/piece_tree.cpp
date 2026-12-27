@@ -718,16 +718,12 @@ PieceTree::PieceTree(const U8String& text) {
   initFromPage(page);
 }
 
-PieceTree::PieceTree(UniquePtr<TextBuffer>&& buffer) {
-  if (!buffer || buffer->size() == 0 || buffer->data() == nullptr) {
-    return;
-  }
-  std::shared_ptr<const TextBuffer> owned(std::move(buffer));
-  TextBufferPage page{owned->data(), owned->size(), owned};
+PieceTree::PieceTree(const TextBufferPage& page) {
   initFromPage(page);
 }
 
 void PieceTree::initFromPage(const TextBufferPage& page) {
+  assert(page.size == 0 || (page.data && page.owner));
   if (page.data == nullptr || page.size == 0) {
     m_root_.reset();
     return;

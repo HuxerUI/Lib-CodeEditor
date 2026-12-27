@@ -53,7 +53,7 @@ Both recordings start after the files opened on Windows. A script used the publi
 | C++ source | 2,706,729,117 | 100,000,000 |
 | JSON array | 2,097,152 | 1 |
 
-The preview memory-mapped both files with `Document::FromFile`. The C++ file had 99,999,999 LF separators and no trailing newline. Inserting the function call raised the line count to 100,000,001. Undo restored the original count.
+The preview memory-mapped both files. The C++ file had 99,999,999 LF separators and no trailing newline. Inserting the function call raised the line count to 100,000,001. Undo restored the original count.
 
 The preview highlights only the beginning of very long lines. The rest of the JSON remains editable as plain text.
 

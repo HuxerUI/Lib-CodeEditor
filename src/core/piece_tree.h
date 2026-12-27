@@ -7,7 +7,6 @@
 #include <utility>
 #include <vector>
 
-#include "core/buffer.h"
 #include "core/foundation.h"
 
 namespace huxerui::codeeditor {
@@ -42,6 +41,7 @@ inline size_t lineEndingBytes(LineEnding ending) {
 struct TextBufferPage {
   const char* data{nullptr};
   size_t size{0};
+  /// Keeps the storage of a nonempty page alive even when a snapshot outlives its document.
   std::shared_ptr<const void> owner;
 };
 
@@ -171,7 +171,7 @@ class PieceTree {
   PieceTree() = default;
   explicit PieceTree(U8String&& text);
   explicit PieceTree(const U8String& text);
-  explicit PieceTree(UniquePtr<TextBuffer>&& buffer);
+  explicit PieceTree(const TextBufferPage& page);
 
   PieceTreeSnapshot snapshot() const noexcept { return PieceTreeSnapshot::fromRoot(m_root_); }
 
@@ -193,13 +193,13 @@ class PieceTree {
 
   void initFromPage(const TextBufferPage& page);
 
-  std::vector<PieceTreeSpan> appendToEditPages(std::string_view text);
-
   static PieceTreeSpan makePiece(const TextBufferPage& page, size_t byte_offset, uint32_t byte_length);
 
   static PieceTreeSpan slicePiece(const PieceTreeSpan& piece, uint32_t sub_offset, uint32_t sub_length);
 
   static std::vector<PieceTreeSpan> chunkPage(const TextBufferPage& page, size_t start_offset, size_t byte_length);
+
+  std::vector<PieceTreeSpan> appendToEditPages(std::string_view text);
 
   static std::shared_ptr<const PieceTreeNode> makeLeaf(std::vector<PieceTreeSpan> pieces);
 

@@ -11,6 +11,7 @@ int main() {
             "src/codeeditor/codeeditor.cpp",
             "src/codeeditor/decoration_pipeline.cpp",
             "src/codeeditor/diff_editor.cpp",
+            "src/codeeditor/document_file.cpp",
             "src/codeeditor/model.cpp",
             "src/codeeditor/text_input_bridge.cpp",
             "src/codeeditor/theme.cpp",

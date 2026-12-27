@@ -78,7 +78,7 @@ CoreDocument::CoreDocument(const U16String& original_string) {
   m_tree_ = PieceTree(std::move(utf8_text));
 }
 
-CoreDocument::CoreDocument(UniquePtr<TextBuffer>&& original_buffer) : m_tree_(std::move(original_buffer)) {}
+CoreDocument::CoreDocument(const TextBufferPage& original_page) : m_tree_(original_page) {}
 
 CoreDocument::~CoreDocument() = default;
 

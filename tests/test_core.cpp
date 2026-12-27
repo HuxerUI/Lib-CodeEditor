@@ -1,7 +1,6 @@
 #include <catch2/catch_amalgamated.hpp>
 
 #include "core_test_support.h"
-#include "core/buffer.h"
 #include "core/document.h"
 #include "core/editor_core.h"
 #include "core/keymap.h"
@@ -12,8 +11,6 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <filesystem>
-#include <fstream>
 #include <iterator>
 #include <map>
 #include <random>
@@ -61,7 +58,9 @@ TEST_CASE("Core CoreDocument preserves offsets and edits", "[core][document]") {
   ce::CoreDocument line_doc("alpha\nbeta\ngamma");
   verify(line_doc);
 
-  ce::CoreDocument piece_doc(std::make_unique<ce::StringTextBuffer>("alpha\nbeta\ngamma"));
+  auto text = std::make_shared<std::string>("alpha\nbeta\ngamma");
+  ce::CoreDocument piece_doc(ce::TextBufferPage{text->data(), text->size(), text});
+  text.reset();
   verify(piece_doc);
 }
 
@@ -1194,56 +1193,31 @@ TEST_CASE("Core deep B-Tree rebalance, height>=2 splits/merges, and boundary inv
     REQUIRE(seq_doc.getByteLength() == 62'000);
     REQUIRE(seq_doc.getLineSliceU8(0, 59'995, 10) == "aaaaaaaaaa");
 
-    // MappedFileTextBuffer: 0-byte file and >150 KB multi-chunk mmap file edited in memory.
-    const auto empty_path = std::filesystem::temp_directory_path() / "codeeditor_test_empty.txt";
-    const auto multi_path = std::filesystem::temp_directory_path() / "codeeditor_test_multi.txt";
-    const auto utf8_path = [](const std::filesystem::path& path) {
-      const auto value = path.u8string();
-      return std::string(value.begin(), value.end());
-    };
-    struct PathGuard {
-      std::filesystem::path p;
-      ~PathGuard() {
-        std::error_code ec;
-        std::filesystem::remove(p, ec);
-      }
-    } g1{empty_path}, g2{multi_path};
-
     {
-      std::ofstream ofs(empty_path, std::ios::binary | std::ios::trunc);
-      REQUIRE(ofs.good());
-    }
-    {
-      auto buf = std::make_unique<ce::MappedFileTextBuffer>(utf8_path(empty_path));
-      ce::CoreDocument mapped_empty(std::move(buf));
-      REQUIRE(mapped_empty.verifyInvariants());
-      REQUIRE(mapped_empty.getLineCount() == 1);
-      REQUIRE(mapped_empty.getByteLength() == 0);
-      mapped_empty.insertU8Text({0, 0}, "typed");
-      REQUIRE(mapped_empty.getU8Text() == "typed");
+      ce::CoreDocument empty_page_doc(ce::TextBufferPage{});
+      REQUIRE(empty_page_doc.verifyInvariants());
+      REQUIRE(empty_page_doc.getLineCount() == 1);
+      REQUIRE(empty_page_doc.getByteLength() == 0);
+      empty_page_doc.insertU8Text({0, 0}, "typed");
+      REQUIRE(empty_page_doc.getU8Text() == "typed");
     }
 
     std::string disk_text;
     disk_text.reserve(160 * 1024);
     for (int i = 0; i < 3200; ++i) disk_text += "row_" + std::to_string(i) + "_0123456789_0123456789_0123456789_0123\n";
     {
-      std::ofstream ofs(multi_path, std::ios::binary | std::ios::trunc);
-      ofs.write(disk_text.data(), static_cast<std::streamsize>(disk_text.size()));
-      REQUIRE(ofs.good());
-    }
-    {
-      auto buf = std::make_unique<ce::MappedFileTextBuffer>(utf8_path(multi_path));
-      REQUIRE(buf->isValid());
-      ce::CoreDocument mapped_doc(std::move(buf));
-      REQUIRE(mapped_doc.verifyInvariants());
-      REQUIRE(mapped_doc.getU8Text() == disk_text);
+      auto storage = std::make_shared<std::string>(disk_text);
+      ce::CoreDocument shared_doc(ce::TextBufferPage{storage->data(), storage->size(), storage});
+      storage.reset();
+      REQUIRE(shared_doc.verifyInvariants());
+      REQUIRE(shared_doc.getU8Text() == disk_text);
       const size_t b_start = ReferenceByteOffset(disk_text, {1000, 0});
       const size_t b_end = ReferenceByteOffset(disk_text, {2200, 0});
-      mapped_doc.replaceU8Text({{1000, 0}, {2200, 0}}, "REPLACED\n");
+      shared_doc.replaceU8Text({{1000, 0}, {2200, 0}}, "REPLACED\n");
       std::string expected = disk_text;
       expected.replace(b_start, b_end - b_start, "REPLACED\n");
-      REQUIRE(mapped_doc.verifyInvariants());
-      REQUIRE(mapped_doc.getU8Text() == expected);
+      REQUIRE(shared_doc.verifyInvariants());
+      REQUIRE(shared_doc.getU8Text() == expected);
     }
   }
 }

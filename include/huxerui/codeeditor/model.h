@@ -19,6 +19,7 @@
 
 #include <huxerui/codeeditor/types.h>
 #include <huxerui/color.h>
+#include <huxerui/data.h>
 #include <huxerui/file.h>
 #include <huxerui/geometry.h>
 #include <huxerui/resource.h>
@@ -76,6 +77,16 @@ struct DocumentSnapshotData;
 struct EditorControllerState;
 }  // namespace detail
 
+/// Selects the original byte storage. Edits always stay in memory.
+enum class FileLoadMode {
+  /// Copy up to and including 4 MiB. Larger files require a read-only mapping.
+  Auto,
+  /// Read all bytes into independent storage, even for large files.
+  InMemory,
+  /// Map the source directly. The underlying file must remain unchanged.
+  MemoryMapped,
+};
+
 /// @brief Shared handle to editable document storage.
 ///
 /// Documents are expected to contain UTF-8 text; callers opening binary files
@@ -94,21 +105,28 @@ class Document {
   /// @param text Initial UTF-8 text contents. Ill-formed UTF-8 bytes are retained in storage and displayed as U+FFFD.
   explicit Document(std::string text = {});
 
-  /// @brief Opens a local UTF-8 file with in-memory edits.
-  /// @param file Readable local file accessible by path on the current platform.
-  /// @return A document preserving the original bytes, or an empty document if opening fails.
-  /// Windows copies files up to and including 4 MiB into memory and releases the file handle.
-  /// Larger Windows files and nonempty files on other platforms use a read-only mapping.
-  /// Keep mapped bytes unchanged while a document or snapshot references them.
-  /// On Windows the mapping permits rename sharing but blocks in-place writes and truncation.
-  static Document FromFile(const File& file);
+  /// @brief Indexes the selected byte range without copying it.
+  /// The document and its snapshots retain the buffer. Its owner must keep the
+  /// bytes unchanged until the last reference is released.
+  static Document FromBuffer(BufferReference buffer);
 
-  /// @brief Opens a UTF-8 document from a platform FileReference.
-  /// @param reference Readable ordinary file reference supplied by a picker or platform activation.
-  /// @return A document or an IoError if the reference cannot be opened directly.
-  /// Local files use the same storage policy as FromFile. Non-local references require
-  /// a supported, mappable provider. Call from a worker thread when opening large files.
-  static IoResult<Document> FromFileReference(const FileReference& reference);
+  /// @brief Opens a local file and indexes its raw bytes on the calling thread.
+  /// @return A document (including empty files) or an I/O error. Explicit modes never fall back.
+  /// Keep mapped files unchanged until all documents and snapshots release them.
+  /// Windows permits rename sharing but blocks in-place writes to mapped local files.
+  static IoResult<Document> Open(const File& file, FileLoadMode mode = FileLoadMode::Auto);
+
+  /// @brief Opens a selected file using the same storage policy as a local file.
+  /// Returns Unsupported when the provider lacks the required synchronous access or mapping.
+  static IoResult<Document> Open(const FileReference& reference, FileLoadMode mode = FileLoadMode::Auto);
+
+  /// @brief Opens and indexes a local file on a worker where available.
+  /// Await the returned task from a running HuxerUI task scope.
+  static Task<IoResult<Document>> OpenAsync(File file, FileLoadMode mode = FileLoadMode::Auto);
+
+  /// @brief Opens a selected file, including providers that only support asynchronous reads.
+  /// The task retains the reference. Auto still requires mapping above 4 MiB.
+  static Task<IoResult<Document>> OpenAsync(FileReference reference, FileLoadMode mode = FileLoadMode::Auto);
 
   /// Captures an O(1), immutable, thread-safe snapshot of the current document revision.
   DocumentSnapshot CreateSnapshot() const;
@@ -198,7 +216,6 @@ class DocumentSnapshot {
   std::shared_ptr<const detail::DocumentSnapshotData> data_;
 
   friend class Document;
-  friend struct detail::DocumentAccess;
 };
 
 /// @brief Dimensions and documentation preview settings for the completion popup.

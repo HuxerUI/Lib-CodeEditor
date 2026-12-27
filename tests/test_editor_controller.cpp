@@ -9,9 +9,11 @@
 
 #include <algorithm>
 #include <chrono>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <span>
 #include <stdexcept>
 #include <thread>
 
@@ -49,6 +51,35 @@ struct TemporaryDocumentFile {
     std::filesystem::remove(directory, error);
   }
 };
+
+ce::Document OpenDocument(const File& file, ce::FileLoadMode mode = ce::FileLoadMode::Auto) {
+  auto opened = ce::Document::Open(file, mode);
+  if (!opened.Succeeded()) FAIL(opened.Error().message);
+  return std::move(opened).Value();
+}
+
+IoResult<ce::Document> AwaitOpen(Task<IoResult<ce::Document>> task) {
+  std::optional<IoResult<ce::Document>> result;
+  std::exception_ptr failure;
+  Application app{[]() -> View { return Text("Opening"); }, {.application_hooks = {[&](ApplicationContext&) {
+    UseApplicationTaskScope().Launch([&]() -> Task<void> {
+      try {
+        result.emplace(co_await std::move(task));
+      } catch (...) {
+        failure = std::current_exception();
+      }
+    });
+  }}}};
+  UiTest ui(app);
+  const auto deadline = std::chrono::steady_clock::now() + 5s;
+  while (!result && !failure && std::chrono::steady_clock::now() < deadline) {
+    ui.Pump();
+    std::this_thread::sleep_for(1ms);
+  }
+  if (failure) std::rethrow_exception(failure);
+  REQUIRE(result.has_value());
+  return std::move(*result);
+}
 
 class LinkProvider final : public ce::DecorationProvider {
  public:
@@ -2673,13 +2704,56 @@ TEST_CASE("A line slice from a nonzero column can request the rest of the line",
   SECTION("immutable snapshot") { check(snapshot); }
 }
 
+TEST_CASE("An empty buffer opens as an empty document", "[document][buffer]") {
+  const auto doc = ce::Document::FromBuffer({});
+  CHECK(doc.GetByteLength() == 0);
+  CHECK(doc.GetLineCount() == 1);
+  CHECK(doc.CreateSnapshot().GetText().empty());
+}
+
+TEST_CASE("A snapshot retains the selected buffer range after its document closes", "[document][buffer]") {
+  const std::string text = std::string(70'000, 'x') + std::string("\0\xff\r\n", 4) + "\xf0\x9f\x99\x82";
+  std::weak_ptr<std::string> owner;
+  ce::DocumentSnapshot snapshot;
+  {
+    const auto storage = std::make_shared<std::string>("start" + text + "end");
+    owner = storage;
+    const BufferReference source(std::as_bytes(std::span(*storage)), storage);
+    const auto doc = ce::Document::FromBuffer(source.Slice(5, text.size()));
+    CHECK(doc.GetByteLength() == text.size());
+    snapshot = doc.CreateSnapshot();
+  }
+  REQUIRE_FALSE(owner.expired());
+  CHECK(snapshot.GetText() == text);
+  CHECK(snapshot.GetLineCount() == 2);
+  CHECK(snapshot.GetLineColumns(1) == 2);
+  snapshot = {};
+  CHECK(owner.expired());
+}
+
+TEST_CASE("Editing a shared buffer leaves its bytes and earlier snapshot intact", "[ui][document][buffer]") {
+  const auto storage = std::make_shared<std::string>("head\r\ntail");
+  const auto doc = ce::Document::FromBuffer(BufferReference(std::as_bytes(std::span(*storage)), storage));
+  const auto snapshot = doc.CreateSnapshot();
+  const ce::EditorController editor;
+  const TestApplication app([&] { return ce::CodeEditor(editor, {.document = doc}); });
+  UiTest ui(app.app);
+  ui.Pump();
+  REQUIRE(editor.ReplaceText({{1, 0}, {1, 4}}, "new"));
+  CHECK(doc.GetText() == "head\r\nnew");
+  CHECK(*storage == "head\r\ntail");
+  CHECK(snapshot.GetText() == *storage);
+  REQUIRE(editor.Undo());
+  CHECK(doc.GetText() == *storage);
+}
+
 TEST_CASE("A UTF-8 file with an embedded NUL preserves text beyond the NUL", "[document][file][unicode]") {
   const TemporaryDocumentFile source;
   const std::string prefix("a\0b", 3);
   const std::string suffix = "\xe4\xb8\xad\xf0\x9f\x99\x82";
   const auto text = prefix + suffix + "\r\nnext\rlast\n";
   REQUIRE(source.file.WriteString(text));
-  const auto doc = ce::Document::FromFile(source.file);
+  const auto doc = OpenDocument(source.file);
   const auto snapshot = doc.CreateSnapshot();
   REQUIRE(doc.GetByteLength() == text.size());
   REQUIRE(doc.GetLineCount() == 4);
@@ -2720,11 +2794,67 @@ TEST_CASE("Snapshots of successive revisions outlive undo, redo and the mounted 
   CHECK(third.GetRangeText({{0, 1}, {1, 2}}) == "ew\r\npr");
 }
 
+TEST_CASE("Opening a missing file or directory reports an error in every mode", "[document][file]") {
+  const TemporaryDocumentFile source;
+  for (const auto mode : {ce::FileLoadMode::Auto, ce::FileLoadMode::InMemory, ce::FileLoadMode::MemoryMapped}) {
+    CAPTURE(mode);
+    const auto missing = ce::Document::Open(source.file, mode);
+    REQUIRE_FALSE(missing.Succeeded());
+    CHECK(missing.Error().code == IoErrorCode::NotFound);
+    const auto directory = ce::Document::Open(File(source.directory.u8string()), mode);
+    REQUIRE_FALSE(directory.Succeeded());
+    CHECK(directory.Error().code == IoErrorCode::IsDirectory);
+  }
+}
+
+TEST_CASE("An async open owns its input and reads the file when awaited", "[document][file][async]") {
+  const TemporaryDocumentFile source;
+  auto task = ce::Document::OpenAsync(File(source.path.u8string()));
+  const std::string original("a\0b\r\nc", 6);
+  REQUIRE(source.file.WriteString(original));
+  auto result = AwaitOpen(std::move(task));
+  REQUIRE(result.Succeeded());
+  REQUIRE(source.file.WriteString("replaced"));
+  CHECK(result->GetText() == original);
+  CHECK(result->GetLineText(1) == "c");
+}
+
+TEST_CASE("Async open propagates missing file errors", "[document][file][async]") {
+  const TemporaryDocumentFile source;
+  const auto result = AwaitOpen(ce::Document::OpenAsync(source.file));
+  REQUIRE_FALSE(result.Succeeded());
+  CHECK(result.Error().code == IoErrorCode::NotFound);
+}
+
+TEST_CASE("Async open preserves the requested storage mode", "[document][file][async]") {
+  const TemporaryDocumentFile source;
+  SECTION("large independent bytes outlive truncation") {
+    const std::string text(4 * 1024 * 1024 + 1, 'x');
+    REQUIRE(source.file.WriteString(text));
+    const auto result = AwaitOpen(ce::Document::OpenAsync(source.file, ce::FileLoadMode::InMemory));
+    REQUIRE(result.Succeeded());
+    REQUIRE(source.file.WriteString(""));
+    CHECK(result->GetText() == text);
+  }
+  SECTION("mapping of a small file outlives the task") {
+    REQUIRE(source.file.WriteString("alpha\nbeta"));
+    auto result = AwaitOpen(ce::Document::OpenAsync(source.file, ce::FileLoadMode::MemoryMapped));
+    REQUIRE(result.Succeeded());
+#if defined(_WIN32)
+    std::fstream writer(source.path, std::ios::in | std::ios::out | std::ios::binary);
+    CHECK_FALSE(writer.is_open());
+#endif
+    CHECK(result->GetLineText(1) == "beta");
+  }
+}
+
 TEST_CASE("Document from a local file preserves empty and mixed-ending lines", "[document][file]") {
+  const auto mode = GENERATE(ce::FileLoadMode::Auto, ce::FileLoadMode::InMemory, ce::FileLoadMode::MemoryMapped);
+  CAPTURE(mode);
   const TemporaryDocumentFile source;
   SECTION("empty file") {
     REQUIRE(source.file.WriteString(""));
-    const auto doc = ce::Document::FromFile(source.file);
+    const auto doc = OpenDocument(source.file, mode);
     REQUIRE(doc.GetByteLength() == 0);
     REQUIRE(doc.GetLineCount() == 1);
     REQUIRE(doc.GetLineText(0).empty());
@@ -2733,7 +2863,7 @@ TEST_CASE("Document from a local file preserves empty and mixed-ending lines", "
   SECTION("UTF-8 with a trailing line break") {
     const std::string text = "a\r\n\xe4\xb8\xad\xf0\x9f\x98\x80\rb\n";
     REQUIRE(source.file.WriteString(text));
-    const auto doc = ce::Document::FromFile(source.file);
+    const auto doc = OpenDocument(source.file, mode);
     REQUIRE(doc.GetText() == text);
     REQUIRE(doc.GetByteLength() == text.size());
     REQUIRE(doc.GetLineCount() == 4);
@@ -2753,13 +2883,42 @@ TEST_CASE("Document opens a local file with a Unicode name", "[document][file]")
   const auto bytes = source.file.ReadString();
   REQUIRE(bytes.Succeeded());
   REQUIRE(bytes.Value() == text);
-  const auto doc = ce::Document::FromFile(source.file);
+  const auto doc = OpenDocument(source.file);
   REQUIRE(doc.GetText() == text);
   REQUIRE(doc.GetLineText(1) == "second");
 }
 
+TEST_CASE("InMemory releases a file above the automatic mapping threshold", "[document][file][sharing]") {
+  const TemporaryDocumentFile source;
+  const std::string original = "head\r\n" + std::string(4 * 1024 * 1024, 'x');
+  REQUIRE(source.file.WriteString(original));
+  const auto snapshot = OpenDocument(source.file, ce::FileLoadMode::InMemory).CreateSnapshot();
+  REQUIRE(source.file.WriteString("short"));
+  CHECK(snapshot.GetLineCount() == 2);
+  CHECK(snapshot.GetText() == original);
+  CHECK(OpenDocument(source.file).GetText() == "short");
+}
+
+TEST_CASE("An explicit mapping preserves a multi-page document after a rename", "[document][file][sharing]") {
+  const TemporaryDocumentFile source;
+  const TemporaryDocumentFile renamed;
+  const std::string original = std::string(155'000, 'x') + "\r\ntail";
+  REQUIRE(source.file.WriteString(original));
+  {
+    const auto snapshot = OpenDocument(source.file, ce::FileLoadMode::MemoryMapped).CreateSnapshot();
 #if defined(_WIN32)
-TEST_CASE("Small Windows files remain writable while the document and snapshots are alive", "[document][file][sharing]") {
+    std::fstream writer(source.path, std::ios::in | std::ios::out | std::ios::binary);
+    REQUIRE_FALSE(writer.is_open());
+#endif
+    std::filesystem::rename(source.path, renamed.path);
+    REQUIRE(source.file.WriteString("other"));
+    CHECK(snapshot.GetText() == original);
+    CHECK(snapshot.GetLineText(1) == "tail");
+  }
+  CHECK(renamed.file.WriteString("released"));
+}
+
+TEST_CASE("Small files remain writable while the document and snapshots are alive", "[document][file][sharing]") {
   const TemporaryDocumentFile source;
   std::string original;
   SECTION("empty file") {
@@ -2778,20 +2937,20 @@ TEST_CASE("Small Windows files remain writable while the document and snapshots 
     out.write(original.data(), static_cast<std::streamsize>(original.size()));
     REQUIRE(out.good());
   }
-  const auto doc = ce::Document::FromFile(source.file);
+  const auto doc = OpenDocument(source.file);
   const auto snapshot = doc.CreateSnapshot();
   REQUIRE(doc.GetText() == original);
   REQUIRE(source.file.WriteString("new"));
   CHECK(doc.GetText() == original);
   CHECK(snapshot.GetText() == original);
   CHECK(snapshot.GetLineCount() == (original.empty() ? 1 : 2));
-  CHECK(ce::Document::FromFile(source.file).GetText() == "new");
+  CHECK(OpenDocument(source.file).GetText() == "new");
 }
 
-TEST_CASE("A detached Windows snapshot survives external writes to a small file", "[document][file][sharing]") {
+TEST_CASE("A detached snapshot survives external writes to a small file", "[document][file][sharing]") {
   const TemporaryDocumentFile source;
   REQUIRE(source.file.WriteString("a\nb"));
-  const auto snapshot = ce::Document::FromFile(source.file).CreateSnapshot();
+  const auto snapshot = OpenDocument(source.file).CreateSnapshot();
   SECTION("equal-length overwrite changes the line count") {
     std::fstream writer(source.path, std::ios::in | std::ios::out | std::ios::binary);
     writer.write("abc", 3);
@@ -2803,12 +2962,13 @@ TEST_CASE("A detached Windows snapshot survives external writes to a small file"
     REQUIRE(replacement.file.WriteString("abc"));
     std::filesystem::rename(replacement.path, source.path);
   }
-  CHECK(ce::Document::FromFile(source.file).GetText() == "abc");
+  CHECK(OpenDocument(source.file).GetText() == "abc");
   CHECK(snapshot.GetText() == "a\nb");
   CHECK(snapshot.GetLineCount() == 2);
   CHECK(snapshot.GetLineText(1) == "b");
 }
 
+#if defined(_WIN32)
 TEST_CASE("A Windows mapping above 4 MiB permits rename but protects snapshot bytes", "[document][file][sharing]") {
   const TemporaryDocumentFile source;
   const TemporaryDocumentFile renamed;
@@ -2816,7 +2976,7 @@ TEST_CASE("A Windows mapping above 4 MiB permits rename but protects snapshot by
   original.replace(0, 5, "head\n");
   REQUIRE(source.file.WriteString(original));
   {
-    const auto snapshot = ce::Document::FromFile(source.file).CreateSnapshot();
+    const auto snapshot = OpenDocument(source.file).CreateSnapshot();
     REQUIRE(snapshot.GetByteLength() == original.size());
     // A non-truncating writer must be denied even when it would preserve the mapped file size.
     std::fstream writer(source.path, std::ios::in | std::ios::out | std::ios::binary);
@@ -2826,7 +2986,7 @@ TEST_CASE("A Windows mapping above 4 MiB permits rename but protects snapshot by
     CHECK(snapshot.GetLineText(0) == "head");
     CHECK(snapshot.GetLineColumns(1) == original.size() - 5);
     CHECK(snapshot.GetText() == original);
-    CHECK(ce::Document::FromFile(source.file).GetText() == "replacement");
+    CHECK(OpenDocument(source.file).GetText() == "replacement");
   }
   CHECK(renamed.file.WriteString("released"));
 }
@@ -2837,7 +2997,7 @@ TEST_CASE("Editing a document opened from a file keeps changes in memory across 
   const std::string text = "head\r\nold\r\ntail";
   REQUIRE(source.file.WriteString(text));
   {
-    const auto doc = ce::Document::FromFile(source.file);
+    const auto doc = OpenDocument(source.file);
     const auto snapshot = doc.CreateSnapshot();
     const ce::EditorController editor;
     const TestApplication app([&] { return ce::CodeEditor(editor, {.document = doc}); });
@@ -2871,7 +3031,7 @@ TEST_CASE("Editing past 4 MiB preserves mapped file contents and snapshots acros
 
   ce::DocumentSnapshot before, after;
   {
-    const auto doc = ce::Document::FromFile(source.file);
+    const auto doc = OpenDocument(source.file);
     const ce::EditorController editor;
     const TestApplication app([&] { return ce::CodeEditor(editor, {.document = doc}); });
     UiTest ui(app.app);
@@ -2907,7 +3067,7 @@ TEST_CASE("File and string documents agree through consecutive edits and history
   ui.Pump();
   for (const bool from_file : {false, true}) {
     CAPTURE(from_file);
-    const auto doc = from_file ? ce::Document::FromFile(source.file) : ce::Document(original);
+    const auto doc = from_file ? OpenDocument(source.file) : ce::Document(original);
     REQUIRE(editor.LoadDocument(doc));
     const auto before = doc.CreateSnapshot();
     const auto check = [&](const auto& document, const std::string& text, const std::string& middle,
@@ -2947,7 +3107,7 @@ TEST_CASE("A snapshot of a file retains its text after the document is destroyed
   const std::string emoji = "\xf0\x9f\x98\x80";
   const std::string text = prefix + emoji + "\r\nend";
   REQUIRE(source.file.WriteString(text));
-  const auto snapshot = ce::Document::FromFile(source.file).CreateSnapshot();
+  const auto snapshot = OpenDocument(source.file).CreateSnapshot();
   REQUIRE(snapshot.IsValid());
   REQUIRE(snapshot.GetByteLength() == text.size());
   REQUIRE(snapshot.GetLineCount() == 2);
@@ -3134,7 +3294,7 @@ TEST_CASE("CodeEditor and DiffEditor sanitize ill-formed UTF-8 and binary bytes 
       out.write(large.data(), static_cast<std::streamsize>(large.size()));
       REQUIRE(out.good());
     }
-    const auto doc = ce::Document::FromFile(source.file);
+    const auto doc = OpenDocument(source.file);
     REQUIRE(doc.GetByteLength() == large.size());
     REQUIRE(doc.GetText() == large);
 

@@ -399,13 +399,22 @@ TEST_CASE("Quantify 1,000,000-line baseline performance and memory", "[.large-fi
 
   TempFileGuard temp_file{std::filesystem::temp_directory_path() / "codeeditor_bench_1m.cpp"};
   const File source_file(temp_file.path.u8string());
-  const std::string utf8_path = source_file.Path();
   {
     std::ofstream ofs(temp_file.path, std::ios::binary | std::ios::trunc);
     REQUIRE(ofs.good());
     ofs.write(source.data(), static_cast<std::streamsize>(source.size()));
     REQUIRE(ofs.good());
   }
+
+  // Measure the core on mapped bytes independently of the editor's file loading policy.
+  const auto open_mapped = [&] {
+    auto mapping = source_file.MapReadOnly();
+    REQUIRE(mapping.Succeeded());
+    auto owner = std::make_shared<BufferReference>(std::move(mapping).Value());
+    const auto bytes = owner->AsBytes();
+    return std::make_shared<ce::CoreDocument>(
+        ce::TextBufferPage{reinterpret_cast<const char*>(bytes.data()), bytes.size(), std::move(owner)});
+  };
 
   std::printf("\n==================== 1,000,000-LINE BENCHMARK REPORT ====================\n");
   std::printf("Lines: %zu | Raw size: %.2f MB | sizeof(PieceTreeSpan): %zu B | sizeof(PieceTreeNode): %zu B\n",
@@ -441,12 +450,9 @@ TEST_CASE("Quantify 1,000,000-line baseline performance and memory", "[.large-fi
   {
     const double mem_before = CurrentMemoryMB();
     std::shared_ptr<ce::CoreDocument> doc;
-    const double load_ms = MeasureMs([&] {
-      auto buf = std::make_unique<ce::MappedFileTextBuffer>(utf8_path);
-      REQUIRE(buf->isValid());
-      doc = std::make_shared<ce::CoreDocument>(std::move(buf));
-    });
+    const double load_ms = MeasureMs([&] { doc = open_mapped(); });
     const double mem_after = CurrentMemoryMB();
+    REQUIRE(doc->getByteLength() == source.size());
     REQUIRE(doc->getLineCount() == kLines + 1);
 
     auto measurer = std::make_shared<ConfigurableMeasurer>(20.0F);
@@ -468,8 +474,7 @@ TEST_CASE("Quantify 1,000,000-line baseline performance and memory", "[.large-fi
   // -------------------------------------------------------------------------
   std::printf("\n[2] Jump & Scroll Near Line 999,000\n");
   {
-    auto buf = std::make_unique<ce::MappedFileTextBuffer>(utf8_path);
-    auto doc = std::make_shared<ce::CoreDocument>(std::move(buf));
+    auto doc = open_mapped();
     auto measurer = std::make_shared<ConfigurableMeasurer>(20.0F);
     ce::EditorCore editor(measurer, ce::CoreOptions{});
     editor.setViewport({1280.0F, 800.0F});
@@ -511,8 +516,7 @@ TEST_CASE("Quantify 1,000,000-line baseline performance and memory", "[.large-fi
 
   for (std::size_t target : {100'000UL, 300'000UL, 999'000UL}) {
     const double mem_before = CurrentMemoryMB();
-    auto buf = std::make_unique<ce::MappedFileTextBuffer>(utf8_path);
-    auto doc = std::make_shared<ce::CoreDocument>(std::move(buf));
+    auto doc = open_mapped();
     auto measurer = std::make_shared<ConfigurableMeasurer>(20.0F);
     ce::EditorCore editor(measurer, ce::CoreOptions{});
     editor.setViewport({1280.0F, 800.0F});
@@ -530,8 +534,7 @@ TEST_CASE("Quantify 1,000,000-line baseline performance and memory", "[.large-fi
   // -------------------------------------------------------------------------
   std::printf("\n[3] Core Editing Latency (1,000,000 Lines)\n");
   {
-    auto buf = std::make_unique<ce::MappedFileTextBuffer>(utf8_path);
-    auto doc = std::make_shared<ce::CoreDocument>(std::move(buf));
+    auto doc = open_mapped();
     auto measurer = std::make_shared<ConfigurableMeasurer>(20.0F);
     ce::EditorCore editor(measurer, ce::CoreOptions{});
     editor.setViewport({1280.0F, 800.0F});
@@ -602,8 +605,7 @@ TEST_CASE("Quantify 1,000,000-line baseline performance and memory", "[.large-fi
   // -------------------------------------------------------------------------
   std::printf("\n[4] Decorations & Fold Regions Overhead (1,000,000 Lines)\n");
   {
-    auto buf = std::make_unique<ce::MappedFileTextBuffer>(utf8_path);
-    auto doc = std::make_shared<ce::CoreDocument>(std::move(buf));
+    auto doc = open_mapped();
     auto measurer = std::make_shared<ConfigurableMeasurer>(20.0F);
     ce::EditorCore editor(measurer, ce::CoreOptions{});
     editor.setViewport({1280.0F, 800.0F});
@@ -661,8 +663,7 @@ TEST_CASE("Quantify 1,000,000-line baseline performance and memory", "[.large-fi
   // -------------------------------------------------------------------------
   std::printf("\n[5] IME / Global UTF-16 Offset Queries (1,000,000 Lines)\n");
   {
-    auto buf = std::make_unique<ce::MappedFileTextBuffer>(utf8_path);
-    auto doc = std::make_shared<ce::CoreDocument>(std::move(buf));
+    auto doc = open_mapped();
     doc->insertU8Text({10, 0}, "x");
 
     const double mem_before = CurrentMemoryMB();
@@ -691,8 +692,7 @@ TEST_CASE("Quantify 1,000,000-line baseline performance and memory", "[.large-fi
   // -------------------------------------------------------------------------
   std::printf("\n[6] Double-Precision Vertical Scroll Accuracy at Line 999,000\n");
   for (float lh : {20.0F, 21.3F, 28.0F}) {
-    auto buf = std::make_unique<ce::MappedFileTextBuffer>(utf8_path);
-    auto doc = std::make_shared<ce::CoreDocument>(std::move(buf));
+    auto doc = open_mapped();
     auto measurer = std::make_shared<ConfigurableMeasurer>(lh);
     ce::EditorCore editor(measurer, ce::CoreOptions{});
     editor.setViewport({1280.0F, 800.0F});
@@ -715,11 +715,17 @@ TEST_CASE("Quantify 1,000,000-line baseline performance and memory", "[.large-fi
   // -------------------------------------------------------------------------
   // 7. Full HuxerUI CodeEditor UI Layer (UiTest) on 1,000,000 Lines
   // -------------------------------------------------------------------------
-  std::printf("\n[7] Full HuxerUI CodeEditor UI Layer (Document::FromFile 1M lines)\n");
+  std::printf("\n[7] Full HuxerUI CodeEditor UI Layer (Document::Open 1M lines)\n");
   {
-    const double mem_before = CurrentMemoryMB();
     const ce::EditorController editor;
-    const ce::Document file_doc = ce::Document::FromFile(source_file);
+    const double mem_before = CurrentMemoryMB();
+    const auto open_start = std::chrono::steady_clock::now();
+    auto opened = ce::Document::Open(source_file);
+    const double open_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - open_start).count();
+    const double mem_opened = CurrentMemoryMB();
+    REQUIRE(opened.Succeeded());
+    const ce::Document file_doc = std::move(opened).Value();
+    REQUIRE(file_doc.GetByteLength() == source.size());
     const BenchApp app([&] {
       return ce::CodeEditor(editor, {.document = file_doc});
     });
@@ -778,8 +784,10 @@ TEST_CASE("Quantify 1,000,000-line baseline performance and memory", "[.large-fi
       scroll_pump_prov_ms += MeasureMs([&] { ui.Pump(); });
     }
 
-    std::printf("  UI Mount + first Pump (FromFile)         : %8.2f ms | mem_delta = +%6.2f MB\n",
-                mount_ms, mem_mounted - mem_before);
+    std::printf("  Document::Open (Auto)                    : %8.2f ms | mem_delta = +%6.2f MB\n",
+                open_ms, mem_opened - mem_before);
+    std::printf("  UI Mount + first Pump                    : %8.2f ms | mem_delta = +%6.2f MB\n",
+                mount_ms, mem_mounted - mem_opened);
     std::printf("  Document::GetText() raw cost (51.3 MB)   : %8.2f ms\n", get_text_ms);
     std::printf("  UI SendScroll + Pump (no provider)       : send = %6.2f ms | pump = %6.2f ms | total = %7.2f ms/frame (x%d)\n",
                 scroll_send_no_prov_ms / kUiScrolls, scroll_pump_no_prov_ms / kUiScrolls,
