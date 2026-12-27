@@ -358,7 +358,6 @@ LoadedSample LoadBuiltinSample(const SampleDescriptor& sample, const huxerui::Re
     const std::uintmax_t min_bytes = sample.kind == SampleKind::Massive1MCpp ? 20'000'000ULL : 2'000'000ULL;
     const char* filename =
         sample.kind == SampleKind::Massive1MCpp ? "codeeditor_preview_1m_v1.cpp" : "codeeditor_preview_100k_v1.cpp";
-    bool loaded_mmap = false;
     if (cache_dir) {
       const fs::path path = fs::path(cache_dir->Path()) / filename;
       if (!HasCachedFile(path, min_bytes)) {
@@ -368,11 +367,10 @@ LoadedSample LoadBuiltinSample(const SampleDescriptor& sample, const huxerui::Re
         const auto open_start = std::chrono::steady_clock::now();
         result.document = ce::Document::FromFile(huxerui::File(path.string()));
         result.load_ms = ElapsedMs(open_start);
-        result.used_mmap = true;
-        loaded_mmap = true;
+        result.loaded_from_file = true;
       }
     }
-    if (!loaded_mmap) {
+    if (!result.loaded_from_file) {
       result.document = ce::Document(GenerateStructuredCppText(lines));
     }
     break;
@@ -380,7 +378,6 @@ LoadedSample LoadBuiltinSample(const SampleDescriptor& sample, const huxerui::Re
   case SampleKind::Minified2MbJson: {
     result.syntax_json = syntaxes.jsonc;
     constexpr std::size_t kTargetBytes = 2U * 1024U * 1024U;
-    bool loaded_mmap = false;
     if (cache_dir) {
       const fs::path path = fs::path(cache_dir->Path()) / "codeeditor_preview_2mb_line_v1.json";
       if (!HasCachedFile(path, kTargetBytes - 2048U)) {
@@ -390,18 +387,17 @@ LoadedSample LoadBuiltinSample(const SampleDescriptor& sample, const huxerui::Re
         const auto open_start = std::chrono::steady_clock::now();
         result.document = ce::Document::FromFile(huxerui::File(path.string()));
         result.load_ms = ElapsedMs(open_start);
-        result.used_mmap = true;
-        loaded_mmap = true;
+        result.loaded_from_file = true;
       }
     }
-    if (!loaded_mmap) {
+    if (!result.loaded_from_file) {
       result.document = ce::Document(GenerateMinifiedJsonText(kTargetBytes));
     }
     break;
   }
   }
 
-  if (!result.used_mmap) {
+  if (!result.loaded_from_file) {
     result.load_ms = ElapsedMs(started);
   }
   result.line_count = result.document.GetLineCount();
@@ -422,7 +418,7 @@ LoadedSample LoadLocalFileSample(const huxerui::File& file, const SyntaxBundle& 
   result.language = std::move(language);
   result.syntax_json = std::move(syntax_json);
   result.document = ce::Document::FromFile(file);
-  result.used_mmap = true;
+  result.loaded_from_file = true;
   result.load_ms = ElapsedMs(started);
   result.line_count = result.document.GetLineCount();
   result.byte_length = result.document.GetByteLength();
@@ -451,7 +447,7 @@ huxerui::IoResult<LoadedSample> LoadFileReferenceSample(const huxerui::FileRefer
   result.language = std::move(language);
   result.syntax_json = std::move(syntax_json);
   result.document = std::move(opened).Value();
-  result.used_mmap = true;
+  result.loaded_from_file = true;
   result.load_ms = ElapsedMs(started);
   result.line_count = result.document.GetLineCount();
   result.byte_length = result.document.GetByteLength();
@@ -470,7 +466,6 @@ LoadedSample LoadInMemoryLocalSample(std::string filename, std::string content, 
   result.language = std::move(language);
   result.syntax_json = std::move(syntax_json);
   result.document = ce::Document(std::move(content));
-  result.used_mmap = false;
   result.load_ms = ElapsedMs(started);
   result.line_count = result.document.GetLineCount();
   result.byte_length = result.document.GetByteLength();

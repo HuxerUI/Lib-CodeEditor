@@ -65,6 +65,12 @@ namespace huxerui::codeeditor {
     explicit MappedFileTextBuffer(const U8String& path);
     ~MappedFileTextBuffer() override;
 
+#ifdef _WIN32
+    /// Copies small files so a document or snapshot does not block external saves.
+    /// Returns nullptr on failure and a valid empty buffer for an empty file.
+    static UniquePtr<TextBuffer> openForDocument(const U8String& path);
+#endif
+
     const char* data() const override;
 
     size_t size() const override;
@@ -74,6 +80,12 @@ namespace huxerui::codeeditor {
     bool isValid() const;
 
   private:
+#ifdef _WIN32
+    MappedFileTextBuffer() = default;
+    bool openFile(const U8String& path);
+    void mapFile();
+#endif
+
     char* m_data_ = nullptr;
     size_t m_size_ = 0;
 #ifdef _WIN32

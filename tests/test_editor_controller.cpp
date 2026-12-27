@@ -2673,7 +2673,7 @@ TEST_CASE("A line slice from a nonzero column can request the rest of the line",
   SECTION("immutable snapshot") { check(snapshot); }
 }
 
-TEST_CASE("A mapped UTF-8 file with an embedded NUL preserves text beyond the NUL", "[document][file][unicode]") {
+TEST_CASE("A UTF-8 file with an embedded NUL preserves text beyond the NUL", "[document][file][unicode]") {
   const TemporaryDocumentFile source;
   const std::string prefix("a\0b", 3);
   const std::string suffix = "\xe4\xb8\xad\xf0\x9f\x99\x82";
@@ -2758,7 +2758,81 @@ TEST_CASE("Document opens a local file with a Unicode name", "[document][file]")
   REQUIRE(doc.GetLineText(1) == "second");
 }
 
-TEST_CASE("Editing a mapped document keeps changes in memory across undo and redo", "[ui][document][file]") {
+#if defined(_WIN32)
+TEST_CASE("Small Windows files remain writable while the document and snapshots are alive", "[document][file][sharing]") {
+  const TemporaryDocumentFile source;
+  std::string original;
+  SECTION("empty file") {
+    original = "";
+  }
+  SECTION("BOM, invalid UTF-8 and embedded NUL") {
+    constexpr char bytes[] = "\xef\xbb\xbf" "a\0\xff\r\nb";
+    original.assign(bytes, sizeof(bytes) - 1);
+  }
+  SECTION("exactly 4 MiB") {
+    original.assign(4 * 1024 * 1024, 'x');
+    original[1] = '\n';
+  }
+  {
+    std::ofstream out(source.path, std::ios::binary);
+    out.write(original.data(), static_cast<std::streamsize>(original.size()));
+    REQUIRE(out.good());
+  }
+  const auto doc = ce::Document::FromFile(source.file);
+  const auto snapshot = doc.CreateSnapshot();
+  REQUIRE(doc.GetText() == original);
+  REQUIRE(source.file.WriteString("new"));
+  CHECK(doc.GetText() == original);
+  CHECK(snapshot.GetText() == original);
+  CHECK(snapshot.GetLineCount() == (original.empty() ? 1 : 2));
+  CHECK(ce::Document::FromFile(source.file).GetText() == "new");
+}
+
+TEST_CASE("A detached Windows snapshot survives external writes to a small file", "[document][file][sharing]") {
+  const TemporaryDocumentFile source;
+  REQUIRE(source.file.WriteString("a\nb"));
+  const auto snapshot = ce::Document::FromFile(source.file).CreateSnapshot();
+  SECTION("equal-length overwrite changes the line count") {
+    std::fstream writer(source.path, std::ios::in | std::ios::out | std::ios::binary);
+    writer.write("abc", 3);
+    writer.close();
+    REQUIRE(writer.good());
+  }
+  SECTION("replace the path by renaming another file") {
+    const TemporaryDocumentFile replacement;
+    REQUIRE(replacement.file.WriteString("abc"));
+    std::filesystem::rename(replacement.path, source.path);
+  }
+  CHECK(ce::Document::FromFile(source.file).GetText() == "abc");
+  CHECK(snapshot.GetText() == "a\nb");
+  CHECK(snapshot.GetLineCount() == 2);
+  CHECK(snapshot.GetLineText(1) == "b");
+}
+
+TEST_CASE("A Windows mapping above 4 MiB permits rename but protects snapshot bytes", "[document][file][sharing]") {
+  const TemporaryDocumentFile source;
+  const TemporaryDocumentFile renamed;
+  std::string original(4 * 1024 * 1024 + 1, 'x');
+  original.replace(0, 5, "head\n");
+  REQUIRE(source.file.WriteString(original));
+  {
+    const auto snapshot = ce::Document::FromFile(source.file).CreateSnapshot();
+    REQUIRE(snapshot.GetByteLength() == original.size());
+    // A non-truncating writer must be denied even when it would preserve the mapped file size.
+    std::fstream writer(source.path, std::ios::in | std::ios::out | std::ios::binary);
+    REQUIRE_FALSE(writer.is_open());
+    std::filesystem::rename(source.path, renamed.path);
+    REQUIRE(source.file.WriteString("replacement"));
+    CHECK(snapshot.GetLineText(0) == "head");
+    CHECK(snapshot.GetLineColumns(1) == original.size() - 5);
+    CHECK(snapshot.GetText() == original);
+    CHECK(ce::Document::FromFile(source.file).GetText() == "replacement");
+  }
+  CHECK(renamed.file.WriteString("released"));
+}
+#endif
+
+TEST_CASE("Editing a document opened from a file keeps changes in memory across undo and redo", "[ui][document][file]") {
   const TemporaryDocumentFile source;
   const std::string text = "head\r\nold\r\ntail";
   REQUIRE(source.file.WriteString(text));
@@ -2783,7 +2857,46 @@ TEST_CASE("Editing a mapped document keeps changes in memory across undo and red
   REQUIRE(disk.Value() == text);
 }
 
-TEST_CASE("Mapped and memory documents agree through consecutive edits and history", "[ui][document][file]") {
+TEST_CASE("Editing past 4 MiB preserves mapped file contents and snapshots across undo and redo",
+          "[ui][document][file][snapshot]") {
+  const TemporaryDocumentFile source;
+  constexpr std::size_t rows = 65'536;
+  const std::string row = std::string(63, 'x') + '\n';
+  std::string prefix;
+  prefix.reserve(rows * row.size());
+  for (std::size_t i = 0; i < rows; ++i) prefix += row;
+  const auto original = prefix + "old value\ntail";
+  const auto edited = prefix + "new\nsecond value\ntail";
+  REQUIRE(source.file.WriteString(original));
+
+  ce::DocumentSnapshot before, after;
+  {
+    const auto doc = ce::Document::FromFile(source.file);
+    const ce::EditorController editor;
+    const TestApplication app([&] { return ce::CodeEditor(editor, {.document = doc}); });
+    UiTest ui(app.app);
+    ui.Pump();
+    REQUIRE(doc.GetLineText(rows) == "old value");
+    before = doc.CreateSnapshot();
+    REQUIRE(editor.ReplaceText({{rows, 0}, {rows, 3}}, "new\nsecond"));
+    REQUIRE(doc.GetLineCount() == rows + 3);
+    REQUIRE(doc.GetLineText(rows + 1) == "second value");
+    after = doc.CreateSnapshot();
+
+    REQUIRE(editor.Undo());
+    CHECK(doc.GetText() == original);
+    CHECK(after.GetLineText(rows) == "new");
+    REQUIRE(editor.Redo());
+    CHECK(doc.GetText() == edited);
+  }
+  CHECK(before.GetText() == original);
+  CHECK(after.GetText() == edited);
+  const auto disk = source.file.ReadString();
+  REQUIRE(disk.Succeeded());
+  CHECK(disk.Value() == original);
+}
+
+TEST_CASE("File and string documents agree through consecutive edits and history", "[ui][document][file]") {
   const TemporaryDocumentFile source;
   const std::string smile = "\xF0\x9F\x99\x82";
   const std::string original = "head\r\na" + smile + "b\ntail";
@@ -2792,9 +2905,9 @@ TEST_CASE("Mapped and memory documents agree through consecutive edits and histo
   const TestApplication app([&] { return ce::CodeEditor(editor); });
   UiTest ui(app.app);
   ui.Pump();
-  for (const bool mapped : {false, true}) {
-    CAPTURE(mapped);
-    const auto doc = mapped ? ce::Document::FromFile(source.file) : ce::Document(original);
+  for (const bool from_file : {false, true}) {
+    CAPTURE(from_file);
+    const auto doc = from_file ? ce::Document::FromFile(source.file) : ce::Document(original);
     REQUIRE(editor.LoadDocument(doc));
     const auto before = doc.CreateSnapshot();
     const auto check = [&](const auto& document, const std::string& text, const std::string& middle,
@@ -2828,7 +2941,7 @@ TEST_CASE("Mapped and memory documents agree through consecutive edits and histo
   CHECK(disk.Value() == original);
 }
 
-TEST_CASE("A mapped snapshot retains its text after the document is destroyed", "[document][file]") {
+TEST_CASE("A snapshot of a file retains its text after the document is destroyed", "[document][file]") {
   const TemporaryDocumentFile source;
   const std::string prefix(65'535, 'a');
   const std::string emoji = "\xf0\x9f\x98\x80";

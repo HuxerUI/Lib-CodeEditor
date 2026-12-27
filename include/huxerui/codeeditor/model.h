@@ -94,17 +94,20 @@ class Document {
   /// @param text Initial UTF-8 text contents. Ill-formed UTF-8 bytes are retained in storage and displayed as U+FFFD.
   explicit Document(std::string text = {});
 
-  /// @brief Opens a file-backed UTF-8 document with in-memory edits.
+  /// @brief Opens a local UTF-8 file with in-memory edits.
   /// @param file Readable local file accessible by path on the current platform.
-  /// @return A document backed by the file mapping for its lifetime. Raw bytes are retained without copying;
-  /// any ill-formed UTF-8 sequences are sanitized to U+FFFD at UI boundaries.
+  /// @return A document preserving the original bytes, or an empty document if opening fails.
+  /// Windows copies files up to and including 4 MiB into memory and releases the file handle.
+  /// Larger Windows files and nonempty files on other platforms use a read-only mapping.
+  /// Keep mapped bytes unchanged while a document or snapshot references them.
+  /// On Windows the mapping permits rename sharing but blocks in-place writes and truncation.
   static Document FromFile(const File& file);
 
-  /// @brief Opens a read-only memory-mapped UTF-8 document from a platform FileReference.
+  /// @brief Opens a UTF-8 document from a platform FileReference.
   /// @param reference Readable ordinary file reference supplied by a picker or platform activation.
-  /// @return A file-backed document, or an IoError when the reference cannot be memory-mapped directly
-  /// (for example on non-seekable providers or Web). Raw bytes are retained without copying; any ill-formed
-  /// UTF-8 sequences are sanitized to U+FFFD at UI boundaries. Call from a worker thread when opening large files.
+  /// @return A document or an IoError if the reference cannot be opened directly.
+  /// Local files use the same storage policy as FromFile. Non-local references require
+  /// a supported, mappable provider. Call from a worker thread when opening large files.
   static IoResult<Document> FromFileReference(const FileReference& reference);
 
   /// Captures an O(1), immutable, thread-safe snapshot of the current document revision.

@@ -10,7 +10,11 @@ Create a controller with `UseCodeEditor()` during composition and pass it to `Co
 
 `EditorOptions::document` accepts a UTF-8 string or a shared `Document` handle and defaults to empty text. The editor creates an in-memory document when it mounts with text or receives a different text value. Equal text inputs and copies of the same handle reuse the active document and its editing history. A different handle or a call to `LoadDocument` replaces the document and publishes `DocumentLoaded`. The mounted session keeps its settings, theme, keymap, metadata, and providers.
 
-Create an in-memory document with `Document(text)` or open a local mapped file with `Document::FromFile(file)` (both backed by a Copy-on-Write B-Tree Piece Tree for instant opening and O(log N) editing on million-line files and multi-megabyte single lines). `GetDocument()` returns the current shared handle. Read it with `GetText()`, `GetLineText()`, `GetLineSlice()`, `GetLineColumns()`, `GetByteLength()`, and `GetLineCount()`, or capture an O(1) immutable, thread-safe `DocumentSnapshot` via `CreateSnapshot()`. The document handle remains readable on the UI thread after the editor is unmounted.
+Create a document with `Document(text)`, `Document::FromFile(file)`, or `Document::FromFileReference(reference)`. All three use a copy-on-write B-tree piece tree and keep edits in memory. External file changes do not automatically reload the editor.
+
+On Windows, both file APIs read local files up to and including 4 MiB into owned memory. Once opened, these files can be rewritten, truncated, or replaced without changing existing documents or snapshots. Larger Windows files and nonempty local files on other platforms use read-only memory mapping. Keep mapped bytes unchanged until the last document or snapshot releases them. Windows allows rename sharing but may still reject some replacement operations and blocks in-place writes.
+
+`GetDocument()` returns the current shared handle. Read it with `GetText()`, `GetLineText()`, `GetLineSlice()`, `GetLineColumns()`, `GetByteLength()`, and `GetLineCount()`, or capture an O(1) immutable, thread-safe `DocumentSnapshot` via `CreateSnapshot()`. The document handle remains readable on the UI thread after the editor is unmounted.
 
 ## Settings, theme, and shortcuts
 

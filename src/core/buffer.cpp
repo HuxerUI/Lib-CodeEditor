@@ -11,6 +11,8 @@
 #include "core/buffer.h"
 #include "core/utility.h"
 
+#include <utility>
+
 namespace huxerui::codeeditor {
 #pragma region[Class: StringTextBuffer]
   StringTextBuffer::StringTextBuffer()
@@ -49,22 +51,7 @@ namespace huxerui::codeeditor {
 #pragma region[Class: MappedFileTextBuffer]
   MappedFileTextBuffer::MappedFileTextBuffer(const U8String& path) {
 #ifdef _WIN32
-    U16String wide_path;
-    StrUtil::convertUTF8ToUTF16(path, wide_path);
-    m_file_handle_ = CreateFileW(wide_path.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
-                                 FILE_ATTRIBUTE_NORMAL, NULL);
-    if (m_file_handle_ == INVALID_HANDLE_VALUE) {
-      return;
-    }
-    LARGE_INTEGER file_size{};
-    if (!GetFileSizeEx(m_file_handle_, &file_size) || file_size.QuadPart <= 0) {
-      return;
-    }
-    m_size_ = static_cast<size_t>(file_size.QuadPart);
-    m_map_ = CreateFileMappingA(m_file_handle_, NULL, PAGE_READONLY, 0, 0, NULL);
-    if (m_map_) {
-      m_data_ = (char*)MapViewOfFile(m_map_, FILE_MAP_READ, 0, 0, 0);
-    }
+    if (openFile(path) && m_size_ > 0) mapFile();
 #else
     m_fd_ = open(path.c_str(), O_RDONLY);
     if (m_fd_ == -1) {
@@ -82,6 +69,50 @@ namespace huxerui::codeeditor {
     }
 #endif
   }
+
+#ifdef _WIN32
+  UniquePtr<TextBuffer> MappedFileTextBuffer::openForDocument(const U8String& path) {
+    // Decide from the open handle so a rename cannot change the file between sizing and reading.
+    UniquePtr<MappedFileTextBuffer> buffer(new MappedFileTextBuffer());
+    if (!buffer->openFile(path)) return nullptr;
+    constexpr size_t kCopyLimit = 4 * 1024 * 1024;
+    if (buffer->m_size_ == 0) return std::make_unique<StringTextBuffer>();
+    if (buffer->m_size_ <= kCopyLimit) {
+      U8String bytes(buffer->m_size_, '\0');
+      DWORD read = 0;
+      if (!ReadFile(buffer->m_file_handle_, bytes.data(), static_cast<DWORD>(bytes.size()), &read, nullptr) ||
+          read != bytes.size()) {
+        return nullptr;
+      }
+      return std::make_unique<StringTextBuffer>(std::move(bytes));
+    }
+    buffer->mapFile();
+    if (!buffer->isValid()) return nullptr;
+    return buffer;
+  }
+
+  bool MappedFileTextBuffer::openFile(const U8String& path) {
+    U16String wide_path;
+    StrUtil::convertUTF8ToUTF16(path, wide_path);
+    // Allow renaming the file, but never let a writer change bytes indexed by the piece tree.
+    m_file_handle_ = CreateFileW(wide_path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                                 nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    LARGE_INTEGER size{};
+    if (m_file_handle_ == INVALID_HANDLE_VALUE || !GetFileSizeEx(m_file_handle_, &size) ||
+        !std::in_range<size_t>(size.QuadPart)) {
+      return false;
+    }
+    m_size_ = static_cast<size_t>(size.QuadPart);
+    return true;
+  }
+
+  void MappedFileTextBuffer::mapFile() {
+    m_map_ = CreateFileMappingW(m_file_handle_, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    if (m_map_) {
+      m_data_ = static_cast<char*>(MapViewOfFile(m_map_, FILE_MAP_READ, 0, 0, 0));
+    }
+  }
+#endif
 
   MappedFileTextBuffer::~MappedFileTextBuffer() {
 #ifdef _WIN32

@@ -31,6 +31,7 @@ constexpr bool kMobilePlatform = true;
 constexpr bool kMobilePlatform = false;
 #endif
 
+#if !defined(_WIN32)
 // Retains the FileReference grant (e.g. Apple security-scoped access) until after the mapping closes.
 class RetainedMappedFileTextBuffer final : public TextBuffer {
  public:
@@ -49,6 +50,7 @@ class RetainedMappedFileTextBuffer final : public TextBuffer {
   FileReference reference_;
   MappedFileTextBuffer mapped_;
 };
+#endif
 
 #if defined(__ANDROID__)
 // Maps an Android seekable document descriptor read-only and retains the provider grant until unmap.
@@ -144,7 +146,11 @@ Document::Document(std::string text)
 Document::Document(std::shared_ptr<CoreDocument> core) : core_(std::move(core)) {}
 
 Document Document::FromFile(const File& file) {
+#if defined(_WIN32)
+  auto buffer = MappedFileTextBuffer::openForDocument(file.Path());
+#else
   auto buffer = std::make_unique<MappedFileTextBuffer>(file.Path());
+#endif
   return Document(std::make_shared<CoreDocument>(std::move(buffer)));
 }
 
@@ -167,6 +173,14 @@ IoResult<Document> Document::FromFileReference(const FileReference& reference) {
     if (info->type != FileType::File) {
       return IoResult<Document>::Failure({IoErrorCode::Unsupported, "CodeEditor requires an ordinary file"});
     }
+#if defined(_WIN32)
+    // The buffer owns its bytes or its own mapping. Retaining the picker reference
+    // as well could keep SDK file handles open for the lifetime of a snapshot.
+    auto buffer = MappedFileTextBuffer::openForDocument(local->Path());
+    if (!buffer) {
+      return IoResult<Document>::Failure({IoErrorCode::Io, "Failed to load local file: " + local->Path()});
+    }
+#else
     if (info->size == 0) {
       return IoResult<Document>::Success(Document{});
     }
@@ -174,6 +188,7 @@ IoResult<Document> Document::FromFileReference(const FileReference& reference) {
     if (!buffer->isValid()) {
       return IoResult<Document>::Failure({IoErrorCode::Io, "Failed to memory-map local file: " + local->Path()});
     }
+#endif
     return IoResult<Document>::Success(Document(std::make_shared<CoreDocument>(std::move(buffer))));
   }
 

@@ -1237,8 +1237,8 @@ View EditorWorkbench(State<DemoSettings> settings, DemoSearch search, State<bool
     }
     active_sample = next;
 
-    if (next->used_mmap) {
-      search.status = next->title + " — mmap " + demo::FormatDurationMs(next->load_ms);
+    if (next->loaded_from_file) {
+      search.status = next->title + " — opened in " + demo::FormatDurationMs(next->load_ms);
     } else {
       search.status = next->title;
     }
@@ -1291,14 +1291,14 @@ View EditorWorkbench(State<DemoSettings> settings, DemoSearch search, State<bool
       std::shared_ptr<demo::LoadedSample> loaded;
       std::string error_detail;
       try {
-        auto mapped = co_await RunWorker([ref, bundle, ticket] {
+        auto opened = co_await RunWorker([ref, bundle, ticket] {
           return demo::LoadFileReferenceSample(ref, *bundle, ticket);
         });
-        if (mapped.Succeeded()) {
-          loaded = std::make_shared<demo::LoadedSample>(std::move(mapped).Value());
+        if (opened.Succeeded()) {
+          loaded = std::make_shared<demo::LoadedSample>(std::move(opened).Value());
         } else {
-          error_detail = mapped.Error().message;
-          if (mapped.Error().code == IoErrorCode::Unsupported && dir.has_value()) {
+          error_detail = opened.Error().message;
+          if (opened.Error().code == IoErrorCode::Unsupported && dir.has_value()) {
             // Stream-copy into a two-slot cache file so non-mappable providers stay bounded in memory
             // without overwriting a previously memory-mapped import while it is still active.
             co_await dir->CreateDirectoriesAsync();
@@ -1310,7 +1310,7 @@ View EditorWorkbench(State<DemoSettings> settings, DemoSearch search, State<bool
               });
             }
           }
-          if (!loaded && mapped.Error().code == IoErrorCode::Unsupported && !dir.has_value()) {
+          if (!loaded && opened.Error().code == IoErrorCode::Unsupported && !dir.has_value()) {
             auto read = co_await ref.ReadStringAsync();
             if (read.Succeeded()) {
               loaded = std::make_shared<demo::LoadedSample>(

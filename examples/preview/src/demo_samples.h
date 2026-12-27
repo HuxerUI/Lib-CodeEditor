@@ -62,7 +62,7 @@ struct LoadedSample {
   bool is_diff = false;
   bool rich_decorations = true;
   bool language_server = false;
-  bool used_mmap = false;
+  bool loaded_from_file = false;
   bool generated_now = false;
   double load_ms = 0.0;
   std::size_t line_count = 0;
