@@ -1,9 +1,15 @@
 #include "core/piece_tree.h"
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cstring>
 #include <stdexcept>
+
+#if !defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__)
+#include <future>
+#include <thread>
+#endif
 
 #include "core/utility.h"
 
@@ -24,6 +30,30 @@ inline bool swarHasZeroByte(uint64_t word) noexcept {
 
 inline bool isUtf8Continuation(uint8_t byte) noexcept {
   return (byte & 0xC0u) == 0x80u;
+}
+
+// Both piece and parallel partition targets are interior offsets at least 64 KiB
+// into the page. Prefer keeping a whole line when a break is close to the target.
+size_t findChunkEnd(const char* data, size_t target) {
+  for (size_t back = target; back > target - 4096; --back) {
+    const char ch = data[back - 1];
+    if (ch == '\n' || (ch == '\r' && data[back] != '\n')) {
+      return back;
+    }
+  }
+  if (data[target - 1] == '\r' && data[target] == '\n') {
+    return target + 1;
+  }
+  size_t end = target;
+  while (isUtf8Continuation(static_cast<uint8_t>(data[end]))) {
+    // A fourth continuation byte is malformed. It cannot belong to a code point
+    // crossing the target, so keep the split even on a long run of invalid bytes.
+    if (target - end == 3) {
+      return target;
+    }
+    --end;
+  }
+  return end;
 }
 
 size_t countCrlfInLineStartsRange(const PieceTreeSpan& piece, uint32_t rel_start, uint32_t rel_end) {
@@ -728,8 +758,45 @@ void PieceTree::initFromPage(const TextBufferPage& page) {
     m_root_.reset();
     return;
   }
-  std::vector<PieceTreeSpan> pieces = chunkPage(page, 0, page.size);
-  m_root_ = buildTreeFromPieces(std::move(pieces));
+  m_root_ = buildTreeFromPieces(indexPage(page));
+}
+
+std::vector<PieceTreeSpan> PieceTree::indexPage(const TextBufferPage& page) {
+#if !defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__)
+  constexpr size_t kParallelThreshold = 128 * 1024 * 1024;
+  constexpr unsigned kMaxParts = 4;
+  const unsigned count = page.size >= kParallelThreshold ? std::min(kMaxParts, std::thread::hardware_concurrency()) : 1;
+  if (count > 1) {
+    // OpenAsync may already run on an SDK worker. Keep the scans independent of
+    // that executor and let the caller index the last range while the others run.
+    std::array<std::future<std::vector<PieceTreeSpan>>, kMaxParts - 1> workers;
+    size_t start = 0;
+    for (unsigned i = 0; i < count - 1; ++i) {
+      const size_t end = findChunkEnd(page.data, (page.size / count) * (i + 1));
+      // Keep the default launch policy so the library can defer a scan when resources are limited.
+      workers[i] = std::async(chunkPage, page, start, end - start);
+      start = end;
+    }
+
+    std::array<std::vector<PieceTreeSpan>, kMaxParts> parts;
+    parts[count - 1] = chunkPage(page, start, page.size - start);
+    size_t total = parts[count - 1].size();
+    for (unsigned i = 0; i < count - 1; ++i) {
+      parts[i] = workers[i].get();
+      total += parts[i].size();
+    }
+    // All offsets are relative to the original page. Only move the descriptors.
+    auto& pieces = parts[0];
+    pieces.reserve(total);
+    for (unsigned i = 1; i < count; ++i) {
+      for (auto& piece : parts[i]) {
+        pieces.push_back(std::move(piece));
+      }
+    }
+    return std::move(pieces);
+  }
+#endif
+  return chunkPage(page, 0, page.size);
 }
 
 PieceTreeSpan PieceTree::makePiece(const TextBufferPage& page, size_t byte_offset, uint32_t byte_length) {
@@ -854,38 +921,7 @@ std::vector<PieceTreeSpan> PieceTree::chunkPage(const TextBufferPage& page, size
   const size_t end = start_offset + byte_length;
   size_t pos = start_offset;
   while (pos < end) {
-    size_t chunk_end = std::min(end, pos + kChunkTargetBytes);
-    if (chunk_end < end) {
-      // Prefer ending the chunk right after a nearby line break (within 4 KB) to keep lines intact.
-      const size_t search_floor = (chunk_end > pos + 4096) ? (chunk_end - 4096) : (pos + 1);
-      bool found_nl = false;
-      for (size_t back = chunk_end; back > search_floor; --back) {
-        const char ch = data[back - 1];
-        if (ch == '\n') {
-          chunk_end = back;
-          found_nl = true;
-          break;
-        }
-        if (ch == '\r' && data[back] != '\n') {
-          chunk_end = back;
-          found_nl = true;
-          break;
-        }
-      }
-      if (!found_nl) {
-        // Ultra-long line without nearby newlines: never split inside UTF-8 codepoint or CRLF pair.
-        while (chunk_end > pos + 1 && isUtf8Continuation(static_cast<uint8_t>(data[chunk_end]))) {
-          --chunk_end;
-        }
-        if (chunk_end > pos && data[chunk_end - 1] == '\r' && data[chunk_end] == '\n') {
-          if (chunk_end + 1 <= end) {
-            ++chunk_end;
-          } else if (chunk_end > pos + 1) {
-            --chunk_end;
-          }
-        }
-      }
-    }
+    const size_t chunk_end = end - pos <= kChunkTargetBytes ? end : findChunkEnd(data, pos + kChunkTargetBytes);
     result.push_back(makePiece(page, pos, static_cast<uint32_t>(chunk_end - pos)));
     pos = chunk_end;
   }

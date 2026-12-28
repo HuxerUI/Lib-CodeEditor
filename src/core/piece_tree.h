@@ -193,6 +193,8 @@ class PieceTree {
 
   void initFromPage(const TextBufferPage& page);
 
+  static std::vector<PieceTreeSpan> indexPage(const TextBufferPage& page);
+
   static PieceTreeSpan makePiece(const TextBufferPage& page, size_t byte_offset, uint32_t byte_length);
 
   static PieceTreeSpan slicePiece(const PieceTreeSpan& piece, uint32_t sub_offset, uint32_t sub_length);

@@ -1251,6 +1251,57 @@ TEST_CASE("Core deep B-Tree rebalance, height>=2 splits/merges, and boundary inv
   }
 }
 
+TEST_CASE("Large page indexing preserves Unicode, line endings and edits across partitions",
+          "[core][piece_tree][large]") {
+  // Put the four-way cuts inside an emoji, inside CRLF and just after a lone CR.
+  // Keep the cuts off the regular 64 KiB boundaries and leave a short remainder.
+  constexpr size_t part = 32 * 1024 * 1024 + 7;
+  constexpr size_t size = 4 * part + 3;
+  std::string text(size, 'x');
+  text.replace(part - 2, 4, "\xF0\x9F\x99\x82");
+  text.replace(2 * part - 1, 2, "\r\n");
+  text.replace(3 * part - 4, 4, "\r\xE4\xB8\xAD");
+  text.replace(4 * part, 3, "end");
+
+  ce::PieceTree tree(std::move(text));
+  const auto original = tree.snapshot();
+  REQUIRE(original.verifyInvariants());
+  REQUIRE(original.getByteLength() == size);
+  REQUIRE(original.getLineCount() == 3);
+  CHECK(original.getLogicalUtf16Length() == size - 5);
+  CHECK(original.getLineSliceU8(0, part - 2, 2) == "\xF0\x9F\x99\x82");
+  CHECK(original.getByteOffsetFromPosition({0, part}) == part + 2);
+  CHECK(original.getLineColumns(0) == 2 * part - 3);
+  CHECK(original.getLineEnding(0) == ce::LineEnding::CRLF);
+  CHECK(original.getLineByteSpan(1).start_byte == 2 * part + 1);
+  CHECK(original.getLineEnding(1) == ce::LineEnding::CR);
+  CHECK(original.getLineSliceU8(2, 0, 2) == "\xE4\xB8\xADx");
+  CHECK(original.getU8Text(size - 3, 3) == "end");
+
+  tree.replaceU8Text({{0, 2 * part - 4}, {1, 1}}, "-");
+  const auto edited = tree.snapshot();
+  REQUIRE(edited.verifyInvariants());
+  REQUIRE(edited.getLineCount() == 2);
+  CHECK(edited.getU8Text(2 * part - 3, 3) == "x-x");
+  CHECK(edited.getLineEnding(0) == ce::LineEnding::CR);
+  CHECK(original.getU8Text(2 * part - 2, 4) == "x\r\nx");
+}
+
+TEST_CASE("Piece boundaries preserve valid code points next to malformed continuation bytes",
+          "[core][piece_tree][unicode]") {
+  constexpr size_t cut = ce::PieceTree::kChunkTargetBytes;
+  const std::string emoji = "\xF0\x9F\x99\x82";
+  for (size_t prefix = 1; prefix <= emoji.size(); ++prefix) {
+    CAPTURE(prefix);
+    const auto text = std::string(cut - prefix, 'x') + emoji + std::string(32, '\x80') + "\r\nend";
+    const auto snap = ce::PieceTree(text).snapshot();
+    REQUIRE(snap.getLineCount() == 2);
+    CHECK(snap.getLineColumns(0) == cut - prefix + 2 + 32);
+    CHECK(snap.getLineSliceU8(0, cut - prefix, 2) == emoji);
+    CHECK(snap.getLineU8Text(1) == "end");
+  }
+}
+
 TEST_CASE("Core CoreDocument enforces CRLF invariants across piece boundaries and batch edits",
           "[core][piece_tree][crlf]") {
   // 1. Cross-piece '\r' + '\n' collision: delete text between '\r' and '\n' in separate pieces.
