@@ -43,6 +43,35 @@ TEST_CASE("Core UTF-8 and UTF-16 codec handles ASCII, CJK, emoji, and invalid by
   REQUIRE(static_cast<uint16_t>(invalid_u16[1]) == 0xFFFDu);
 }
 
+TEST_CASE("UTF-16 length respects unaligned slices and truncated UTF-8", "[core][unicode]") {
+  alignas(8) constexpr char text[] = "!0123456\0abcdef\r\n\xF0\x9F\x99\x82";
+  constexpr size_t ascii_length = 16;
+  for (size_t length = 0; length <= ascii_length + 4; ++length) {
+    CAPTURE(length);
+    // The four-byte emoji is still present in memory even when the slice ends inside it.
+    const bool full_emoji = length == ascii_length + 4;
+    const bool expected_valid = length <= ascii_length || full_emoji;
+    bool valid = !expected_valid;
+    CHECK(ce::StrUtil::utf16Length(text + 1, length, &valid) == (full_emoji ? ascii_length + 2 : length));
+    CHECK(valid == expected_valid);
+  }
+}
+
+TEST_CASE("UTF-16 length preserves mixed and malformed text across ASCII runs", "[core][unicode]") {
+  for (size_t prefix = 8; prefix < 16; ++prefix) {
+    CAPTURE(prefix);
+    const std::string text = std::string(prefix, 'a') + "\xC3\xA9\xE4\xB8\xAD\xF0\x9F\x99\x82" + std::string(17, 'b');
+    bool valid = false;
+    const size_t units = prefix + 4 + 17;
+    CHECK(ce::StrUtil::utf16Length(text.data(), text.size(), &valid) == units);
+    CHECK(valid);
+
+    const std::string malformed = std::string(prefix, 'x') + "\xED\xA0\x80" + text;
+    CHECK(ce::StrUtil::utf16Length(malformed.data(), malformed.size(), &valid) == prefix + 3 + units);
+    CHECK_FALSE(valid);
+  }
+}
+
 TEST_CASE("Core CoreDocument preserves offsets and edits", "[core][document]") {
   auto verify = [](ce::CoreDocument& doc) {
     REQUIRE(doc.getLineCount() == 3);

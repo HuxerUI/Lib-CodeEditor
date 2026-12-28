@@ -153,12 +153,23 @@ size_t StrUtil::utf16Length(const char* utf8_data, size_t utf8_length, bool* val
   const auto* bytes = reinterpret_cast<const unsigned char*>(utf8_data);
   size_t count = 0;
   size_t i = 0;
-  // Fast ASCII prefix/bulk loop
   while (i < utf8_length) {
-    const unsigned char b = bytes[i];
-    if (b < 0x80u) {
-      ++i;
-      ++count;
+    if (bytes[i] < 0x80u) {
+      // Each ASCII byte is one UTF-16 unit. Slices can start at any byte alignment.
+      if (utf8_length - i >= 8) {
+        uint64_t word;
+        std::memcpy(&word, bytes + i, sizeof(word));
+        if ((word & 0x8080808080808080ULL) == 0) {
+          i += 8;
+          count += 8;
+          continue;
+        }
+      }
+      // Finish the ASCII run without probing overlapping words before a multibyte character.
+      do {
+        ++i;
+        ++count;
+      } while (i < utf8_length && bytes[i] < 0x80u);
     } else {
       const uint32_t cp = decodeUtf8At(bytes, utf8_length, i, valid_utf8);
       count += (cp > 0xFFFFu) ? 2 : 1;
